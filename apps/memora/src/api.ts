@@ -1,0 +1,246 @@
+// ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
+import type {
+  AuditEvent, ChatDoneEvent, ChatMetaEvent, LLMConfig, MemoryItem,
+  MemoryStats, PersonaProfile, PersonaSuggestion, PersonaVersion, PrivacySettings,
+  ProviderDef, SafetyResources, SessionItem, MessageItem, Stats,
+} from "./types";
+
+const API_BASE = import.meta.env.DEV
+  ? "/api/v1"
+  : "http://127.0.0.1:8700/api/v1";
+
+async function req<T>(path: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  if (!res.ok) {
+    let msg = `请求失败（HTTP ${res.status}）`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      /* 忽略解析失败 */
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  // 健康与统计
+  stats: () => req<Stats>("/stats"),
+
+  // 会话
+  listSessions: () =>
+    req<{ sessions: SessionItem[] }>("/sessions").then((r) => r.sessions),
+  createSession: (title = "") =>
+    req<{ session: SessionItem }>("/sessions", {
+      method: "POST",
+      body: JSON.stringify({ title }),
+    }).then((r) => r.session),
+  getSession: (id: string) =>
+    req<{ session: SessionItem; messages: MessageItem[]; summary: string }>(
+      `/sessions/${id}`,
+    ),
+  deleteSession: (id: string) =>
+    req<{ ok: boolean }>(`/sessions/${id}`, { method: "DELETE" }),
+  deleteMessage: (sessionId: string, messageId: string) =>
+    req<{ ok: boolean }>(
+      `/sessions/${sessionId}/messages/${messageId}`,
+      { method: "DELETE" },
+    ),
+
+  // 记忆
+  listMemories: (params: { status?: string; type?: string } = {}) => {
+    const q = new URLSearchParams();
+    if (params.status) q.set("status", params.status);
+    if (params.type) q.set("type", params.type);
+    const qs = q.toString();
+    return req<{ memories: MemoryItem[]; stats: MemoryStats }>(
+      `/memories${qs ? `?${qs}` : ""}`,
+    );
+  },
+  confirmMemory: (id: string) =>
+    req<{ memory: MemoryItem }>(`/memories/${id}/confirm`, { method: "POST" }),
+  patchMemory: (id: string, content: string) =>
+    req<{ memory: MemoryItem }>(`/memories/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ content }),
+    }),
+  disableMemory: (id: string) =>
+    req<{ memory: MemoryItem }>(`/memories/${id}/disable`, { method: "POST" }),
+  deleteMemory: (id: string) =>
+    req<{ ok: boolean }>(`/memories/${id}`, { method: "DELETE" }),
+
+  // 人格
+  getPersona: () => req<PersonaProfile>("/persona"),
+  patchPersona: (patch: Record<string, unknown>) =>
+    req<{ persona: PersonaProfile["persona"]; version: number; diff: unknown[] }>(
+      "/persona",
+      { method: "PATCH", body: JSON.stringify({ patch }) },
+    ),
+  listPersonaVersions: () =>
+    req<{ versions: PersonaVersion[] }>("/persona/versions").then(
+      (r) => r.versions,
+    ),
+  rollbackPersona: (versionId: string) =>
+    req<{ persona: PersonaProfile["persona"] }>("/persona/rollback", {
+      method: "POST",
+      body: JSON.stringify({ version_id: versionId }),
+    }),
+  setPersonaLocks: (fields: string[]) =>
+    req<{ locked_fields: string[] }>("/persona/locks", {
+      method: "POST",
+      body: JSON.stringify({ fields }),
+    }),
+  approveSuggestion: (id: string) =>
+    req<unknown>(`/persona/suggestions/${id}/approve`, { method: "POST" }),
+  rejectSuggestion: (id: string) =>
+    req<{ ok: boolean }>(`/persona/suggestions/${id}/reject`, {
+      method: "POST",
+    }),
+
+  // 隐私
+  getSettings: () =>
+    req<{ settings: PrivacySettings }>("/settings").then((r) => r.settings),
+  patchSettings: (settings: Partial<PrivacySettings>) =>
+    req<{ settings: PrivacySettings; changed: string[] }>("/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ settings }),
+    }),
+  exportData: async () => {
+    const res = await fetch(`${API_BASE}/data/export`, { method: "POST" });
+    if (!res.ok) throw new Error("导出失败");
+    const blob = await res.blob();
+    const disposition = res.headers.get("Content-Disposition") || "";
+    const match = disposition.match(/filename="?([^"]+)"?/);
+    const filename = match ? match[1] : "memora-export.json";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+  deleteAllData: (confirm: string) =>
+    req<{ ok: boolean; wiped: Record<string, number> }>("/data/delete", {
+      method: "POST",
+      body: JSON.stringify({ confirm }),
+    }),
+  listAudit: (limit = 50) =>
+    req<{ events: AuditEvent[]; total: number }>(`/audit?limit=${limit}`),
+
+  // 安全
+  getSafetyResources: () => req<SafetyResources>("/safety/resources"),
+
+  // 模型配置
+  listProviders: () =>
+    req<{ providers: ProviderDef[] }>("/config/providers").then(
+      (r) => r.providers,
+    ),
+  getLLMConfig: () => req<LLMConfig>("/config/llm"),
+  saveLLMConfig: (cfg: Omit<LLMConfig, "configured">) =>
+    req<{ ok: boolean; configured: boolean }>("/config/llm", {
+      method: "POST",
+      body: JSON.stringify(cfg),
+    }),
+  testLLMConfig: (cfg: Omit<LLMConfig, "configured">) =>
+    req<{ ok: boolean; message: string }>("/config/llm/test", {
+      method: "POST",
+      body: JSON.stringify(cfg),
+    }),
+};
+
+// ── 聊天 SSE 流 ──
+
+export interface ChatStreamHandlers {
+  onMeta?: (e: ChatMetaEvent) => void;
+  onDelta?: (text: string) => void;
+  onMemories?: (e: { count: number }) => void;
+  onSafety?: (e: { level: string; stage?: string; resources?: SafetyResources }) => void;
+  onNotice?: (e: { code?: string; message: string }) => void;
+  onReplace?: (e: { text: string }) => void;
+  onDone?: (e: ChatDoneEvent) => void;
+  onError?: (e: { message: string; trace_id?: string }) => void;
+}
+
+export async function streamChat(
+  body: { session_id?: string; message: string; client_context?: Record<string, unknown> },
+  handlers: ChatStreamHandlers,
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/chat/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok || !res.body) {
+    let msg = `请求失败（HTTP ${res.status}）`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(msg);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const dispatch = (event: string, data: Record<string, unknown>) => {
+    switch (event) {
+      case "meta":
+        handlers.onMeta?.(data as unknown as ChatMetaEvent);
+        break;
+      case "delta":
+        handlers.onDelta?.(String(data.text ?? ""));
+        break;
+      case "memories":
+        handlers.onMemories?.(data as unknown as { count: number });
+        break;
+      case "safety":
+        handlers.onSafety?.(data as unknown as { level: string; resources?: SafetyResources });
+        break;
+      case "notice":
+        handlers.onNotice?.(data as unknown as { code?: string; message: string });
+        break;
+      case "replace":
+        handlers.onReplace?.(data as unknown as { text: string });
+        break;
+      case "done":
+        handlers.onDone?.(data as unknown as ChatDoneEvent);
+        break;
+      case "error":
+        handlers.onError?.(data as unknown as { message: string; trace_id?: string });
+        break;
+      default:
+        break;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let idx: number;
+    while ((idx = buffer.indexOf("\n\n")) >= 0) {
+      const raw = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      let event = "message";
+      let data = "";
+      for (const line of raw.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data += line.slice(5).trim();
+      }
+      if (!data) continue;
+      try {
+        dispatch(event, JSON.parse(data));
+      } catch {
+        /* 忽略半包/坏包 */
+      }
+    }
+  }
+}
+
+export type { PersonaSuggestion };

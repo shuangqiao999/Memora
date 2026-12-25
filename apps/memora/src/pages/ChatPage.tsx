@@ -1,0 +1,492 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, streamChat } from "../api";
+import type {
+  MessageItem, PersonaProfile, PrivacySettings, SafetyResources, SessionItem,
+} from "../types";
+import { EmptyState, formatTime } from "../components";
+
+interface Props {
+  settings: PrivacySettings | null;
+  persona: PersonaProfile | null;
+  onPersonaChange: () => void;
+  onSettingsChange: () => void;
+  onMemoryChange: () => void;
+  showToast: (kind: "ok" | "err", text: string) => void;
+}
+
+interface DisplayMessage {
+  key: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  created_at: string;
+  local?: boolean;
+}
+
+const TONE_OPTIONS = [
+  { value: "warm", label: "温暖贴心" },
+  { value: "calm", label: "沉稳可靠" },
+  { value: "playful", label: "活泼开朗" },
+  { value: "concise", label: "简洁直接" },
+];
+
+export default function ChatPage({
+  settings, persona, onPersonaChange, onSettingsChange, onMemoryChange, showToast,
+}: Props) {
+  const [sessions, setSessions] = useState<SessionItem[]>([]);
+  const [sessionId, setSessionId] = useState<string>("");
+  const [messages, setMessages] = useState<DisplayMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [streaming, setStreaming] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [memoryCount, setMemoryCount] = useState<number | null>(null);
+  const [crisis, setCrisis] = useState<SafetyResources | null>(null);
+  const [notice, setNotice] = useState<string>("");
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [onbName, setOnbName] = useState("");
+  const [onbAiName, setOnbAiName] = useState("小忆");
+  const [onbTone, setOnbTone] = useState("warm");
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const aiName = persona?.persona?.stable_traits?.ai_name || "小忆";
+  const memoryEnabled = settings?.memory_enabled !== false;
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      setSessions(await api.listSessions());
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshSessions();
+  }, [refreshSessions]);
+
+  useEffect(() => {
+    if (settings && !settings.onboarding_done) {
+      setOnbAiName(persona?.persona?.stable_traits?.ai_name || "小忆");
+      setShowOnboarding(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings?.onboarding_done]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, draft, notice]);
+
+  const loadSession = useCallback(async (id: string) => {
+    setSessionId(id);
+    setDraft("");
+    setMemoryCount(null);
+    setNotice("");
+    try {
+      const data = await api.getSession(id);
+      setMessages(
+        data.messages.map((m: MessageItem) => ({
+          key: String(m.id),
+          role: m.role,
+          content: m.content,
+          created_at: m.created_at,
+        })),
+      );
+    } catch (e) {
+      showToast("err", `加载会话失败：${(e as Error).message}`);
+    }
+  }, [showToast]);
+
+  const newChat = () => {
+    setSessionId("");
+    setMessages([]);
+    setDraft("");
+    setMemoryCount(null);
+    setNotice("");
+    setCrisis(null);
+    textareaRef.current?.focus();
+  };
+
+  const removeSession = async (id: string) => {
+    if (!window.confirm("删除该会话？其中的消息将一并删除，此操作不可恢复。")) return;
+    try {
+      await api.deleteSession(id);
+      if (id === sessionId) newChat();
+      refreshSessions();
+      showToast("ok", "会话已删除");
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const send = async () => {
+    const text = input.trim();
+    if (!text || streaming) return;
+    setInput("");
+    setStreaming(true);
+    setDraft("");
+    setMemoryCount(null);
+    setNotice("");
+    const now = new Date().toISOString();
+    setMessages((prev) => [
+      ...prev,
+      { key: `local-u-${Date.now()}`, role: "user", content: text, created_at: now, local: true },
+    ]);
+    try {
+      await streamChat(
+        { session_id: sessionId, message: text },
+        {
+          onMeta: (e) => {
+            if (e.new_session || !sessionId) setSessionId(e.session_id);
+          },
+          onDelta: (t) => setDraft((d) => d + t),
+          onMemories: (e) => setMemoryCount(e.count),
+          onSafety: (e) => {
+            if (e.resources) setCrisis(e.resources);
+          },
+          onNotice: (e) => setNotice(e.message),
+          onReplace: (e) => setDraft(e.text),
+          onDone: async (e) => {
+            setDraft("");
+            if (e.session_id) {
+              try {
+                const data = await api.getSession(e.session_id);
+                setMessages(
+                  data.messages.map((m: MessageItem) => ({
+                    key: String(m.id),
+                    role: m.role,
+                    content: m.content,
+                    created_at: m.created_at,
+                  })),
+                );
+              } catch {
+                /* 保留本地视图 */
+              }
+            }
+            refreshSessions();
+            onMemoryChange();
+          },
+          onError: (e) => setNotice(e.message),
+        },
+      );
+    } catch (e) {
+      setNotice(`发送失败：${(e as Error).message}`);
+    } finally {
+      setStreaming(false);
+    }
+  };
+
+  const submitOnboarding = async () => {
+    const patch: Record<string, unknown> = {
+      "stable_traits.ai_name": onbAiName.trim() || "小忆",
+      "stable_traits.tone": onbTone,
+    };
+    if (onbName.trim()) {
+      patch["user_preferences.preferred_name"] = onbName.trim();
+    }
+    try {
+      await api.patchPersona(patch);
+      await api.patchSettings({ onboarding_done: true });
+      setShowOnboarding(false);
+      onPersonaChange();
+      onSettingsChange();
+      showToast("ok", "设置完成，开始聊天吧");
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const handleKey = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      send();
+    }
+  };
+
+  return (
+    <div className="flex-1 flex min-h-0">
+      {/* ── 会话列表 ── */}
+      <div className="w-52 shrink-0 border-r border-slate-800 flex-col hidden md:flex">
+        <div className="p-3 border-b border-slate-800">
+          <button onClick={newChat} className="btn-primary w-full">
+            ＋ 新建对话
+          </button>
+        </div>
+        <div className="flex-1 overflow-y-auto py-1">
+          {sessions.length === 0 && (
+            <div className="text-xs text-slate-600 text-center py-6 px-3">
+              还没有对话
+            </div>
+          )}
+          {sessions.map((s) => (
+            <div
+              key={s.id}
+              onClick={() => loadSession(s.id)}
+              className={`group mx-2 mb-0.5 px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
+                s.id === sessionId
+                  ? "bg-slate-800/80"
+                  : "hover:bg-slate-800/40"
+              }`}
+            >
+              <div className="flex items-center gap-1">
+                <div className="flex-1 min-w-0 text-[13px] text-slate-200 truncate">
+                  {s.title || "新对话"}
+                </div>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    removeSession(s.id);
+                  }}
+                  className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 text-xs px-1 cursor-pointer"
+                  title="删除会话"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="text-[10px] text-slate-600 mt-0.5">
+                {formatTime(s.updated_at)}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* ── 聊天区 ── */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* 危机资源横幅 */}
+        {crisis && (
+          <div className="m-3 mb-0 p-3.5 rounded-xl bg-rose-950/60 border border-rose-900 text-sm">
+            <div className="flex items-start justify-between gap-2">
+              <div className="font-medium text-rose-200">
+                你不是一个人在面对这些
+              </div>
+              <button
+                onClick={() => setCrisis(null)}
+                className="text-rose-400 hover:text-rose-200 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <ul className="mt-2 space-y-1 text-rose-300/90 text-[13px]">
+              {crisis.emergency?.map((line, i) => (
+                <li key={`e${i}`}>· {line}</li>
+              ))}
+              {crisis.hotlines?.map((h) => (
+                <li key={h.number}>
+                  · {h.name}：<span className="font-semibold">{h.number}</span>
+                  （{h.note}）
+                </li>
+              ))}
+            </ul>
+            {crisis.disclaimer && (
+              <div className="mt-2 text-[11px] text-rose-400/70">
+                {crisis.disclaimer}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 不记忆模式提示 */}
+        {!memoryEnabled && (
+          <div className="mx-3 mt-3 px-3 py-2 rounded-lg bg-slate-800/60 border border-slate-700 text-xs text-slate-400">
+            🔕 不记忆模式已开启：本次聊天不会沉淀长期记忆。可在「记忆」页随时恢复。
+          </div>
+        )}
+
+        {/* 消息流 */}
+        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+          {messages.length === 0 && !draft && (
+            <div className="h-full flex items-center justify-center">
+              <EmptyState
+                icon="🌙"
+                title={`你好，我是${aiName}`}
+                desc={
+                  memoryEnabled
+                    ? "我会记住对你重要的事，也会守住你划下的边界。说点什么开始吧。"
+                    : "不记忆模式下，我不会保存聊天内容。说点什么开始吧。"
+                }
+              />
+            </div>
+          )}
+
+          {messages.map((m, idx) => (
+            <div key={m.key}>
+              {m.role === "system" ? (
+                <div className="flex justify-center">
+                  <div className="px-3 py-1.5 rounded-full bg-slate-800/70 text-xs text-slate-400">
+                    {m.content}
+                  </div>
+                </div>
+              ) : (
+                <div className={`flex ${m.role === "user" ? "justify-end" : "justify-start"} gap-2.5`}>
+                  {m.role === "assistant" && (
+                    <div className="w-8 h-8 rounded-full bg-amber-900/40 border border-amber-800/50 flex items-center justify-center text-amber-400 text-sm shrink-0 mt-1">
+                      {aiName.slice(0, 1)}
+                    </div>
+                  )}
+                  <div
+                    className={`max-w-[75%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                      m.role === "user"
+                        ? "bg-amber-700/25 border border-amber-800/40 text-amber-50 rounded-br-md"
+                        : "bg-slate-900 border border-slate-800 text-slate-200 rounded-bl-md"
+                    }`}
+                  >
+                    {m.content}
+                    <div className="text-[10px] text-slate-500 mt-1">
+                      {formatTime(m.created_at)}
+                    </div>
+                  </div>
+                </div>
+              )}
+              {/* 上一轮引用的记忆数量 */}
+              {idx === messages.length - 1 && memoryCount !== null && memoryCount > 0 && m.role === "assistant" && (
+                <div className="flex justify-start ml-10 mt-1">
+                  <span className="text-[10px] text-slate-600">
+                    🧠 本轮参考了 {memoryCount} 条记忆
+                  </span>
+                </div>
+              )}
+            </div>
+          ))}
+
+          {/* 流式草稿 */}
+          {draft && (
+            <div className="flex justify-start gap-2.5">
+              <div className="w-8 h-8 rounded-full bg-amber-900/40 border border-amber-800/50 flex items-center justify-center text-amber-400 text-sm shrink-0 mt-1">
+                {aiName.slice(0, 1)}
+              </div>
+              <div className="max-w-[75%] rounded-2xl rounded-bl-md px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words bg-slate-900 border border-slate-800 text-slate-200">
+                {draft}
+                <span className="inline-block w-2 h-4 bg-amber-500/70 ml-0.5 animate-pulse align-text-bottom" />
+              </div>
+            </div>
+          )}
+
+          {notice && (
+            <div className="flex justify-center">
+              <div className="px-3.5 py-2 rounded-xl bg-amber-950/50 border border-amber-900/60 text-xs text-amber-300 max-w-md text-center">
+                {notice}
+              </div>
+            </div>
+          )}
+
+          {streaming && !draft && (
+            <div className="flex justify-start gap-2.5">
+              <div className="w-8 h-8 rounded-full bg-amber-900/40 border border-amber-800/50 flex items-center justify-center text-amber-400 text-sm shrink-0">
+                {aiName.slice(0, 1)}
+              </div>
+              <div className="px-4 py-3 rounded-2xl bg-slate-900 border border-slate-800 text-slate-500 text-sm">
+                正在输入…
+              </div>
+            </div>
+          )}
+          <div ref={bottomRef} />
+        </div>
+
+        {/* 输入区 */}
+        <div className="border-t border-slate-800 p-3">
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={textareaRef}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKey}
+              rows={Math.min(4, Math.max(1, input.split("\n").length))}
+              placeholder={`想聊什么都可以，${aiName}在听。（Enter 发送，Shift+Enter 换行）`}
+              className="input resize-none flex-1"
+              disabled={streaming}
+            />
+            <button
+              onClick={send}
+              disabled={streaming || !input.trim()}
+              className="btn-primary h-[38px] px-5"
+            >
+              {streaming ? "回复中…" : "发送"}
+            </button>
+          </div>
+          <div className="flex justify-between mt-1.5 px-1">
+            <button
+              onClick={() => setShowOnboarding(true)}
+              className="text-[11px] text-slate-600 hover:text-slate-400 cursor-pointer"
+            >
+              重新设置称呼与语气
+            </button>
+            <span className="text-[11px] text-slate-700">
+              聊天内容加密存储在本机
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* ── 首次引导弹窗 ── */}
+      {showOnboarding && (
+        <div className="fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-4">
+          <div className="card w-full max-w-md space-y-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-100">
+                欢迎使用 Memora 👋
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                花 30 秒设置一下，让我更好地陪着你。所有设置随时可以改。
+              </p>
+            </div>
+            <div>
+              <label className="label">我该怎么称呼你？</label>
+              <input
+                className="input"
+                value={onbName}
+                onChange={(e) => setOnbName(e.target.value)}
+                placeholder="例如：阿蓝（可留空）"
+              />
+            </div>
+            <div>
+              <label className="label">希望我叫什么名字？</label>
+              <input
+                className="input"
+                value={onbAiName}
+                onChange={(e) => setOnbAiName(e.target.value)}
+                placeholder="小忆"
+              />
+            </div>
+            <div>
+              <label className="label">喜欢的语气</label>
+              <div className="grid grid-cols-2 gap-2">
+                {TONE_OPTIONS.map((t) => (
+                  <button
+                    key={t.value}
+                    onClick={() => setOnbTone(t.value)}
+                    className={`px-3 py-2 rounded-lg text-sm border cursor-pointer transition-colors ${
+                      onbTone === t.value
+                        ? "border-amber-600 bg-amber-900/30 text-amber-300"
+                        : "border-slate-700 bg-slate-900 text-slate-400 hover:border-slate-600"
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="text-[11px] text-slate-500 leading-relaxed bg-slate-950/60 rounded-lg p-3 border border-slate-800">
+              Memora 是聊天陪伴工具，不是心理治疗或医疗服务。开启长期记忆后，
+              抽取的记忆会加密保存在本机，你可以随时在「记忆」页查看、修改或删除；
+              涉及心理危机时，我会建议并帮助你联系现实中的专业资源。
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                className="btn-ghost"
+                onClick={() => {
+                  // 即使用户跳过，也标记完成，不再打扰
+                  api.patchSettings({ onboarding_done: true }).then(onSettingsChange).catch(() => {});
+                  setShowOnboarding(false);
+                }}
+              >
+                跳过
+              </button>
+              <button className="btn-primary" onClick={submitOnboarding}>
+                开始使用
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

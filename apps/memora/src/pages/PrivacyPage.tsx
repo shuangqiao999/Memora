@@ -1,0 +1,342 @@
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../api";
+import type { AuditEvent, PrivacySettings } from "../types";
+import { Badge, SectionTitle, Toggle, formatTime } from "../components";
+
+interface Props {
+  settings: PrivacySettings | null;
+  onSettingsChange: () => void;
+  showToast: (kind: "ok" | "err", text: string) => void;
+}
+
+export default function PrivacyPage({
+  settings, onSettingsChange, showToast,
+}: Props) {
+  const [form, setForm] = useState<PrivacySettings | null>(null);
+  const [topicInput, setTopicInput] = useState("");
+  const [events, setEvents] = useState<AuditEvent[]>([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteText, setDeleteText] = useState("");
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (settings) setForm({ ...settings });
+  }, [settings]);
+
+  const loadAudit = useCallback(async () => {
+    try {
+      const data = await api.listAudit(50);
+      setEvents(data.events);
+      setAuditTotal(data.total);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAudit();
+  }, [loadAudit]);
+
+  const patch = async (partial: Partial<PrivacySettings>, okMsg: string) => {
+    if (!form) return;
+    const next = { ...form, ...partial };
+    setForm(next);
+    try {
+      await api.patchSettings(partial);
+      onSettingsChange();
+      showToast("ok", okMsg);
+      loadAudit();
+    } catch (e) {
+      setForm(form);
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const addTopic = () => {
+    const t = topicInput.trim();
+    if (!t || !form) return;
+    if (form.no_memory_topics.includes(t)) {
+      setTopicInput("");
+      return;
+    }
+    patch({ no_memory_topics: [...form.no_memory_topics, t] }, "已加入不记忆话题");
+    setTopicInput("");
+  };
+
+  const removeTopic = (t: string) => {
+    if (!form) return;
+    patch(
+      { no_memory_topics: form.no_memory_topics.filter((x) => x !== t) },
+      "已移除",
+    );
+  };
+
+  const doExport = async () => {
+    try {
+      await api.exportData();
+      showToast("ok", "数据已导出为 JSON 文件");
+      loadAudit();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const doDelete = async () => {
+    setDeleting(true);
+    try {
+      const res = await api.deleteAllData(deleteText);
+      showToast("ok", `已删除：会话 ${res.wiped.sessions ?? 0} 个、记忆 ${res.wiped.memories ?? 0} 条`);
+      setShowDeleteModal(false);
+      setDeleteText("");
+      onSettingsChange();
+      loadAudit();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  if (!form) {
+    return <div className="flex-1 flex items-center justify-center text-sm text-slate-500">加载中…</div>;
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto">
+      <div className="max-w-3xl mx-auto p-5 space-y-4">
+        {/* 记忆控制 */}
+        <div className="card space-y-3">
+          <SectionTitle
+            title="记忆控制"
+            desc="决定 AI 能记住什么。关闭后进入「不记忆模式」，聊天内容不留存长期记忆。"
+          />
+          <SettingRow
+            label="长期记忆"
+            desc="从对话中抽取记忆卡片，经你确认后参与对话"
+          >
+            <Toggle
+              checked={form.memory_enabled}
+              onChange={(v) => patch({ memory_enabled: v }, v ? "长期记忆已开启" : "已进入不记忆模式")}
+            />
+          </SettingRow>
+          <SettingRow
+            label="模型辅助抽取"
+            desc="允许调用所选模型抽取记忆（规则抽取不受此开关影响）"
+          >
+            <Toggle
+              checked={form.extraction_llm}
+              onChange={(v) => patch({ extraction_llm: v }, "设置已保存")}
+            />
+          </SettingRow>
+          <SettingRow
+            label="AI 人格提议"
+            desc="允许 AI 根据新记忆提出人格卡更新建议（仍需你逐条确认）"
+          >
+            <Toggle
+              checked={form.persona_llm_suggest}
+              onChange={(v) => patch({ persona_llm_suggest: v }, "设置已保存")}
+            />
+          </SettingRow>
+        </div>
+
+        {/* 数据留存 */}
+        <div className="card space-y-3">
+          <SectionTitle
+            title="数据留存"
+            desc="原始聊天消息的本地留存期限；会话摘要长期保留（脱敏）。"
+          />
+          <SettingRow label="原始消息留存天数" desc="0 表示聊天后立即清除原始消息，仅保留摘要">
+            <input
+              type="number"
+              min={0}
+              max={365}
+              className="input !w-28 text-center"
+              value={form.retention_days}
+              onChange={(e) =>
+                setForm({ ...form, retention_days: Number(e.target.value) })
+              }
+              onBlur={() => {
+                const days = Math.max(0, Math.min(365, Number(form.retention_days) || 0));
+                if (days !== settings?.retention_days) {
+                  patch({ retention_days: days }, `留存期已设为 ${days} 天`);
+                }
+              }}
+            />
+          </SettingRow>
+          <div>
+            <label className="label">不记忆的话题（这些话题永远不会被抽取为记忆）</label>
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              {form.no_memory_topics.map((t) => (
+                <span
+                  key={t}
+                  className="tag bg-slate-800 text-slate-300 gap-1.5"
+                >
+                  {t}
+                  <button
+                    onClick={() => removeTopic(t)}
+                    className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </span>
+              ))}
+              {form.no_memory_topics.length === 0 && (
+                <span className="text-xs text-slate-600">暂未设置</span>
+              )}
+            </div>
+            <div className="flex gap-2">
+              <input
+                className="input flex-1"
+                value={topicInput}
+                onChange={(e) => setTopicInput(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addTopic()}
+                placeholder="输入话题后回车添加"
+              />
+              <button className="btn-ghost" onClick={addTopic}>
+                添加
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* 导出与删除 */}
+        <div className="card space-y-3">
+          <SectionTitle
+            title="数据导出与删除"
+            desc="你的数据完全属于你：可整体导出为 JSON，也可一键彻底删除。"
+          />
+          <div className="flex gap-2">
+            <button className="btn-ghost" onClick={doExport}>
+              ⬇ 导出全部数据
+            </button>
+            <button
+              className="btn-danger"
+              onClick={() => {
+                setShowDeleteModal(true);
+                setDeleteText("");
+              }}
+            >
+              🗑 删除全部数据
+            </button>
+          </div>
+          <div className="text-[11px] text-slate-600">
+            导出内容：会话、消息（解密后明文，请妥善保管）、记忆、人格文件、审计日志。
+            删除操作不可恢复，仅保留一条删除审计记录。
+          </div>
+        </div>
+
+        {/* 审计日志 */}
+        <div className="card">
+          <SectionTitle
+            title="审计日志"
+            desc={`记录所有关键操作（共 ${auditTotal} 条），可追溯、不可悄悄更改。`}
+            right={
+              <button className="btn-ghost text-xs" onClick={loadAudit}>
+                刷新
+              </button>
+            }
+          />
+          <div className="space-y-1 max-h-80 overflow-y-auto">
+            {events.length === 0 && (
+              <div className="text-xs text-slate-600 py-4 text-center">暂无记录</div>
+            )}
+            {events.map((ev) => (
+              <div
+                key={ev.id}
+                className="flex items-start gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-800/40 text-xs"
+              >
+                <span className="text-slate-600 font-mono shrink-0 mt-px">
+                  {formatTime(ev.created_at)}
+                </span>
+                <Badge
+                  color={
+                    ev.event_type.startsWith("safety") ? "rose"
+                      : ev.event_type.startsWith("data") ? "violet"
+                      : ev.event_type.startsWith("memory") ? "amber"
+                      : "slate"
+                  }
+                >
+                  {ev.label}
+                </Badge>
+                <span className="text-slate-500 truncate flex-1">
+                  {summarizeDetail(ev.detail)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* 删除确认弹窗 */}
+      {showDeleteModal && (
+        <div className="fixed inset-0 z-40 bg-black/70 flex items-center justify-center p-4">
+          <div className="card w-full max-w-md space-y-4 border-rose-900/60">
+            <div>
+              <h2 className="text-base font-semibold text-rose-300">
+                删除全部数据？
+              </h2>
+              <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+                这将永久删除本机保存的所有会话、消息、记忆和人格文件，
+                且<span className="text-rose-400 font-medium">不可恢复</span>。
+                模型供应商侧的数据不受本操作影响。
+              </p>
+            </div>
+            <div>
+              <label className="label">
+                请输入「删除」以确认
+              </label>
+              <input
+                className="input"
+                value={deleteText}
+                onChange={(e) => setDeleteText(e.target.value)}
+                placeholder="删除"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button className="btn-ghost" onClick={() => setShowDeleteModal(false)}>
+                取消
+              </button>
+              <button
+                className="btn-danger"
+                disabled={deleteText.trim() !== "删除" || deleting}
+                onClick={doDelete}
+              >
+                {deleting ? "删除中…" : "确认删除"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SettingRow({
+  label, desc, children,
+}: {
+  label: string;
+  desc?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="min-w-0">
+        <div className="text-sm text-slate-200">{label}</div>
+        {desc && <div className="text-[11px] text-slate-500 mt-0.5">{desc}</div>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function summarizeDetail(detail: Record<string, unknown>): string {
+  if (!detail || Object.keys(detail).length === 0) return "";
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(detail)) {
+    if (typeof v === "string" && v) parts.push(`${k}: ${v.slice(0, 40)}`);
+    else if (typeof v === "number" || typeof v === "boolean") parts.push(`${k}: ${v}`);
+    else if (Array.isArray(v) && v.length) parts.push(`${k}: ${v.length} 项`);
+  }
+  return parts.join(" · ");
+}

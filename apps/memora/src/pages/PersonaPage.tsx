@@ -1,0 +1,575 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api } from "../api";
+import type { PersonaProfile, PersonaVersion } from "../types";
+import { Badge, EmptyState, SectionTitle, formatTime } from "../components";
+
+interface Props {
+  profile: PersonaProfile | null;
+  onChange: () => void;
+  showToast: (kind: "ok" | "err", text: string) => void;
+}
+
+const LOCKABLE_SECTIONS = [
+  "stable_traits", "user_preferences", "relationship_state",
+  "memory_summary", "boundaries", "style_rules",
+];
+const SECTION_NAMES: Record<string, string> = {
+  stable_traits: "稳定人格设定", user_preferences: "用户偏好",
+  relationship_state: "关系状态", memory_summary: "记忆摘要",
+  boundaries: "安全边界", style_rules: "回复风格规则",
+};
+const IMPACT_LABEL: Record<string, string> = {
+  low: "低影响", medium: "中影响", high: "高影响",
+};
+
+function splitTopics(text: string): string[] {
+  return text
+    .split(/[,，、;；\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export default function PersonaPage({ profile, onChange, showToast }: Props) {
+  const [form, setForm] = useState<Record<string, any> | null>(null);
+  const [locks, setLocks] = useState<string[]>([]);
+  const [versions, setVersions] = useState<PersonaVersion[]>([]);
+  const [showVersions, setShowVersions] = useState(false);
+  const [expanded, setExpanded] = useState<string>("");
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [p, v] = await Promise.all([
+        api.getPersona(),
+        api.listPersonaVersions(),
+      ]);
+      setForm({
+        stable_traits: { ...p.persona.stable_traits },
+        user_preferences: {
+          ...p.persona.user_preferences,
+          disliked_topics_text: (p.persona.user_preferences.disliked_topics || []).join("、"),
+        },
+        relationship_state: { ...p.persona.relationship_state },
+        boundaries: {
+          ...p.persona.boundaries,
+          forbidden_text: (p.persona.boundaries.forbidden_topics || []).join("、"),
+        },
+        style_rules: {
+          do_text: (p.persona.style_rules.do || []).join("\n"),
+          dont_text: (p.persona.style_rules.dont || []).join("\n"),
+        },
+      });
+      setLocks(p.locked_fields || []);
+      setVersions(v);
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const persona = profile?.persona;
+
+  const buildPatch = (): Record<string, unknown> => {
+    if (!form || !persona) return {};
+    const patch: Record<string, unknown> = {};
+    const st = form.stable_traits;
+    const stOrig = persona.stable_traits;
+    if (
+      st.ai_name !== stOrig.ai_name ||
+      st.tone !== stOrig.tone ||
+      Number(st.humor_level) !== stOrig.humor_level ||
+      Number(st.directness) !== stOrig.directness ||
+      st.empathy_style !== stOrig.empathy_style
+    ) {
+      patch.stable_traits = {
+        ai_name: st.ai_name, tone: st.tone,
+        humor_level: Number(st.humor_level), directness: Number(st.directness),
+        empathy_style: st.empathy_style,
+      };
+    }
+    const up = form.user_preferences;
+    const upOrig = persona.user_preferences;
+    const upTopics = splitTopics(up.disliked_topics_text || "");
+    if (
+      up.preferred_name !== upOrig.preferred_name ||
+      up.preferred_response_length !== upOrig.preferred_response_length ||
+      up.advice_preference !== upOrig.advice_preference ||
+      JSON.stringify(upTopics) !== JSON.stringify(upOrig.disliked_topics || [])
+    ) {
+      patch.user_preferences = {
+        preferred_name: up.preferred_name,
+        disliked_topics: upTopics,
+        preferred_response_length: up.preferred_response_length,
+        advice_preference: up.advice_preference,
+      };
+    }
+    const rs = form.relationship_state;
+    const rsOrig = persona.relationship_state;
+    if (
+      rs.stage !== rsOrig.stage ||
+      Number(rs.intimacy_score) !== rsOrig.intimacy_score
+    ) {
+      patch.relationship_state = {
+        stage: rs.stage, intimacy_score: Number(rs.intimacy_score),
+      };
+    }
+    const bd = form.boundaries;
+    const bdTopics = splitTopics(bd.forbidden_text || "");
+    if (
+      JSON.stringify(bdTopics) !== JSON.stringify(persona.boundaries.forbidden_topics || []) ||
+      bd.crisis_policy !== persona.boundaries.crisis_policy
+    ) {
+      patch.boundaries = {
+        forbidden_topics: bdTopics, crisis_policy: bd.crisis_policy,
+      };
+    }
+    const sr = form.style_rules;
+    const doList = (sr.do_text || "").split("\n").map((s: string) => s.trim()).filter(Boolean);
+    const dontList = (sr.dont_text || "").split("\n").map((s: string) => s.trim()).filter(Boolean);
+    if (
+      JSON.stringify(doList) !== JSON.stringify(persona.style_rules.do || []) ||
+      JSON.stringify(dontList) !== JSON.stringify(persona.style_rules.dont || [])
+    ) {
+      patch.style_rules = { do: doList, dont: dontList };
+    }
+    return patch;
+  };
+
+  const dirty = useMemo(() => {
+    if (!form || !persona) return false;
+    try {
+      return JSON.stringify(buildPatch()) !== "{}";
+    } catch {
+      return false;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form, persona]);
+
+  const save = async () => {
+    const patch = buildPatch();
+    if (Object.keys(patch).length === 0) {
+      showToast("ok", "没有需要保存的修改");
+      return;
+    }
+    setSaving(true);
+    try {
+      const locked = new Set(locks);
+      const blocked = Object.keys(patch).filter((k) => locked.has(k));
+      if (blocked.length) {
+        showToast("err", `以下已锁定节不会保存：${blocked.map((b) => SECTION_NAMES[b] || b).join("、")}`);
+        const cleaned = Object.fromEntries(
+          Object.entries(patch).filter(([k]) => !locked.has(k)),
+        );
+        if (!Object.keys(cleaned).length) { setSaving(false); return; }
+        await api.patchPersona(cleaned);
+      } else {
+        await api.patchPersona(patch);
+      }
+      showToast("ok", "人格文件已更新（已写入版本历史）");
+      await load();
+      onChange();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleLock = async (section: string) => {
+    const next = locks.includes(section)
+      ? locks.filter((s) => s !== section)
+      : [...locks, section];
+    setLocks(next);
+    try {
+      await api.setPersonaLocks(next);
+      onChange();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+      setLocks(locks.includes(section) ? [...locks, section] : locks.filter((s) => s !== section));
+    }
+  };
+
+  const approveSug = async (id: string) => {
+    try {
+      await api.approveSuggestion(id);
+      showToast("ok", "已采纳该提议");
+      await load();
+      onChange();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const rejectSug = async (id: string) => {
+    try {
+      await api.rejectSuggestion(id);
+      showToast("ok", "已忽略该提议");
+      await load();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const rollback = async (versionId: string, ver: number) => {
+    if (!window.confirm(`回滚到版本 v${ver}？当前版本会保留在历史中。`)) return;
+    try {
+      await api.rollbackPersona(versionId);
+      showToast("ok", `已回滚到 v${ver}`);
+      await load();
+      onChange();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  if (!form || !persona) {
+    return (
+      <div className="flex-1 flex items-center justify-center">
+        <EmptyState icon="🎭" title="加载人格文件中…" />
+      </div>
+    );
+  }
+
+  const locked = (section: string) => locks.includes(section);
+  const pending = profile?.pending || [];
+  const st = form.stable_traits;
+  const up = form.user_preferences;
+  const rs = form.relationship_state;
+  const bd = form.boundaries;
+  const sr = form.style_rules;
+
+  return (
+    <div className="flex-1 overflow-y-auto">
+      <div className="max-w-3xl mx-auto p-5 space-y-4">
+        {/* 头部 */}
+        <div className="card">
+          <SectionTitle
+            title="人格卡"
+            desc={`当前版本 v${persona.version} · 更新于 ${formatTime(persona.updated_at || "")}。锁定的节不会被 AI 自动修改；重要变更由你确认。`}
+            right={
+              <button className="btn-ghost text-xs" onClick={() => setShowVersions(!showVersions)}>
+                {showVersions ? "收起历史" : `版本历史（${versions.length}）`}
+              </button>
+            }
+          />
+          {/* AI 提议 */}
+          {pending.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-xs text-amber-400 font-medium">
+                AI 提议的更新（{pending.length}）— 采纳后才会生效
+              </div>
+              {pending.map((s) => (
+                <div
+                  key={s.id}
+                  className="flex items-start gap-3 p-3 rounded-lg bg-amber-950/20 border border-amber-900/40"
+                >
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm text-slate-200">
+                      <span className="text-amber-400 font-mono text-xs">{s.field}</span>
+                      {" → "}
+                      <span className="break-all">{JSON.stringify(s.value)}</span>
+                    </div>
+                    <div className="text-xs text-slate-500 mt-1">
+                      理由：{s.reason || "（未说明）"} · {formatTime(s.created_at)}
+                    </div>
+                  </div>
+                  <Badge color={s.impact === "high" ? "rose" : s.impact === "medium" ? "amber" : "slate"}>
+                    {IMPACT_LABEL[s.impact] || s.impact}
+                  </Badge>
+                  <div className="flex gap-1.5 shrink-0">
+                    <button className="btn-primary !py-1 text-xs" onClick={() => approveSug(s.id)}>
+                      采纳
+                    </button>
+                    <button className="btn-ghost !py-1 text-xs" onClick={() => rejectSug(s.id)}>
+                      忽略
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 版本历史 */}
+        {showVersions && (
+          <div className="card space-y-2">
+            <SectionTitle title="版本历史" desc="每次变更都有 diff 记录，可一键回滚。" />
+            {versions.length === 0 && (
+              <div className="text-xs text-slate-500">暂无历史版本</div>
+            )}
+            {versions.map((v) => (
+              <div key={v.id} className="rounded-lg border border-slate-800 bg-slate-950/50">
+                <div className="flex items-center gap-2 px-3 py-2">
+                  <span className="text-xs font-mono text-amber-500">v{v.version}</span>
+                  <span className="text-xs text-slate-300 flex-1 truncate">{v.reason}</span>
+                  <span className="text-[10px] text-slate-600">
+                    {v.operator === "system" ? "系统" : "用户"} · {formatTime(v.created_at)}
+                  </span>
+                  <button
+                    className="text-[11px] text-slate-500 hover:text-slate-300 cursor-pointer px-1"
+                    onClick={() => setExpanded(expanded === v.id ? "" : v.id)}
+                  >
+                    {expanded === v.id ? "收起" : `diff(${v.diff?.length ?? 0})`}
+                  </button>
+                  <button
+                    className="btn-ghost !py-0.5 !px-2 text-[11px]"
+                    onClick={() => rollback(v.id, v.version)}
+                  >
+                    回滚
+                  </button>
+                </div>
+                {expanded === v.id && (
+                  <div className="px-3 pb-2.5 space-y-1">
+                    {(v.diff || []).length === 0 && (
+                      <div className="text-[11px] text-slate-600">无字段变化</div>
+                    )}
+                    {(v.diff || []).map((d, i) => (
+                      <div key={i} className="text-[11px] font-mono text-slate-400 break-all">
+                        <span className="text-slate-500">{d.path}</span>：
+                        <span className="text-rose-400/80">{JSON.stringify(d.old)}</span>
+                        {" → "}
+                        <span className="text-emerald-400/80">{JSON.stringify(d.new)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* 稳定人格设定 */}
+        <SectionCard
+          section="stable_traits" title={SECTION_NAMES.stable_traits}
+          desc="AI 的基本设定，变化最少。" locked={locked("stable_traits")}
+          onToggleLock={() => toggleLock("stable_traits")}
+        >
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="label">AI 的名字</label>
+              <input className="input" disabled={locked("stable_traits")}
+                value={st.ai_name} onChange={(e) => setForm({ ...form, stable_traits: { ...st, ai_name: e.target.value } })} />
+            </div>
+            <div>
+              <label className="label">语气</label>
+              <select className="input" disabled={locked("stable_traits")}
+                value={st.tone} onChange={(e) => setForm({ ...form, stable_traits: { ...st, tone: e.target.value } })}>
+                <option value="warm">温暖贴心</option>
+                <option value="calm">沉稳可靠</option>
+                <option value="playful">活泼开朗</option>
+                <option value="concise">简洁直接</option>
+              </select>
+            </div>
+            <div>
+              <label className="label">幽默程度：{st.humor_level}/5</label>
+              <input type="range" min={0} max={5} disabled={locked("stable_traits")}
+                className="w-full accent-amber-600"
+                value={st.humor_level} onChange={(e) => setForm({ ...form, stable_traits: { ...st, humor_level: e.target.value } })} />
+            </div>
+            <div>
+              <label className="label">直接程度：{st.directness}/5</label>
+              <input type="range" min={0} max={5} disabled={locked("stable_traits")}
+                className="w-full accent-amber-600"
+                value={st.directness} onChange={(e) => setForm({ ...form, stable_traits: { ...st, directness: e.target.value } })} />
+            </div>
+            <div className="col-span-2">
+              <label className="label">共情方式</label>
+              <select className="input" disabled={locked("stable_traits")}
+                value={st.empathy_style} onChange={(e) => setForm({ ...form, stable_traits: { ...st, empathy_style: e.target.value } })}>
+                <option value="validating">先验证情绪，再回应</option>
+                <option value="balanced">情绪与实际建议平衡</option>
+                <option value="practical">偏重实际建议</option>
+              </select>
+            </div>
+          </div>
+        </SectionCard>
+
+        {/* 用户偏好 */}
+        <SectionCard
+          section="user_preferences" title={SECTION_NAMES.user_preferences}
+          desc="你希望被怎么对待。" locked={locked("user_preferences")}
+          onToggleLock={() => toggleLock("user_preferences")}
+        >
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="label">喜欢的称呼</label>
+              <input className="input" disabled={locked("user_preferences")}
+                value={up.preferred_name} onChange={(e) => setForm({ ...form, user_preferences: { ...up, preferred_name: e.target.value } })}
+                placeholder="例如：阿蓝" />
+            </div>
+            <div>
+              <label className="label">回复长度</label>
+              <select className="input" disabled={locked("user_preferences")}
+                value={up.preferred_response_length} onChange={(e) => setForm({ ...form, user_preferences: { ...up, preferred_response_length: e.target.value } })}>
+                <option value="short">简短（2-4 句）</option>
+                <option value="medium">适中（一段左右）</option>
+                <option value="long">详细（可分段）</option>
+              </select>
+            </div>
+            <div className="col-span-2">
+              <label className="label">建议策略</label>
+              <select className="input" disabled={locked("user_preferences")}
+                value={up.advice_preference} onChange={(e) => setForm({ ...form, user_preferences: { ...up, advice_preference: e.target.value } })}>
+                <option value="listen_first">先倾听，我要建议时再说</option>
+                <option value="advice_when_asked">我问的时候可以给建议</option>
+              </select>
+            </div>
+            <div className="col-span-2">
+              <label className="label">不喜欢的话题（用顿号或逗号分隔）</label>
+              <input className="input" disabled={locked("user_preferences")}
+                value={up.disliked_topics_text} onChange={(e) => setForm({ ...form, user_preferences: { ...up, disliked_topics_text: e.target.value } })}
+                placeholder="例如：催婚、比较收入" />
+            </div>
+          </div>
+        </SectionCard>
+
+        {/* 关系状态 */}
+        <SectionCard
+          section="relationship_state" title={SECTION_NAMES.relationship_state}
+          desc="关系随信任自然发展，不会刻意推进。" locked={locked("relationship_state")}
+          onToggleLock={() => toggleLock("relationship_state")}
+        >
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="label">关系阶段</label>
+              <select className="input" disabled={locked("relationship_state")}
+                value={rs.stage} onChange={(e) => setForm({ ...form, relationship_state: { ...rs, stage: e.target.value } })}>
+                <option value="acquaintance">熟悉中</option>
+                <option value="trusted">比较信任</option>
+                <option value="close">亲密</option>
+              </select>
+            </div>
+            <div>
+              <label className="label">亲密度：{rs.intimacy_score}/100</label>
+              <input type="range" min={0} max={100} disabled={locked("relationship_state")}
+                className="w-full accent-amber-600 mt-2"
+                value={rs.intimacy_score} onChange={(e) => setForm({ ...form, relationship_state: { ...rs, intimacy_score: e.target.value } })} />
+            </div>
+          </div>
+        </SectionCard>
+
+        {/* 记忆摘要（只读） */}
+        <SectionCard
+          section="memory_summary" title={SECTION_NAMES.memory_summary}
+          desc="由已确认的记忆自动汇总，只读。可在「记忆」页管理来源。" locked={locked("memory_summary")}
+          onToggleLock={() => toggleLock("memory_summary")}
+        >
+          <div className="space-y-2 text-xs">
+            <SummaryList title="关键事实" items={persona.memory_summary?.key_facts || []} />
+            <SummaryList title="近期事件" items={persona.memory_summary?.recent_events || []} />
+            <SummaryList title="近期关注" items={persona.memory_summary?.active_concerns || []} />
+          </div>
+        </SectionCard>
+
+        {/* 边界 */}
+        <SectionCard
+          section="boundaries" title={SECTION_NAMES.boundaries}
+          desc="AI 的禁区。边界一旦设置，任何自动更新都不会绕过。" locked={locked("boundaries")}
+          onToggleLock={() => toggleLock("boundaries")}
+        >
+          <div className="space-y-3">
+            <div>
+              <label className="label">禁止提及的话题（用顿号或逗号分隔）</label>
+              <input className="input" disabled={locked("boundaries")}
+                value={bd.forbidden_text} onChange={(e) => setForm({ ...form, boundaries: { ...bd, forbidden_text: e.target.value } })}
+                placeholder="例如：我的体重、家庭收入" />
+            </div>
+            <div>
+              <label className="label">危机策略</label>
+              <select className="input" disabled={locked("boundaries")}
+                value={bd.crisis_policy} onChange={(e) => setForm({ ...form, boundaries: { ...bd, crisis_policy: e.target.value } })}>
+                <option value="standard">标准（识别危机并转介资源）</option>
+                <option value="strict">严格（模板优先，最低自由度）</option>
+              </select>
+            </div>
+          </div>
+        </SectionCard>
+
+        {/* 回复风格 */}
+        <SectionCard
+          section="style_rules" title={SECTION_NAMES.style_rules}
+          desc="每行一条规则。" locked={locked("style_rules")}
+          onToggleLock={() => toggleLock("style_rules")}
+        >
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="label">要做 ✅</label>
+              <textarea className="input resize-none font-normal" rows={5} disabled={locked("style_rules")}
+                value={sr.do_text} onChange={(e) => setForm({ ...form, style_rules: { ...sr, do_text: e.target.value } })} />
+            </div>
+            <div>
+              <label className="label">不要做 🚫</label>
+              <textarea className="input resize-none font-normal" rows={5} disabled={locked("style_rules")}
+                value={sr.dont_text} onChange={(e) => setForm({ ...form, style_rules: { ...sr, dont_text: e.target.value } })} />
+            </div>
+          </div>
+        </SectionCard>
+
+        {/* 保存条 */}
+        <div className="sticky bottom-0 -mx-5 px-5 py-3 bg-slate-950/90 backdrop-blur border-t border-slate-800 flex items-center justify-between">
+          <div className="text-xs text-slate-500">
+            {dirty ? "有未保存的修改" : "所有修改已保存"}
+          </div>
+          <div className="flex gap-2">
+            <button className="btn-ghost" onClick={load} disabled={saving}>
+              放弃修改
+            </button>
+            <button className="btn-primary" onClick={save} disabled={saving || !dirty}>
+              {saving ? "保存中…" : "保存人格卡"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SectionCard({
+  title, desc, locked: isLocked, onToggleLock, children,
+}: {
+  section: string;
+  title: string;
+  desc?: string;
+  locked: boolean;
+  onToggleLock: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={`card ${isLocked ? "opacity-80" : ""}`}>
+      <SectionTitle
+        title={title}
+        desc={desc}
+        right={
+          <button
+            onClick={onToggleLock}
+            title={isLocked ? "已锁定：AI 不会自动修改，点击解锁" : "点击锁定：禁止任何自动修改"}
+            className={`text-lg cursor-pointer select-none ${isLocked ? "" : "opacity-40 hover:opacity-80"}`}
+          >
+            {isLocked ? "🔒" : "🔓"}
+          </button>
+        }
+      />
+      {children}
+    </div>
+  );
+}
+
+function SummaryList({ title, items }: { title: string; items: string[] }) {
+  return (
+    <div>
+      <div className="text-slate-500 mb-1">{title}</div>
+      {items.length === 0 ? (
+        <div className="text-slate-700">（空）</div>
+      ) : (
+        <ul className="space-y-0.5">
+          {items.map((item, i) => (
+            <li key={i} className="text-slate-300">· {item}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}

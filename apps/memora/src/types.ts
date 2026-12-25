@@ -1,0 +1,200 @@
+// ── Memora 前端类型定义（与后端 /api/v1 对齐）──
+
+export interface SessionItem {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  emotion?: string;
+  message_count?: number;
+}
+
+export interface MessageItem {
+  id: number;
+  message_id: string;
+  session_id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  sensitivity?: string;
+  status?: string;
+  created_at: string;
+}
+
+export type MemoryType =
+  | "fact" | "preference" | "event" | "emotion" | "relationship" | "boundary";
+export type MemoryStatus = "candidate" | "confirmed" | "disabled" | "deleted" | "expired";
+
+export interface MemoryItem {
+  id: string;
+  session_id?: string;
+  type: MemoryType;
+  content: string;
+  detail?: string;
+  source_message_ids?: string[];
+  confidence: number;
+  sensitivity: "normal" | "sensitive";
+  status: MemoryStatus;
+  requires_confirmation: boolean;
+  locked: boolean;
+  created_at: string;
+  updated_at: string;
+  expires_at?: string;
+}
+
+export interface Persona {
+  persona_id?: string;
+  user_id?: string;
+  version: number;
+  status?: string;
+  updated_at?: string;
+  stable_traits: {
+    ai_name: string;
+    address_style?: string;
+    tone: string;
+    humor_level: number;
+    directness: number;
+    empathy_style: string;
+  };
+  user_preferences: {
+    preferred_name: string;
+    disliked_topics: string[];
+    preferred_response_length: string;
+    advice_preference: string;
+  };
+  relationship_state: {
+    stage: string;
+    intimacy_score: number;
+    recent_emotional_baseline?: string;
+    interaction_rhythm?: string;
+  };
+  memory_summary: {
+    key_facts: string[];
+    recent_events: string[];
+    active_concerns: string[];
+  };
+  boundaries: {
+    forbidden_topics: string[];
+    no_memory_topics: string[];
+    crisis_policy: string;
+  };
+  safety: {
+    minor_flag: boolean;
+    vulnerability_flag: boolean;
+    dependency_risk: string;
+  };
+  style_rules: {
+    do: string[];
+    dont: string[];
+    fallback_phrases?: string[];
+  };
+}
+
+export interface PersonaProfile {
+  user_id?: string;
+  persona: Persona;
+  version: number;
+  locked_fields: string[];
+  pending: PersonaSuggestion[];
+}
+
+export interface PersonaSuggestion {
+  id: string;
+  field: string;
+  value: unknown;
+  reason: string;
+  impact: "low" | "medium" | "high";
+  created_at: string;
+  status?: string;
+}
+
+export interface PersonaVersion {
+  id: string;
+  version: number;
+  reason: string;
+  operator: string;
+  created_at: string;
+  diff: Array<{ path: string; old: unknown; new: unknown }>;
+  source_refs?: string[];
+}
+
+export interface PrivacySettings {
+  memory_enabled: boolean;
+  retention_days: number;
+  no_memory_topics: string[];
+  onboarding_done: boolean;
+  extraction_llm: boolean;
+  persona_llm_suggest: boolean;
+}
+
+export interface AuditEvent {
+  id: number;
+  event_type: string;
+  label: string;
+  actor: string;
+  object_type: string;
+  object_id: string;
+  detail: Record<string, unknown>;
+  trace_id: string;
+  created_at: string;
+}
+
+export interface ProviderDef {
+  slug: string;
+  name: string;
+  base_url: string;
+  note: string;
+  is_local: boolean;
+  needs_key: boolean;
+}
+
+export interface LLMConfig {
+  provider: string;
+  base_url: string;
+  api_key: string;
+  model: string;
+  configured: boolean;
+}
+
+export interface CrisisResource {
+  name: string;
+  number: string;
+  note: string;
+}
+
+export interface SafetyResources {
+  emergency: string[];
+  hotlines: CrisisResource[];
+  disclaimer?: string;
+}
+
+export interface MemoryStats {
+  total: number;
+  by_status: Record<string, number>;
+}
+
+export interface Stats {
+  sessions: number;
+  memories: MemoryStats;
+  audit_count: number;
+  jobs_pending: number;
+  llm_configured: boolean;
+  settings: PrivacySettings;
+}
+
+// SSE 事件负载
+export interface ChatMetaEvent {
+  session_id: string;
+  trace_id: string;
+  new_session: boolean;
+}
+export interface ChatDoneEvent {
+  session_id: string;
+  trace_id: string;
+  message_id?: string;
+  safety_level?: string;
+  memory_count?: number;
+  llm_configured?: boolean;
+  template_mode?: boolean;
+  failed?: boolean;
+  replaced?: boolean;
+}
