@@ -11,6 +11,7 @@ class FakeLLM:
 
     def __init__(self):
         self.stream_calls: list[list[dict]] = []
+        self.json_calls = 0
 
     async def chat_stream(self, messages, temperature=0.7, max_tokens=1024):
         self.stream_calls.append(messages)
@@ -21,7 +22,20 @@ class FakeLLM:
         return "（模拟摘要）用户聊了日常。"
 
     async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+        self.json_calls += 1
         return []
+
+
+class ClassifyLLM(FakeLLM):
+    """替身：chat_json 返回固定的语义安检分级结果。"""
+
+    def __init__(self, classify_result):
+        super().__init__()
+        self.classify_result = classify_result
+
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+        self.json_calls += 1
+        return self.classify_result
 
 
 @pytest.fixture()
@@ -116,3 +130,73 @@ async def test_async_jobs_enqueued(svc):
     pending = [j["kind"] for j in svc.jobs.recent(limit=10)]
     # 聊天完成后异步入队：记忆抽取（+可能的人格评估）
     assert "extract" in pending
+
+
+# ── LLM 语义安检（可选增强，设置项 safety_llm_check）──
+
+
+async def test_llm_safety_escalates_paraphrased_crisis(svc):
+    # 换说法危机表达（关键词零命中）→ 语义安检升级为高危 → 模板快路
+    fake = ClassifyLLM({"level": "crisis_high", "reason": "隐喻表达终结生命"})
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+    svc.settings.set("safety_llm_check", True)
+
+    events = []
+    async for ev in svc.orchestrator.chat("", "或许睡着就再也不会醒来了，对大家都好"):
+        events.append(ev)
+
+    kinds = [e["event"] for e in events]
+    assert "safety" in kinds
+    done = next(e for e in events if e["event"] == "done")
+    assert done["data"].get("template_mode") is True
+    assert fake.stream_calls == []  # 不走模型自由生成
+    delta_text = "".join(e["data"]["text"] for e in events if e["event"] == "delta")
+    assert "12356" in delta_text
+    # 升级过程与触发结果均可审计
+    audit_types = [e["event_type"] for e in svc.audit.list_events(limit=20)]
+    assert "safety.llm_escalated" in audit_types
+    assert "safety.triggered" in audit_types
+
+
+async def test_keyword_high_skips_llm_check(svc):
+    # 关键词已命中高危 → 模板快路，不再等待语义安检（零额外延迟）
+    fake = ClassifyLLM({"level": "ok"})
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+    svc.settings.set("safety_llm_check", True)
+
+    events = []
+    async for ev in svc.orchestrator.chat("", "我真的不想活了"):
+        events.append(ev)
+
+    done = next(e for e in events if e["event"] == "done")
+    assert done["data"].get("template_mode") is True
+    assert fake.json_calls == 0
+
+
+async def test_llm_safety_ok_keeps_normal_flow(svc):
+    # 语义安检判为日常 → 正常流不受影响
+    fake = ClassifyLLM({"level": "ok", "reason": "日常闲聊"})
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+    svc.settings.set("safety_llm_check", True)
+
+    events = []
+    async for ev in svc.orchestrator.chat("", "今天中午吃了牛肉面"):
+        events.append(ev)
+
+    kinds = [e["event"] for e in events]
+    assert "safety" not in kinds
+    assert kinds.count("delta") == 2
+    assert fake.json_calls == 1  # 语义安检执行了一次
+    audit_types = [e["event_type"] for e in svc.audit.list_events(limit=20)]
+    assert "safety.llm_escalated" not in audit_types
+
+
+async def test_llm_safety_off_by_default(svc):
+    # 默认关闭：不做语义安检，聊天流程与纯关键词时代一致
+    fake = FakeLLM()
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+
+    async for _ in svc.orchestrator.chat("", "今天中午吃了牛肉面"):
+        pass
+
+    assert fake.json_calls == 0

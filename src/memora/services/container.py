@@ -56,7 +56,9 @@ class Services:
         self.intimacies = IntimacyStore(self.db)
 
         # 服务层
-        self.safety = SafetyService()
+        # llm_provider 用懒引用（与 intimacy_service 一致）：调用时才解析当前
+        # 模型配置，测试替换 svc.get_llm 亦能生效。
+        self.safety = SafetyService(llm_provider=lambda: self.get_llm())
         self.memory_service = MemoryService(
             self.memories, self.settings, self.audit, self.get_llm,
             job_store=self.jobs, vector_store=self.vectors,

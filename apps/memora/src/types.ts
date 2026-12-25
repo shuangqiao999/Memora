@@ -128,6 +128,7 @@ export interface PrivacySettings {
   extraction_llm: boolean;
   persona_llm_suggest: boolean;
   graph_llm_edges: boolean;
+  safety_llm_check: boolean;
 }
 
 export interface AuditEvent {

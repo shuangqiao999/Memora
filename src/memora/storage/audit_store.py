@@ -19,6 +19,7 @@ EVENT_LABELS = {
     "persona.suggestion_approved": "人格提议已采纳",
     "persona.suggestion_rejected": "人格提议已忽略",
     "safety.triggered": "安全策略已触发",
+    "safety.llm_escalated": "语义安检升级了风险等级",
     "safety.minor_detected": "检测到可能未成年",
     "safety.dependency_flagged": "检测到依赖风险信号",
     "data.exported": "数据已导出",

@@ -84,7 +84,10 @@ class MemoraConfig:
 
         # ── 安全与危机（设计书 §5.6）──
         self.safety_enabled = os.getenv("MEMORA_SAFETY", "1") == "1"
+        # LLM 语义安检：部署级强制开关（用户开关在隐私设置 safety_llm_check，
+        # 两者取或）；超时即放弃语义结果、回退关键词基线，绝不阻断聊天。
         self.safety_llm_check = os.getenv("MEMORA_SAFETY_LLM", "0") == "1"
+        self.safety_llm_timeout = float(os.getenv("MEMORA_SAFETY_LLM_TIMEOUT", "8.0"))
 
         # ── LLM 容错（参照 StrategyForge core/config.py 模式）──
         self.llm_max_retries = int(os.getenv("MEMORA_LLM_MAX_RETRIES", "3"))

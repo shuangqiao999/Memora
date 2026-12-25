@@ -31,6 +31,7 @@ _SETTINGS_KEYS = {
     "extraction_llm": bool,
     "persona_llm_suggest": bool,
     "graph_llm_edges": bool,
+    "safety_llm_check": bool,
 }
 
 

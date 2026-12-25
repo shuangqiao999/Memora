@@ -154,6 +154,7 @@ DEFAULT_SETTINGS: dict = {
     "extraction_llm": True,        # 是否允许模型抽取记忆
     "persona_llm_suggest": True,   # 是否允许 AI 提议人格更新
     "graph_llm_edges": False,      # 图谱是否启用 LLM 关系边（消耗 token，默认关）
+    "safety_llm_check": False,     # LLM 语义安检（消耗 token，默认关；关键词安检始终生效）
 }
 
 

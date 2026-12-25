@@ -140,6 +140,29 @@ export default function PrivacyPage({
           </SettingRow>
         </div>
 
+        {/* 安全护栏 */}
+        <div className="card space-y-3">
+          <SectionTitle
+            title="安全护栏"
+            desc="危机关键词安检始终在本地生效；以下增强项为可选。"
+          />
+          <SettingRow
+            label="LLM 语义安检"
+            desc={
+              "调用所选模型对每条消息做语义级安全判断，识别换说法表达的危机信号" +
+              "（隐喻、委婉表达等关键词漏检的情况）。只升级不降级，判断失败自动回退关键词安检。" +
+              "会消耗 token，并让每条回复多等几秒。"
+            }
+          >
+            <Toggle
+              checked={form.safety_llm_check}
+              onChange={(v) =>
+                patch({ safety_llm_check: v }, v ? "LLM 语义安检已开启" : "LLM 语义安检已关闭")
+              }
+            />
+          </SettingRow>
+        </div>
+
         {/* 数据留存 */}
         <div className="card space-y-3">
           <SectionTitle

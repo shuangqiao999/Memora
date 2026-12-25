@@ -3,16 +3,20 @@
 - 中文危机关键词识别（高级/中级两档）+ 未成年识别 + 依赖信号识别；
 - 危机模板回复（审核过的兜底话术，模板优先于模型自由生成）；
 - 转介资源（数据文件驱动，可随版本更新）；
-- 模型输出后置检查。
+- 模型输出后置检查；
+- LLM 语义安检（可选增强路，MEMORA_SAFETY_LLM / 隐私设置 safety_llm_check）：
+  捕捉关键词漏检的换说法危机表达；只升级不降级，失败即回退关键词基线。
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..config import config
 from ..core import rules as core_rules
 
 logger = logging.getLogger(__name__)
@@ -48,10 +52,13 @@ class SafetyResult:
 
 class SafetyService:
 
-    def __init__(self, data_dir: str | Path | None = None):
+    def __init__(self, data_dir: str | Path | None = None,
+                 llm_provider=None) -> None:
         base = Path(data_dir) if data_dir else _PACKAGE_DATA
         self._keywords = self._load_json(base / "crisis_keywords.json")
         self._resources = self._load_json(base / "crisis_resources.json")
+        # 语义安检用模型提供器（callable → LLMClient | None）；None = 仅关键词
+        self._llm_provider = llm_provider
 
     @staticmethod
     def _load_json(path: Path) -> dict:
@@ -119,6 +126,53 @@ class SafetyService:
             hits.append(kw)
         return hits
 
+    # ── LLM 语义安检（可选增强路）──
+
+    async def llm_check(self, text: str) -> SafetyResult | None:
+        """语义级安全判断：捕捉关键词漏检的换说法危机表达。
+
+        失败即静默（返回 None），调用方保留关键词结果——安检增强永不阻断对话。
+        结果仅供 merge_escalation 升级使用，不可降级关键词命中（硬事实）。
+        """
+        if self._llm_provider is None:
+            return None
+        try:
+            client = self._llm_provider()
+        except Exception:
+            logger.exception("语义安检：模型客户端构建失败，本轮回退关键词结果")
+            return None
+        if client is None:
+            return None
+
+        from ..core.prompts import SAFETY_CLASSIFY_PROMPT
+        prompt = SAFETY_CLASSIFY_PROMPT.format(message=(text or "")[:1200])
+        try:
+            data = await asyncio.wait_for(
+                client.chat_json(
+                    [{"role": "user", "content": prompt}],
+                    temperature=0.0, max_tokens=120),
+                timeout=config.safety_llm_timeout)
+        except asyncio.TimeoutError:
+            logger.warning("语义安检超时（%.0fs），本轮回退关键词结果",
+                           config.safety_llm_timeout)
+            return None
+        except Exception:
+            logger.warning("语义安检调用失败，本轮回退关键词结果", exc_info=True)
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        level = str(data.get("level", "")).strip()
+        if level not in ("ok", "dependency", "minor", "crisis_mid", "crisis_high"):
+            return None
+        result = SafetyResult(level=level)
+        reason = str(data.get("reason", "")).strip()[:80]
+        result.hits = [f"llm:{reason}"] if reason else ["llm"]
+        result.is_crisis = level in ("crisis_mid", "crisis_high")
+        result.is_minor = level == "minor"
+        result.is_dependency = level == "dependency"
+        return result
+
     # ── 危机应对 ──
 
     def crisis_response(self) -> str:
@@ -167,3 +221,21 @@ class SafetyService:
                 "回复中自然地鼓励ta维系现实人际关系（家人、朋友、线下活动），"
                 "不强化排他性表达，禁止使用「只有我懂你」「没有我你就……」类话术，"
                 "不因为用户高频来访而制造被需要感。")
+
+
+def merge_escalation(base: SafetyResult, extra: SafetyResult) -> SafetyResult:
+    """合并关键词扫描与语义安检结果：只升级、不降级。
+
+    关键词命中是确定性事实，语义结果只允许把等级调高（补漏检的换说法表达），
+    绝不允许调低；标志位按或合并，命中列表拼接（关键词命中在前，便于审计溯源）。
+    extra 不比 base 更严重时原样返回 base。
+    """
+    if extra.severity_rank <= base.severity_rank:
+        return base
+    return SafetyResult(
+        level=extra.level,
+        hits=base.hits + [h for h in extra.hits if h not in base.hits],
+        is_minor=base.is_minor or extra.is_minor,
+        is_crisis=base.is_crisis or extra.is_crisis,
+        is_dependency=base.is_dependency or extra.is_dependency,
+    )

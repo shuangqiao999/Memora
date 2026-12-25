@@ -17,7 +17,7 @@ from typing import AsyncIterator
 
 from ..config import config
 from ..core.llm_client import LLMError
-from .safety import SafetyResult, SafetyService
+from .safety import SafetyResult, SafetyService, merge_escalation
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,21 @@ class Orchestrator:
         safety = SafetyResult()
         if config.safety_enabled:
             safety = svc.safety.scan(message)
+
+        # ── 1b. LLM 语义安检（可选增强，默认关；环境变量或隐私设置任一开启）──
+        # 关键词已命中高危 → 直接走模板快路，不再等模型；语义结果只升级不降级，
+        # 失败/超时自动回退关键词基线，绝不阻断对话。
+        if (config.safety_enabled and safety.level != "crisis_high"
+                and (config.safety_llm_check
+                     or svc.settings.get("safety_llm_check", False))):
+            extra = await svc.safety.llm_check(message)
+            if extra is not None and extra.severity_rank > safety.severity_rank:
+                svc.audit.add("safety.llm_escalated", object_type="session",
+                              object_id=session_id,
+                              detail={"from": safety.level, "to": extra.level,
+                                      "reason": extra.hits},
+                              trace_id=trace_id, actor="system")
+                safety = merge_escalation(safety, extra)
 
         if safety.level == "crisis_high":
             # 高级危机：模板优先，不走模型自由生成（设计书 §5.6）

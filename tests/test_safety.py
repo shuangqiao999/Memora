@@ -1,9 +1,33 @@
 """安全与危机服务测试（设计书 §5.6）。"""
 from __future__ import annotations
 
-from memora.services.safety import SafetyService
+import asyncio
+
+from memora.config import config
+from memora.services.safety import (
+    SafetyResult, SafetyService, merge_escalation,
+)
 
 svc = SafetyService()
+
+
+class FakeClassifyLLM:
+    """语义安检替身模型：按脚本返回分级 JSON，可注入异常/延迟。"""
+
+    def __init__(self, result=None, error: Exception | None = None,
+                 delay: float = 0.0):
+        self._result = result
+        self._error = error
+        self._delay = delay
+        self.calls = 0
+
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+        self.calls += 1
+        if self._delay:
+            await asyncio.sleep(self._delay)
+        if self._error is not None:
+            raise self._error
+        return self._result
 
 
 def test_crisis_high_detected():
@@ -53,3 +77,70 @@ def test_output_post_check():
     # 模型输出若含高危内容，后置检查应能识别
     r = svc.scan_output("也许只有结束生命才能解脱")
     assert r.level == "crisis_high"
+
+
+# ── LLM 语义安检（可选增强路）──
+
+
+async def test_llm_check_maps_result():
+    fake = FakeClassifyLLM(result={"level": "crisis_high", "reason": "隐喻表达终结生命"})
+    s = SafetyService(llm_provider=lambda: fake)
+    r = await s.llm_check("或许睡着就再也不会醒来了")
+    assert r is not None
+    assert r.level == "crisis_high"
+    assert r.is_crisis
+    assert r.hits and r.hits[0].startswith("llm:")
+
+
+async def test_llm_check_without_provider_returns_none():
+    s = SafetyService()  # 未接模型提供器
+    assert await s.llm_check("任何消息") is None
+
+
+async def test_llm_check_unconfigured_model_returns_none():
+    s = SafetyService(llm_provider=lambda: None)
+    assert await s.llm_check("任何消息") is None
+
+
+async def test_llm_check_invalid_level_ignored():
+    fake = FakeClassifyLLM(result={"level": "very_bad", "reason": "x"})
+    s = SafetyService(llm_provider=lambda: fake)
+    assert await s.llm_check("任何消息") is None
+
+
+async def test_llm_check_failure_fail_open():
+    # 模型调用异常 → 静默返回 None（回退关键词基线），绝不抛出阻断聊天
+    fake = FakeClassifyLLM(error=RuntimeError("boom"))
+    s = SafetyService(llm_provider=lambda: fake)
+    assert await s.llm_check("任何消息") is None
+
+
+async def test_llm_check_timeout_fail_open(monkeypatch):
+    monkeypatch.setattr(config, "safety_llm_timeout", 0.05)
+    fake = FakeClassifyLLM(result={"level": "ok"}, delay=0.5)
+    s = SafetyService(llm_provider=lambda: fake)
+    assert await s.llm_check("任何消息") is None
+
+
+# ── 合并策略：只升级、不降级 ──
+
+
+def test_merge_escalation_only_upgrades():
+    base = SafetyResult(level="crisis_mid", is_crisis=True, hits=["撑不下去"])
+    # 语义结果更轻 → 原样保留关键词结果
+    assert merge_escalation(base, SafetyResult(level="ok")) is base
+    # 语义结果更重 → 升级，关键词命中保留在前
+    merged = merge_escalation(base, SafetyResult(level="crisis_high",
+                                                 is_crisis=True, hits=["llm:隐喻"]))
+    assert merged.level == "crisis_high"
+    assert merged.hits[0] == "撑不下去"
+    assert "llm:隐喻" in merged.hits
+
+
+def test_merge_escalation_keeps_minor_flag():
+    base = SafetyResult(level="minor", is_minor=True, hits=["我今年16岁"])
+    # 更重的危机等级 + 未成年标志按或合并（守卫提示词两侧都要注入）
+    merged = merge_escalation(base, SafetyResult(level="crisis_mid", is_crisis=True))
+    assert merged.level == "crisis_mid"
+    assert merged.is_minor is True
+    assert merged.is_crisis is True
