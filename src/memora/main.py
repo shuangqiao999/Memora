@@ -26,29 +26,35 @@ def _open_browser_when_ready(port: int, timeout_s: float = 30.0) -> None:
 
 
 def main() -> None:
+    import os
+
     import uvicorn
 
     from .config import config
 
-    if getattr(sys, "frozen", False):
-        # 冻结环境：直接传 app 对象（字符串导入在打包后不可靠），并打开浏览器
-        import ctypes
+    # 桌面模式：由 Tauri 壳以内置 sidecar 方式拉起（CREATE_NO_WINDOW），
+    # 不打开浏览器、不打印控制台横幅——界面由桌面窗口承载。
+    desktop_mode = os.environ.get("MEMORA_DESKTOP", "") == "1"
 
+    if getattr(sys, "frozen", False):
+        # 冻结环境：直接传 app 对象（字符串导入在打包后不可靠）
         from .api import app
 
-        try:
-            ctypes.windll.kernel32.SetConsoleTitleW(
-                "Memora 本地服务（关闭此窗口即可退出）")
-        except Exception:
-            pass
-        from .config import config as _cfg
-        print("=" * 52)
-        print("  Memora 正在启动：http://127.0.0.1:"
-              f"{_cfg.port}  （浏览器将自动打开）")
-        print(f"  数据目录：{_cfg.data_dir}")
-        print("  关闭本窗口即可停止服务")
-        print("=" * 52)
-        _open_browser_when_ready(config.port)
+        if not desktop_mode:
+            import ctypes
+
+            try:
+                ctypes.windll.kernel32.SetConsoleTitleW(
+                    "Memora 本地服务（关闭此窗口即可退出）")
+            except Exception:
+                pass
+            print("=" * 52)
+            print("  Memora 正在启动：http://127.0.0.1:"
+                  f"{config.port}  （浏览器将自动打开）")
+            print(f"  数据目录：{config.data_dir}")
+            print("  关闭本窗口即可停止服务")
+            print("=" * 52)
+            _open_browser_when_ready(config.port)
         uvicorn.run(app, host=config.host, port=config.port, log_level="info")
     else:
         uvicorn.run(

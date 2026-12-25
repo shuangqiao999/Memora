@@ -12,6 +12,9 @@ data/secret.key
 data/memora_config.json
 apps/memora/node_modules/
 apps/memora/dist/
+apps/memora/src-tauri/target/
+apps/memora/src-tauri/resources/
+apps/memora/src-tauri/gen/
 dist-package/
 installer-output/
 packaging/memora.ico

@@ -69,6 +69,17 @@ export default function App() {
     refreshPendingCount();
   }, [refreshSettings, refreshPersona, refreshPendingCount]);
 
+  // 桌面版：本地后端需要几秒启动，未就绪时每 2 秒自动重试直至加载成功
+  useEffect(() => {
+    if (settings) return;
+    const timer = window.setInterval(() => {
+      refreshSettings();
+      refreshPersona();
+      refreshPendingCount();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [settings, refreshSettings, refreshPersona, refreshPendingCount]);
+
   const badgeFor = (key: PageKey): number => {
     if (key === "memory") return pendingCount;
     return 0;
