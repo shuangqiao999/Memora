@@ -338,6 +338,23 @@ async def set_persona_locks(req: LocksRequest, request: Request):
     return svc.persona_service.set_locks(req.fields)
 
 
+@router.get("/intimacy")
+async def get_intimacy(request: Request):
+    """当前亲密度（只读）— LLM 按最近聊天内容自动评估，不可手动修改。"""
+    svc = _svc(request)
+    return svc.intimacy_service.current()
+
+
+@router.get("/intimacy/history")
+async def get_intimacy_history(
+        request: Request,
+        limit: int = Query(default=20, ge=1, le=200)):
+    """亲密度评估历史（最新在前），用于趋势展示。"""
+    svc = _svc(request)
+    return {"history": svc.intimacies.list_recent(limit=limit),
+            "current": svc.intimacy_service.current()}
+
+
 @router.post("/persona/suggestions/{suggestion_id}/approve")
 async def approve_suggestion(suggestion_id: str, request: Request):
     svc = _svc(request)

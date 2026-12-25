@@ -2,7 +2,8 @@
 
 表清单：users / sessions / messages / memories / persona_profiles /
 persona_versions / audit_events / settings / jobs（异步任务 outbox）/
-vec_meta（向量索引元信息：模型、维度、最近错误）。
+vec_meta（向量索引元信息：模型、维度、最近错误）/
+intimacy_evals（亲密度自动评估历史，LLM 按聊天内容打分 -100~+100）。
 """
 from __future__ import annotations
 
@@ -132,6 +133,16 @@ CREATE TABLE IF NOT EXISTS memory_relations (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_relations_pair
     ON memory_relations(source_id, target_id);
 CREATE INDEX IF NOT EXISTS idx_relations_target ON memory_relations(target_id);
+
+CREATE TABLE IF NOT EXISTS intimacy_evals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    score       INTEGER NOT NULL,
+    level       TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    session_id  TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_intimacy_time ON intimacy_evals(id DESC);
 """
 
 # 默认隐私设置（设计书 §5.7）

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import type { PersonaProfile, PersonaVersion } from "../types";
+import type { IntimacyState, PersonaProfile, PersonaVersion } from "../types";
 import { Badge, EmptyState, SectionTitle, formatTime } from "../components";
 
 interface Props {
@@ -36,6 +36,7 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
   const [showVersions, setShowVersions] = useState(false);
   const [expanded, setExpanded] = useState<string>("");
   const [saving, setSaving] = useState(false);
+  const [intimacy, setIntimacy] = useState<IntimacyState | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -63,6 +64,12 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       setVersions(v);
     } catch (e) {
       showToast("err", (e as Error).message);
+    }
+    // 亲密度只读展示：失败不影响人格页主体
+    try {
+      setIntimacy(await api.getIntimacy());
+    } catch {
+      setIntimacy(null);
     }
   }, [showToast]);
 
@@ -244,6 +251,64 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
   return (
     <div className="flex-1 overflow-y-auto">
       <div className="max-w-3xl mx-auto p-5 space-y-4">
+        {/* 亲密度（自动评估，只读）— 放在最前，醒目展示 */}
+        <div className="card !border-rose-900/40 bg-gradient-to-br from-rose-950/20 to-slate-950/40">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-slate-200">亲密度</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                由 AI 根据最近聊天内容自动评估（-100 ~ +100），不可手动修改
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              {intimacy && intimacy.score !== null ? (
+                <>
+                  <span
+                    className={`text-3xl font-bold font-mono ${
+                      intimacy.score >= 0 ? "text-rose-400" : "text-slate-400"
+                    }`}
+                  >
+                    {intimacy.score > 0 ? `+${intimacy.score}` : intimacy.score}
+                  </span>
+                  <div className="text-sm text-slate-300 mt-0.5">{intimacy.level}</div>
+                </>
+              ) : (
+                <span className="text-sm text-slate-500">尚未评估</span>
+              )}
+            </div>
+          </div>
+          {intimacy && intimacy.score !== null && (
+            <>
+              {/* -100 ~ +100 刻度条与当前位置标记 */}
+              <div className="relative mt-3 h-2 rounded-full bg-slate-800">
+                <div className="absolute left-1/2 top-[-3px] h-[14px] w-px bg-slate-600" />
+                <div
+                  className="absolute top-[-4px] h-[16px] w-[3px] rounded-full bg-rose-400 shadow-[0_0_6px_rgba(251,113,133,0.8)]"
+                  style={{
+                    left: `calc(${(((intimacy.score + 100) / 200) * 100).toFixed(1)}% - 1.5px)`,
+                  }}
+                />
+              </div>
+              <div className="flex justify-between text-[10px] text-slate-600 mt-1 font-mono">
+                <span>-100 疏远</span>
+                <span>0</span>
+                <span>+100 亲密</span>
+              </div>
+              <div className="text-xs text-slate-400 mt-2">
+                {intimacy.reason || "（无评估说明）"}
+                <span className="text-slate-600">
+                  {" "}· 更新于 {formatTime(intimacy.updated_at || "")} · 累计评估 {intimacy.eval_count} 次
+                </span>
+              </div>
+            </>
+          )}
+          {intimacy && intimacy.score === null && (
+            <div className="text-xs text-slate-500 mt-2">
+              聊过几轮后会自动评估并显示在这里；评估只看聊天内容，与消息条数无关。
+            </div>
+          )}
+        </div>
+
         {/* 头部 */}
         <div className="card">
           <SectionTitle

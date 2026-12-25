@@ -1,9 +1,9 @@
 // ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
 import type {
-  AuditEvent, ChatDoneEvent, ChatMetaEvent, EmbeddingConfig, LLMConfig,
-  MemoryItem, MemoryGraph, MemoryStats, PersonaProfile, PersonaSuggestion,
-  PersonaVersion, PrivacySettings, ProviderDef, QQConfig, SafetyResources,
-  SessionItem, MessageItem, Stats,
+  AuditEvent, ChatDoneEvent, ChatMetaEvent, EmbeddingConfig, IntimacyState,
+  LLMConfig, MemoryItem, MemoryGraph, MemoryStats, PersonaProfile,
+  PersonaSuggestion, PersonaVersion, PrivacySettings, ProviderDef, QQConfig,
+  SafetyResources, SessionItem, MessageItem, Stats,
 } from "./types";
 
 const API_BASE = import.meta.env.DEV
@@ -118,6 +118,9 @@ export const api = {
     req<{ ok: boolean }>(`/persona/suggestions/${id}/reject`, {
       method: "POST",
     }),
+
+  // 亲密度（只读：LLM 按最近聊天内容自动评估，不可手动修改）
+  getIntimacy: () => req<IntimacyState>("/intimacy"),
 
   // 隐私
   getSettings: () =>

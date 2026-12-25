@@ -16,6 +16,7 @@ Memora 是一款以**长期记忆**与**动态人格**为核心的情感陪伴�
 | 🕸️ 记忆图谱 | 3D 力导向可视化（react-force-graph-3d）：节点 = 已确认记忆（按类型着色、连接数定大小）；边分双轨——相似度边（Embedding 余弦 KNN，零成本）+ LLM 关系边（可选、持久化） |
 | 🔍 混合检索 | 字面打分 + sqlite-vec 向量索引，RRF 融合；向量化后台异步进行，未配置 Embedding 或服务不可用时**自动降级为纯字面检索** |
 | 🎭 人格文件 | 结构化关系配置（非模型参数）：稳定特质、用户偏好、关系状态、边界、风格规则；**可编辑、可锁定、可版本化、可一键回滚**；AI 提议变更、用户采纳 |
+| 💞 自动亲密度 | 每轮聊天后由 LLM 审查最近聊天内容打分（-100 ~ +100，**只看内容、与消息条数无关**），数值与关系状态文字存入数据库，人格页顶部醒目展示；**只读、不可手动修改**；无痕会话与不记忆模式不评估 |
 | 🔒 用户可控 | 不记忆模式、无痕会话、留存期限、不记忆话题、逐条查看/编辑/禁用/删除记忆、整体导出、一键彻底删除、审计日志 |
 | 🛡 安全兜底 | 中文危机关键词识别（高/中两档）、模板优先回复、心理援助热线转介（12356 等）、未成年人保护、依赖风险标记 |
 | 🔐 本地加密 | 消息内容 AES-256-GCM 字段级加密存储于本机 SQLite（WAL），密钥本地生成 |
@@ -42,7 +43,7 @@ Python FastAPI 后端（模块化单体，绑定 127.0.0.1）
         │     ├── persona_service  人格编译/版本/回滚/锁定/AI 提议
         │     ├── session_service  会话/上下文/滚动摘要/留存清理/无痕会话
         │     ├── safety           危机识别/模板回复/转介资源
-        │     ├── worker           后台任务（outbox + asyncio：抽取/摘要/人格/向量化/图谱）
+        │     ├── worker           后台任务（outbox + asyncio：抽取/摘要/人格/向量化/图谱/亲密度）
         │     └── container        服务容器（单一装配点）
         ├── storage/      SQLite 存储层（字段级加密透明化）+ sqlite-vec 向量索引
         │                 （sessions/messages/memories/persona/关系边/任务/审计/设置）
@@ -172,7 +173,7 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 124 项：安全/规则/记忆/作用域与无痕/人格/编排/图谱/混合检索/QQ 机器人/API
+pytest                 # 137 项：安全/规则/记忆/作用域与无痕/人格/亲密度/编排/图谱/混合检索/QQ 机器人/API
 ```
 
 ## API 一览（/api/v1）
@@ -184,6 +185,7 @@ pytest                 # 124 项：安全/规则/记忆/作用域与无痕/人�
 | 记忆 | `GET /memories`（「仅本会话」记忆附来源会话标题）· `PATCH /memories/{id}`（内容/作用域）· `POST /memories/{id}/confirm` · `POST /memories/{id}/disable` · `DELETE /memories/{id}` · `POST /memory/reindex` |
 | 图谱 | `GET /graph` · `POST /graph/rebuild-relations` |
 | 人格 | `GET/PATCH /persona` · `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` |
+| 亲密度 | `GET /intimacy`（当前值，只读）· `GET /intimacy/history`（评估历史）——LLM 按最近聊天内容自动评估，无写入接口 |
 | 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics）· `GET /audit` · `POST /data/export` · `POST /data/delete` |
 | 模型配置 | `GET /config/providers` · `GET/POST /config/llm` · `POST /config/llm/test` · `GET/POST /config/embedding` · `POST /config/embedding/test` · `POST /config/models` |
 | QQ 机器人 | `GET/POST /config/qq` · `POST /config/qq/test` |
@@ -216,7 +218,7 @@ Memora/
 ├── apps/memora/             React 前端（Vite + Tailwind，全中文）
 │   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理）
 ├── packaging/               打包脚本（PyInstaller spec、图标生成、使用说明）
-└── tests/                   pytest 测试（124 项）
+└── tests/                   pytest 测试（137 项）
 ```
 
 ## 路线图（设计书 §15）

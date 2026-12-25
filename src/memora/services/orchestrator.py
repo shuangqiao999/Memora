@@ -218,6 +218,13 @@ class Orchestrator:
             if svc.settings.get("persona_llm_suggest", True) and \
                     config.persona_llm_suggest:
                 svc.jobs.enqueue("persona_eval", {"session_id": session_id})
+            # 亲密度自动评估：LLM 按最近聊天内容打分（与消息条数无关）；
+            # 同类型任务排队/执行中则跳过（去重）；无痕会话与不记忆模式
+            # 不留关系痕迹，同样跳过。
+            if svc.settings.get("memory_enabled", True) and not memory_off:
+                if not svc.jobs.has_pending("intimacy_eval"):
+                    svc.jobs.enqueue("intimacy_eval",
+                                     {"session_id": session_id})
         except Exception:
             logger.exception("异步任务入队失败")
 

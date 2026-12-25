@@ -261,6 +261,15 @@ export interface Stats {
   settings: PrivacySettings;
 }
 
+// 自动亲密度（LLM 按最近聊天内容评估，-100~+100；只读，不可手动修改）
+export interface IntimacyState {
+  score: number | null;   // null = 尚未评估
+  level: string;          // 关系状态文字（与分数一一对应）
+  reason: string;         // 评估理由（一句话）
+  updated_at: string | null;
+  eval_count: number;     // 累计评估次数
+}
+
 // SSE 事件负载
 export interface ChatMetaEvent {
   session_id: string;

@@ -1,0 +1,55 @@
+"""亲密度评估存储 — append-only 历史表（最新一条即当前值）。
+
+每次 LLM 按聊天内容打分后追加一行（score/level/reason/session_id），
+当前亲密度 = 最新一行的 score；历史保留用于趋势展示与审计。
+"""
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class IntimacyStore:
+
+    def __init__(self, db) -> None:
+        self._db = db
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        return self._db.conn
+
+    def add(self, score: int, level: str, reason: str,
+            session_id: str = "") -> dict:
+        with self._conn as conn:
+            cur = conn.execute(
+                "INSERT INTO intimacy_evals (score, level, reason, "
+                "session_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (int(score), level, reason[:200], session_id, _now()))
+            row = conn.execute(
+                "SELECT * FROM intimacy_evals WHERE id = ?",
+                (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+    def latest(self) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM intimacy_evals ORDER BY id DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def list_recent(self, limit: int = 20) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM intimacy_evals ORDER BY id DESC LIMIT ?",
+            (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def count(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM intimacy_evals").fetchone()
+        return int(row["c"]) if row else 0
+
+    def clear_all(self) -> None:
+        with self._conn as conn:
+            conn.execute("DELETE FROM intimacy_evals")

@@ -1,0 +1,123 @@
+"""亲密度自动评估服务 — LLM 按最近聊天内容打分（-100 ~ +100）。
+
+设计要点：
+- 只按聊天内容打分、与消息条数无关：每次评估取该会话最近窗口消息，
+  由模型对这段内容体现的情感亲密程度做整体判断；
+- 不可手动修改：只提供只读查询，无写入 API，也不进人格文件
+  （与人工维护的 relationship_state 相互独立）；
+- 结果追加写入 intimacy_evals 表，当前亲密度 = 最新一条；
+- 未配置模型 → 静默跳过；调用失败只记日志，绝不影响聊天主流程。
+"""
+from __future__ import annotations
+
+import logging
+from typing import Callable
+
+from ..core import prompts
+from ..core.llm_client import LLMClient
+
+logger = logging.getLogger(__name__)
+
+# 分值 → 关系状态文字（降序阈值，score >= threshold 即命中）
+INTIMACY_LEVELS: tuple[tuple[int, str], ...] = (
+    (60, "亲密无间"),
+    (30, "亲近信赖"),
+    (10, "熟悉融洽"),
+    (-9, "普通交流"),
+    (-30, "略有距离"),
+    (-60, "比较疏远"),
+    (-101, "十分疏远"),
+)
+
+_WINDOW_MESSAGES = 24        # 取最近 24 条（约 12 个来回）
+_MAX_TRANSCRIPT_CHARS = 3000  # 转录字符上限（控制 token 成本）
+_MIN_MESSAGES = 2            # 至少一个完整来回才评估
+
+
+def level_for(score: int) -> str:
+    """按分值映射关系状态文字（保证数值与文字永远一致）。"""
+    for threshold, label in INTIMACY_LEVELS:
+        if score >= threshold:
+            return label
+    return INTIMACY_LEVELS[-1][1]
+
+
+class IntimacyService:
+
+    def __init__(
+        self,
+        store,
+        sessions,
+        llm_factory: Callable[[], LLMClient | None],
+    ) -> None:
+        self._store = store
+        self._sessions = sessions
+        self._llm = llm_factory
+
+    async def evaluate(self, session_id: str) -> dict | None:
+        """评估某会话最近聊天窗口并追加结果；无法评估时返回 None。"""
+        if not session_id or not self._sessions.get(session_id):
+            return None
+        messages = self._sessions.get_messages(session_id,
+                                               limit=_WINDOW_MESSAGES)
+        lines: list[str] = []
+        for m in messages:
+            role = m.get("role")
+            content = (m.get("content") or "").strip()
+            if role not in ("user", "assistant") or not content:
+                continue
+            lines.append(f"{'用户' if role == 'user' else 'AI'}：{content}")
+        if len(lines) < _MIN_MESSAGES:
+            return None
+        # 字符数控制：超长时丢弃最早的内容（优先保留近期对话）
+        text = "\n".join(lines)
+        while len(text) > _MAX_TRANSCRIPT_CHARS and lines:
+            lines.pop(0)
+            text = "\n".join(lines)
+        if len(lines) < _MIN_MESSAGES:
+            return None
+
+        client = self._llm()
+        if client is None:
+            return None  # 未配置模型：静默跳过
+        try:
+            result = await client.chat_json(
+                [{"role": "user",
+                  "content": prompts.INTIMACY_SCORE_PROMPT.format(transcript=text)}],
+                temperature=0.1, max_tokens=256)
+        except Exception:
+            logger.warning("亲密度评估调用失败（跳过本轮）", exc_info=True)
+            return None
+
+        score = self._parse_score(result)
+        if score is None:
+            return None
+        reason = ""
+        if isinstance(result, dict):
+            reason = str(result.get("reason", ""))[:200]
+        row = self._store.add(score, level_for(score), reason, session_id)
+        logger.info("亲密度评估：%d 分（%s）会话=%s",
+                    score, row["level"], session_id)
+        return row
+
+    @staticmethod
+    def _parse_score(result) -> int | None:
+        """解析模型输出并夹到 [-100, 100]；无法解析返回 None。"""
+        if not isinstance(result, dict):
+            return None
+        try:
+            score = int(round(float(result.get("score"))))
+        except (TypeError, ValueError):
+            return None
+        return max(-100, min(100, score))
+
+    def current(self) -> dict:
+        """当前亲密度（只读）。从未评估时返回占位结构。"""
+        row = self._store.latest()
+        if not row:
+            return {"score": None, "level": "尚未评估", "reason": "",
+                    "updated_at": None, "eval_count": 0}
+        return {"score": row["score"], "level": row["level"],
+                "reason": row.get("reason", ""),
+                "updated_at": row.get("created_at"),
+                "eval_count": self._store.count()}

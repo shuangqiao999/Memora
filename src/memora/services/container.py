@@ -15,6 +15,7 @@ from ..core.providers import (
 from ..storage.audit_store import AuditStore
 from ..storage.db import Database
 from ..storage.graph_store import RelationStore
+from ..storage.intimacy_store import IntimacyStore
 from ..storage.job_store import JobStore
 from ..storage.memory_store import MemoryStore
 from ..storage.persona_store import PersonaStore
@@ -22,6 +23,7 @@ from ..storage.session_store import SessionStore
 from ..storage.settings_store import SettingsStore
 from ..storage.vector_store import VectorStore
 from .graph_service import GraphService
+from .intimacy_service import IntimacyService
 from .memory_service import MemoryService
 from .orchestrator import Orchestrator
 from .persona_service import PersonaService
@@ -51,6 +53,7 @@ class Services:
         self.jobs = JobStore(self.db)
         self.vectors = VectorStore(self.db)
         self.relations = RelationStore(self.db)
+        self.intimacies = IntimacyStore(self.db)
 
         # 服务层
         self.safety = SafetyService()
@@ -66,6 +69,8 @@ class Services:
         self.graph_service = GraphService(
             self.memories, self.vectors, self.relations, self.settings,
             self.get_llm)
+        self.intimacy_service = IntimacyService(
+            self.intimacies, self.session_service, lambda: self.get_llm())
         self.orchestrator = Orchestrator(self)
 
         # 启动时执行一次留存清理与过期处理（设计书 §6.1）
@@ -146,18 +151,21 @@ class Services:
                 {k: v for k, v in ver.items() if k != "persona"}
                 for ver in self.personas.list_versions("local", limit=200)
             ],
+            "intimacy_evals": self.intimacies.list_recent(limit=500),
             "audit_events": self.audit.list_events(limit=2000),
         }
 
     def wipe_user_data(self) -> dict:
-        """删除全部聊天数据、记忆与人格文件（保留审计与隐私设置）。"""
+        """删除全部聊天数据、记忆、人格文件与亲密度历史（保留审计与隐私设置）。"""
         counts = {
             "sessions": len(self.sessions.list_sessions(limit=10000)),
             "memories": self.memories.stats().get("total", 0),
+            "intimacy_evals": self.intimacies.count(),
         }
         self.sessions.wipe_all()
         self.memories.wipe_all()
         self.personas.wipe_all()
+        self.intimacies.clear_all()  # 亲密度历史随用户数据一并清空
         self.vectors.clear()  # 向量索引随用户数据一并清空（隐私一致性）
         self.relations.clear()  # 图谱关系边随记忆一并清空
         self.audit.add("data.deleted", object_type="user", object_id="local",
