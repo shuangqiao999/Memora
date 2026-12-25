@@ -174,6 +174,17 @@ export interface EmbeddingConfig {
   last_error: string;
 }
 
+export interface QQConfig {
+  app_id: string;
+  app_secret: string;
+  enabled: boolean;
+  configured: boolean;
+  // 运行状态（后台线程）
+  running: boolean;
+  last_error: string;
+  started_at: string;
+}
+
 export interface CrisisResource {
   name: string;
   number: string;

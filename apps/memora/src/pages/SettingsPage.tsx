@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { EmbeddingConfig, LLMConfig, ProviderDef } from "../types";
+import type { EmbeddingConfig, LLMConfig, ProviderDef, QQConfig } from "../types";
 import { Badge, SectionTitle } from "../components";
 
 interface Props {
@@ -31,13 +31,21 @@ export default function SettingsPage({ showToast }: Props) {
   const [embModels, setEmbModels] = useState<string[]>([]);
   const [listingEmbModels, setListingEmbModels] = useState(false);
 
+  // QQ 机器人（QQ 开放平台官方机器人）
+  const [qq, setQq] = useState({ app_id: "", app_secret: "", enabled: false });
+  const [qqStatus, setQqStatus] = useState<QQConfig | null>(null);
+  const [qqTesting, setQqTesting] = useState(false);
+  const [qqTestResult, setQqTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [qqSaving, setQqSaving] = useState(false);
+
   useEffect(() => {
     (async () => {
       try {
-        const [plist, cur, embCur] = await Promise.all([
+        const [plist, cur, embCur, qqCur] = await Promise.all([
           api.listProviders(),
           api.getLLMConfig(),
           api.getEmbeddingConfig(),
+          api.getQQConfig(),
         ]);
         setProviders(plist);
         setCfg({
@@ -50,6 +58,11 @@ export default function SettingsPage({ showToast }: Props) {
           model: embCur.model, dim: embCur.dim,
         });
         setEmbStatus(embCur);
+        setQq({
+          app_id: qqCur.app_id, app_secret: qqCur.app_secret,
+          enabled: qqCur.enabled,
+        });
+        setQqStatus(qqCur);
       } catch (e) {
         showToast("err", (e as Error).message);
       }
@@ -167,6 +180,44 @@ export default function SettingsPage({ showToast }: Props) {
       showToast("err", (e as Error).message);
     } finally {
       setListingEmbModels(false);
+    }
+  };
+
+  // ── QQ 机器人操作 ──
+
+  const doQqTest = async () => {
+    setQqTesting(true);
+    setQqTestResult(null);
+    try {
+      const res = await api.testQQConfig({
+        app_id: qq.app_id, app_secret: qq.app_secret,
+      });
+      setQqTestResult(res);
+    } catch (e) {
+      setQqTestResult({ ok: false, message: (e as Error).message });
+    } finally {
+      setQqTesting(false);
+    }
+  };
+
+  const doQqSave = async () => {
+    setQqSaving(true);
+    try {
+      const res = await api.saveQQConfig({ ...qq });
+      showToast("ok", res.configured
+        ? (qq.enabled ? "已保存，QQ 机器人正在后台启动…" : "已保存（机器人处于关闭状态）")
+        : "已保存（未填写 App ID / Secret，机器人保持关闭）");
+      // 登录是异步的：稍后刷新一次状态，捕捉凭据错误（last_error）
+      setTimeout(() => {
+        api.getQQConfig().then((cur) => {
+          setQqStatus(cur);
+          if (cur.last_error) showToast("err", cur.last_error);
+        }).catch(() => { /* 忽略刷新失败 */ });
+      }, 3000);
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setQqSaving(false);
     }
   };
 
@@ -434,6 +485,94 @@ export default function SettingsPage({ showToast }: Props) {
               <p>· 向量化在后台异步进行：新确认的记忆会自动进入索引，不影响聊天。</p>
               <p>· 隐私提示：开启后，已确认记忆卡片的内容会发送到你配置的 Embedding 服务用于生成向量；向量与原文均只保存在本机。重视数据不出本机，请选择本地 Embedding 服务（如 Ollama 的 bge-m3 / nomic-embed-text）。</p>
               <p>· 更换 Embedding 模型后索引会自动重建；也可点击「重建索引」手动触发。</p>
+            </div>
+          </div>
+        </div>
+
+        <div className="card">
+          <SectionTitle
+            title="QQ 机器人"
+            desc="通过 QQ 开放平台官方机器人把 Memora 接到 QQ：群里 @机器人 即可聊天，也可私聊机器人。人格、长期记忆、安全策略与桌面端完全共用。"
+            right={
+              qqStatus?.running
+                ? <Badge color="emerald">运行中</Badge>
+                : qqStatus?.last_error
+                  ? <Badge color="rose">启动失败</Badge>
+                  : <Badge color="slate">未运行</Badge>
+            }
+          />
+          <div className="space-y-3">
+            <div>
+              <label className="label">App ID</label>
+              <input
+                className="input"
+                value={qq.app_id}
+                onChange={(e) => { setQq({ ...qq, app_id: e.target.value }); setQqTestResult(null); }}
+                placeholder="QQ 开放平台「应用配置」中获取"
+              />
+            </div>
+            <div>
+              <label className="label">App Secret</label>
+              <input
+                className="input"
+                type="password"
+                value={qq.app_secret}
+                onChange={(e) => { setQq({ ...qq, app_secret: e.target.value }); setQqTestResult(null); }}
+                placeholder={qq.app_secret ? "已保存（显示为掩码）" : "QQ 开放平台 App Secret"}
+              />
+              <div className="text-[11px] text-slate-600 mt-1">
+                凭据仅保存在本机 data/memora_config.json，只用于登录 QQ 开放平台。
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                className="accent-amber-500"
+                checked={qq.enabled}
+                onChange={(e) => setQq({ ...qq, enabled: e.target.checked })}
+              />
+              启用 QQ 机器人（应用启动时自动连接；保存后立即生效）
+            </label>
+
+            {qqStatus?.last_error && (
+              <div className="text-xs rounded-lg px-3 py-2 border bg-rose-950/40 border-rose-900 text-rose-300">
+                ✗ {qqStatus.last_error}
+              </div>
+            )}
+            {qqTestResult && (
+              <div
+                className={`text-xs rounded-lg px-3 py-2 border ${
+                  qqTestResult.ok
+                    ? "bg-emerald-950/40 border-emerald-900 text-emerald-300"
+                    : "bg-rose-950/40 border-rose-900 text-rose-300"
+                }`}
+              >
+                {qqTestResult.ok ? "✓ " : "✗ "}
+                {qqTestResult.message}
+              </div>
+            )}
+
+            <div className="flex gap-2 pt-1">
+              <button
+                className="btn-ghost"
+                onClick={doQqTest}
+                disabled={qqTesting || !qq.app_id.trim() || !qq.app_secret.trim()}
+              >
+                {qqTesting ? "测试中…" : "测试凭据"}
+              </button>
+              <button
+                className="btn-primary"
+                onClick={doQqSave}
+                disabled={qqSaving}
+              >
+                {qqSaving ? "保存中…" : "保存并应用"}
+              </button>
+            </div>
+
+            <div className="text-[11px] text-slate-500 leading-relaxed border-t border-slate-800 pt-2 space-y-1">
+              <p>· 获取凭据：<span className="text-slate-400">q.qq.com/bot</span> → 创建应用并开启机器人 → 「应用配置」里复制 App ID / App Secret；开发设置中需勾选「群聊并接收 @ 消息」「C2C 并接收私信消息」两个意图。</p>
+              <p>· 使用方式：把机器人拉进 QQ 群后 <span className="text-slate-400">@机器人 + 内容</span>，或直接私聊机器人。每个群/每位用户对应一个独立会话，长期记忆照常积累。</p>
+              <p>· 注意：机器人需能访问公网（WebSocket 长连接）；Memora 未运行时 QQ 机器人同步离线。群内回复为被动回复，受平台频控约束。</p>
             </div>
           </div>
         </div>

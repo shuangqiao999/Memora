@@ -14,6 +14,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import __version__
+from ..bot import qq_bot
 from ..core import providers
 from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient, LLMError, fetch_model_list
@@ -90,6 +91,12 @@ class ModelListRequest(BaseModel):
     base_url: str = ""
     api_key: str = ""
     kind: str = "llm"  # llm = 聊天模型服务 / embedding = 向量化模型服务
+
+
+class QQConfigRequest(BaseModel):
+    app_id: str = ""
+    app_secret: str = ""
+    enabled: bool = False
 
 
 class DeleteConfirmRequest(BaseModel):
@@ -510,6 +517,59 @@ async def test_embedding_config(req: EmbeddingConfigRequest, request: Request):
     client = EmbeddingClient(base, key, model)
     ok, message, dim = await client.test_connection()
     return {"ok": ok, "message": message, "dim": dim}
+
+
+# ── QQ 机器人（QQ 开放平台官方机器人，qq-botpy）──
+
+@router.get("/config/qq")
+async def get_qq_config(request: Request):
+    svc = _svc(request)
+    s = qq_bot.load_qq_settings(svc.data_dir)
+    runner = getattr(request.app.state, "qq_runner", None)
+    st = runner.status() if runner is not None else {
+        "running": False, "last_error": "", "started_at": ""}
+    return {"app_id": s.app_id, "app_secret": _mask_key(s.app_secret),
+            "enabled": s.enabled, "configured": s.is_configured(), **st}
+
+
+@router.post("/config/qq")
+async def save_qq_config(req: QQConfigRequest, request: Request):
+    svc = _svc(request)
+    old = qq_bot.load_qq_settings(svc.data_dir)
+    # 前端回传掩码密钥或留空 → 保留已存密钥
+    secret = req.app_secret
+    if not secret or secret.startswith("****"):
+        secret = old.app_secret
+    s = qq_bot.QQBotSettings(app_id=req.app_id.strip(),
+                             app_secret=secret.strip(),
+                             enabled=bool(req.enabled))
+    qq_bot.save_qq_settings(svc.data_dir, s)
+    svc.audit.add("settings.updated", object_type="qq_bot",
+                  object_id="local", detail={"enabled": s.enabled,
+                                             "configured": s.is_configured()})
+    runner = getattr(request.app.state, "qq_runner", None)
+    if runner is not None:
+        # 按新配置幂等重启（未启用/凭据不全时内部停止旧实例并返回 False）
+        runner.start()
+    st = runner.status() if runner is not None else {
+        "running": False, "last_error": "", "started_at": ""}
+    return {"ok": True, "configured": s.is_configured(), **st}
+
+
+@router.post("/config/qq/test")
+async def test_qq_config(req: QQConfigRequest, request: Request):
+    """校验 QQ 开放平台凭据（换取 access_token，不发送消息）。"""
+    svc = _svc(request)
+    saved = qq_bot.load_qq_settings(svc.data_dir)
+    # 用请求中的配置测试；掩码/留空字段回退到已保存配置
+    app_id = req.app_id.strip() or saved.app_id
+    secret = req.app_secret
+    if not secret or secret.startswith("****"):
+        secret = saved.app_secret
+    if not app_id or not secret:
+        return {"ok": False, "message": "请先填写 App ID 和 App Secret"}
+    ok, message = await qq_bot.verify_credentials(app_id, secret)
+    return {"ok": ok, "message": message}
 
 
 @router.post("/memory/reindex")

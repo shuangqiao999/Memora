@@ -35,6 +35,22 @@ class SessionStore:
                 (sid, title, now, now))
         return self.get_session(sid) or {"id": sid, "title": title}
 
+    def ensure_session(self, session_id: str, title: str = "") -> dict:
+        """按固定 ID 获取会话，不存在则创建（QQ 机器人等外部通道用）。
+
+        与 create_session（随机 ID）不同：外部通道需要把同一用户/群
+        确定性映射到同一会话，保证记忆与上下文延续。
+        """
+        existing = self.get_session(session_id)
+        if existing:
+            return existing
+        now = _now()
+        with self._conn as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions (id, title, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?)", (session_id, title, now, now))
+        return self.get_session(session_id) or {"id": session_id, "title": title}
+
     def list_sessions(self, limit: int = 100) -> list[dict]:
         rows = self._conn.execute(
             "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?", (limit,)

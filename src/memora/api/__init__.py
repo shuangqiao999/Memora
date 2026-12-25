@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from ..bot.qq_bot import QQBotRunner
 from ..config import config
 from ..services.container import Services
 from ..services.worker import worker_loop
@@ -25,6 +26,13 @@ def create_app(services: Services | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         stop = asyncio.Event()
         task = asyncio.create_task(worker_loop(svc, stop))
+        # QQ 机器人：按持久化配置自动启动（独立守护线程，不阻塞）
+        qq_runner = QQBotRunner(svc)
+        app.state.qq_runner = qq_runner
+        try:
+            qq_runner.start()
+        except Exception:
+            logger.exception("QQ 机器人启动失败")
         yield
         stop.set()
         task.cancel()
@@ -32,6 +40,7 @@ def create_app(services: Services | None = None) -> FastAPI:
             await task
         except (asyncio.CancelledError, Exception):
             pass
+        qq_runner.stop()  # 先停机器人线程，再关数据库
         svc.close()
 
     app = FastAPI(
@@ -52,6 +61,7 @@ def create_app(services: Services | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     app.state.services = svc
+    app.state.qq_runner = None  # lifespan 中替换为真实 QQBotRunner
     app.include_router(routes.router)
 
     # 静态前端（apps/memora 构建后自动挂载，实现单端口部署）

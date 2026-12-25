@@ -32,6 +32,18 @@ hiddenimports = [
     "uvicorn.lifespan.off",
     # 函数内动态导入，PyInstaller 静态分析收集不到
     "sqlite_vec",
+    # QQ 机器人（bot/qq_bot.py 内延迟导入 botpy）
+    "botpy",
+    "botpy.api",
+    "botpy.client",
+    "botpy.connection",
+    "botpy.flags",
+    "botpy.gateway",
+    "botpy.http",
+    "botpy.logging",
+    "botpy.message",
+    "botpy.robot",
+    "aiohttp",
 ]
 
 a = Analysis(

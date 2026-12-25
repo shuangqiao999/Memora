@@ -2,8 +2,8 @@
 import type {
   AuditEvent, ChatDoneEvent, ChatMetaEvent, EmbeddingConfig, LLMConfig,
   MemoryItem, MemoryGraph, MemoryStats, PersonaProfile, PersonaSuggestion,
-  PersonaVersion, PrivacySettings, ProviderDef, SafetyResources, SessionItem,
-  MessageItem, Stats,
+  PersonaVersion, PrivacySettings, ProviderDef, QQConfig, SafetyResources,
+  SessionItem, MessageItem, Stats,
 } from "./types";
 
 const API_BASE = import.meta.env.DEV
@@ -168,6 +168,19 @@ export const api = {
     }),
   reindexMemories: () =>
     req<{ ok: boolean; job_id: string }>("/memory/reindex", { method: "POST" }),
+
+  // QQ 机器人（QQ 开放平台官方机器人）
+  getQQConfig: () => req<QQConfig>("/config/qq"),
+  saveQQConfig: (cfg: { app_id: string; app_secret: string; enabled: boolean }) =>
+    req<Omit<QQConfig, "app_id" | "app_secret" | "enabled">>("/config/qq", {
+      method: "POST",
+      body: JSON.stringify(cfg),
+    }),
+  testQQConfig: (cfg: { app_id: string; app_secret: string }) =>
+    req<{ ok: boolean; message: string }>("/config/qq/test", {
+      method: "POST",
+      body: JSON.stringify(cfg),
+    }),
 
   // 记忆图谱（相似度边 + LLM 关系边）
   getGraph: (limit = 0) =>
