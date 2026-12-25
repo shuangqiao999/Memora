@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, streamChat } from "../api";
 import type {
-  MessageItem, PersonaProfile, PrivacySettings, SafetyResources, SessionItem,
+  IntimacyState, MessageItem, PersonaProfile, PrivacySettings,
+  SafetyResources, SessionItem,
 } from "../types";
 import { EmptyState, formatTime } from "../components";
 
@@ -42,6 +43,7 @@ export default function ChatPage({
   const [memoryCount, setMemoryCount] = useState<number | null>(null);
   const [crisis, setCrisis] = useState<SafetyResources | null>(null);
   const [notice, setNotice] = useState<string>("");
+  const [intimacy, setIntimacy] = useState<IntimacyState | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [onbName, setOnbName] = useState("");
   const [onbAiName, setOnbAiName] = useState("小忆");
@@ -62,9 +64,19 @@ export default function ChatPage({
     }
   }, []);
 
+  // 亲密度（只读）：进入页面加载，每轮聊天结束后同步刷新
+  const refreshIntimacy = useCallback(async () => {
+    try {
+      setIntimacy(await api.getIntimacy());
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   useEffect(() => {
     refreshSessions();
-  }, [refreshSessions]);
+    refreshIntimacy();
+  }, [refreshSessions, refreshIntimacy]);
 
   useEffect(() => {
     if (settings && !settings.onboarding_done) {
@@ -188,6 +200,10 @@ export default function ChatPage({
             }
             refreshSessions();
             onMemoryChange();
+            // 亲密度评估在回复后异步进行：立即拉一次，延迟再拉一次
+            // 以拿到本轮评估结果
+            refreshIntimacy();
+            setTimeout(refreshIntimacy, 2500);
           },
           onError: (e) => setNotice(e.message),
         },
@@ -297,6 +313,36 @@ export default function ChatPage({
 
       {/* ── 聊天区 ── */}
       <div className="flex-1 flex flex-col min-w-0">
+        {/* 亲密度指示（AI 按聊天内容自动评估，每轮聊天后同步更新） */}
+        <div className="px-4 pt-2.5 flex justify-end">
+          <div
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/70 border border-slate-800 text-[11px] cursor-default"
+            title={
+              intimacy && intimacy.score !== null
+                ? `${intimacy.reason || "自动评估"}\n更新于 ${formatTime(intimacy.updated_at || "")} · 由 AI 根据最近聊天内容自动评估，不可手动修改`
+                : "聊过几轮后，AI 会根据聊天内容自动评估并显示在这里"
+            }
+          >
+            <span>💞</span>
+            {intimacy && intimacy.score !== null ? (
+              <span className="text-slate-400">
+                亲密度{" "}
+                <span
+                  className={`font-mono font-semibold ${
+                    intimacy.score >= 0 ? "text-rose-400" : "text-slate-300"
+                  }`}
+                >
+                  {intimacy.score > 0 ? `+${intimacy.score}` : intimacy.score}
+                </span>
+                <span className="text-slate-600"> · </span>
+                {intimacy.level}
+              </span>
+            ) : (
+              <span className="text-slate-500">亲密度 · 待评估</span>
+            )}
+          </div>
+        </div>
+
         {/* 危机资源横幅 */}
         {crisis && (
           <div className="m-3 mb-0 p-3.5 rounded-xl bg-rose-950/60 border border-rose-900 text-sm">

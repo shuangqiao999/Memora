@@ -2,7 +2,7 @@
 
 更新机制遵循「AI 提议、用户确认」（设计书 §2-3）：
 - 低影响（记忆摘要）：系统自动更新，写入版本历史，用户可见；
-- 中/高影响（风格、关系、边界）：只生成提议（pending），用户在人格卡确认；
+- 中/高影响（风格、边界）：只生成提议（pending），用户在人格卡确认；
 - 用户锁定字段：任何自动更新不得触碰。
 """
 from __future__ import annotations
@@ -17,8 +17,10 @@ from ..config import config
 from ..core import prompts
 from ..core.llm_client import LLMClient, LLMError
 from ..storage.persona_store import (
-    PersonaStore, apply_patch, compute_diff, get_by_path, set_by_path,
+    PERSONA_SECTIONS, PersonaStore, apply_patch, compute_diff,
+    get_by_path, set_by_path,
 )
+from .intimacy_service import level_for
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +31,6 @@ _LENGTH_MAP = {"short": "简短（2-4 句）", "medium": "适中（一段左右�
                "long": "详细（可分段）"}
 _ADVICE_MAP = {"listen_first": "先倾听，用户明确要建议时才给建议",
                "advice_when_asked": "用户询问时给建议，不主动说教"}
-_STAGE_MAP = {"acquaintance": "还在互相熟悉的阶段", "trusted": "已经比较信任",
-              "close": "关系亲密"}
 
 
 def _now() -> str:
@@ -58,12 +58,6 @@ def default_persona() -> dict:
             "disliked_topics": [],
             "preferred_response_length": "medium",
             "advice_preference": "listen_first",
-        },
-        "relationship_state": {
-            "stage": "acquaintance",
-            "intimacy_score": 20,
-            "recent_emotional_baseline": "calm",
-            "interaction_rhythm": "occasional",
         },
         "memory_summary": {
             "key_facts": [],
@@ -99,11 +93,15 @@ class PersonaService:
         audit_store,
         llm_factory: Callable[[], LLMClient | None],
         safety_service=None,
+        intimacy_provider: Callable[[], dict | None] | None = None,
     ) -> None:
         self._store = store
         self._audit = audit_store
         self._llm = llm_factory
         self._safety = safety_service
+        # 自动亲密度提供器（返回最新评估行或 None）——取代原手动
+        # relationship_state：关系语气由 LLM 按聊天内容评估的亲密度驱动
+        self._intimacy = intimacy_provider
 
     # ── 读取与初始化 ──
 
@@ -130,7 +128,6 @@ class PersonaService:
     ) -> str:
         st = persona.get("stable_traits", {}) or {}
         up = persona.get("user_preferences", {}) or {}
-        rs = persona.get("relationship_state", {}) or {}
         bd = persona.get("boundaries", {}) or {}
         sf = persona.get("safety", {}) or {}
         sr = persona.get("style_rules", {}) or {}
@@ -199,12 +196,8 @@ class PersonaService:
                     f"- [{tcn}{sens}｜置信度 {conf:.1f}] {m.get('content', '')}")
             parts.append("\n".join(lines))
 
-        # 6. 关系状态
-        stage = _STAGE_MAP.get(rs.get("stage"), "还在互相熟悉的阶段")
-        intimacy = rs.get("intimacy_score", 20)
-        parts.append(
-            f"【关系状态】你们{stage}，亲密度 {intimacy}/100。"
-            "关系是自然发展的，不要刻意推进或黏人。")
+        # 6. 当前关系状态（来自自动亲密度评估，取代原手动 relationship_state）
+        parts.append(self._intimacy_line())
 
         # 7. 禁止事项与边界
         boundary_lines = ["【边界】"]
@@ -225,6 +218,42 @@ class PersonaService:
                 up.get("preferred_response_length"), "适中")))
 
         return "\n\n".join(parts)
+
+    def _intimacy_line(self) -> str:
+        """把自动亲密度评估编译进系统提示词（取代原手动关系状态）。
+
+        从未评估时给出中性的初识语气；有评估时按分值分档给出
+        语气指引——高分自然亲近，低分/负分保持温和分寸、给足空间，
+        始终不刻意推进、不黏人、不操控。
+        """
+        row = None
+        if self._intimacy is not None:
+            try:
+                row = self._intimacy()
+            except Exception:
+                row = None
+        if not row or row.get("score") is None:
+            return ("【当前关系】你们还在相互熟悉的阶段，保持自然、温和，"
+                    "不刻意套近乎，也不推进关系。")
+        try:
+            score = int(row.get("score"))
+        except (TypeError, ValueError):
+            score = 0
+        score = max(-100, min(100, score))
+        level = row.get("level") or level_for(score)
+        if score >= 30:
+            guide = "可以自然亲近、分享日常，体现默契与关心。"
+        elif score >= 10:
+            guide = "友好融洽，保持温暖但不越界。"
+        elif score >= -9:
+            guide = "以自然交流为主，温暖而不过分亲密。"
+        elif score >= -30:
+            guide = "用户略显疏离或敷衍：保持耐心温和，不追问、不施压，给足空间。"
+        else:
+            guide = "用户明显疏远或抗拒：保持尊重与分寸，减少主动靠近，留白等待。"
+        sign = "+" if score > 0 else ""
+        return (f"【当前关系】亲密度 {sign}{score}（{level}）。{guide}"
+                "关系随信任自然发展，不要刻意推进或黏人。")
 
     # ── 用户编辑 / 锁定 / 回滚 ──
 
@@ -405,6 +434,10 @@ class PersonaService:
             field_path = str(s.get("field", "")).strip()
             value = s.get("value")
             if not field_path or value is None:
+                continue
+            # 只接受已知人格节的提议（防止模型臆造已移除或不存在的节，
+            # 如旧版的 relationship_state）
+            if field_path.split(".")[0] not in PERSONA_SECTIONS:
                 continue
             if get_by_path(persona, field_path) == value:
                 continue  # 与当前值相同，无需提议

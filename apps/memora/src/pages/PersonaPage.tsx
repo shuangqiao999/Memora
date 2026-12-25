@@ -10,12 +10,12 @@ interface Props {
 }
 
 const LOCKABLE_SECTIONS = [
-  "stable_traits", "user_preferences", "relationship_state",
+  "stable_traits", "user_preferences",
   "memory_summary", "boundaries", "style_rules",
 ];
 const SECTION_NAMES: Record<string, string> = {
   stable_traits: "稳定人格设定", user_preferences: "用户偏好",
-  relationship_state: "关系状态", memory_summary: "记忆摘要",
+  memory_summary: "记忆摘要",
   boundaries: "安全边界", style_rules: "回复风格规则",
 };
 const IMPACT_LABEL: Record<string, string> = {
@@ -50,7 +50,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
           ...p.persona.user_preferences,
           disliked_topics_text: (p.persona.user_preferences.disliked_topics || []).join("、"),
         },
-        relationship_state: { ...p.persona.relationship_state },
         boundaries: {
           ...p.persona.boundaries,
           forbidden_text: (p.persona.boundaries.forbidden_topics || []).join("、"),
@@ -111,16 +110,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
         disliked_topics: upTopics,
         preferred_response_length: up.preferred_response_length,
         advice_preference: up.advice_preference,
-      };
-    }
-    const rs = form.relationship_state;
-    const rsOrig = persona.relationship_state;
-    if (
-      rs.stage !== rsOrig.stage ||
-      Number(rs.intimacy_score) !== rsOrig.intimacy_score
-    ) {
-      patch.relationship_state = {
-        stage: rs.stage, intimacy_score: Number(rs.intimacy_score),
       };
     }
     const bd = form.boundaries;
@@ -244,7 +233,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
   const pending = profile?.pending || [];
   const st = form.stable_traits;
   const up = form.user_preferences;
-  const rs = form.relationship_state;
   const bd = form.boundaries;
   const sr = form.style_rules;
 
@@ -487,31 +475,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
               <input className="input" disabled={locked("user_preferences")}
                 value={up.disliked_topics_text} onChange={(e) => setForm({ ...form, user_preferences: { ...up, disliked_topics_text: e.target.value } })}
                 placeholder="例如：催婚、比较收入" />
-            </div>
-          </div>
-        </SectionCard>
-
-        {/* 关系状态 */}
-        <SectionCard
-          section="relationship_state" title={SECTION_NAMES.relationship_state}
-          desc="关系随信任自然发展，不会刻意推进。" locked={locked("relationship_state")}
-          onToggleLock={() => toggleLock("relationship_state")}
-        >
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="label">关系阶段</label>
-              <select className="input" disabled={locked("relationship_state")}
-                value={rs.stage} onChange={(e) => setForm({ ...form, relationship_state: { ...rs, stage: e.target.value } })}>
-                <option value="acquaintance">熟悉中</option>
-                <option value="trusted">比较信任</option>
-                <option value="close">亲密</option>
-              </select>
-            </div>
-            <div>
-              <label className="label">亲密度：{rs.intimacy_score}/100</label>
-              <input type="range" min={0} max={100} disabled={locked("relationship_state")}
-                className="w-full accent-amber-600 mt-2"
-                value={rs.intimacy_score} onChange={(e) => setForm({ ...form, relationship_state: { ...rs, intimacy_score: e.target.value } })} />
             </div>
           </div>
         </SectionCard>

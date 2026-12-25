@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 
 PERSONA_SECTIONS = (
-    "stable_traits", "user_preferences", "relationship_state",
+    "stable_traits", "user_preferences",
     "memory_summary", "boundaries", "safety", "style_rules",
 )
 

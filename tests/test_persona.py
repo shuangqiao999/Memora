@@ -88,3 +88,57 @@ def test_safety_flags(svc):
     profile = svc.persona_service.get_or_create()
     assert profile["persona"]["safety"]["minor_flag"] is True
     assert profile["persona"]["safety"]["dependency_risk"] == "medium"
+
+
+def test_relationship_state_removed(svc):
+    """手动关系状态已移除：默认模板不再包含 relationship_state。"""
+    profile = svc.persona_service.get_or_create()
+    assert "relationship_state" not in profile["persona"]
+
+
+def test_compile_uses_auto_intimacy(svc):
+    """编译注入自动亲密度：未评估→中性初识；有评估→分值+档位+语气指引。"""
+    svc.persona_service.get_or_create()
+    persona = svc.persona_service.get_or_create()["persona"]
+
+    # 从未评估：中性文案，不出现具体分值
+    prompt = svc.persona_service.compile_system_prompt(persona)
+    assert "【当前关系】" in prompt
+    assert "相互熟悉" in prompt
+
+    # 有评估（高分）：出现分值、档位文字与亲近指引
+    svc.intimacies.add(65, "亲密无间", "彼此扶持")
+    prompt = svc.persona_service.compile_system_prompt(persona)
+    assert "亲密度 +65" in prompt
+    assert "亲密无间" in prompt
+    assert "自然亲近" in prompt
+
+    # 有评估（负分）：出现负分与分寸指引；旧值被最新评估覆盖
+    svc.intimacies.add(-45, "比较疏远", "用户明显抗拒")
+    prompt = svc.persona_service.compile_system_prompt(persona)
+    assert "亲密度 -45" in prompt
+    assert "比较疏远" in prompt
+    assert "留白等待" in prompt
+    assert "+65" not in prompt
+
+
+async def test_suggestion_guard_rejects_removed_sections(svc):
+    """AI 提议白名单：已移除的节（relationship_state）不被接受。"""
+
+    class _FakeLLM:
+        async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+            return {"suggestions": [
+                {"field": "relationship_state.stage", "value": "close",
+                 "reason": "臆造已移除的节", "impact": "medium"},
+                {"field": "stable_traits.humor_level", "value": 4,
+                 "reason": "用户喜欢更轻松的氛围", "impact": "low"},
+            ]}
+
+    # persona_service 持有构造时的绑定方法，需直接替换其 _llm
+    svc.persona_service._llm = lambda: _FakeLLM()  # type: ignore[method-assign]
+    added = await svc.persona_service.suggest_updates(
+        [{"type": "fact", "content": "用户喜欢轻松的聊天氛围",
+          "confidence": 0.9}])
+    fields = [s["field"] for s in added]
+    assert "relationship_state.stage" not in fields
+    assert "stable_traits.humor_level" in fields

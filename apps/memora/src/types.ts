@@ -70,12 +70,6 @@ export interface Persona {
     preferred_response_length: string;
     advice_preference: string;
   };
-  relationship_state: {
-    stage: string;
-    intimacy_score: number;
-    recent_emotional_baseline?: string;
-    interaction_rhythm?: string;
-  };
   memory_summary: {
     key_facts: string[];
     recent_events: string[];

@@ -63,7 +63,8 @@ class Services:
             embedding_factory=self.get_embeddings,
             relation_store=self.relations)
         self.persona_service = PersonaService(
-            self.personas, self.audit, self.get_llm, self.safety)
+            self.personas, self.audit, self.get_llm, self.safety,
+            intimacy_provider=lambda: self.intimacies.latest())
         self.session_service = SessionService(
             self.sessions, self.audit, self.jobs, self.get_llm, self.settings)
         self.graph_service = GraphService(
