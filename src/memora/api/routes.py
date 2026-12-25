@@ -1,0 +1,435 @@
+"""Memora API 路由 — 按设计书 §10 接口清单实现，统一前缀 /api/v1。
+
+单用户本地工具：无鉴权（仅绑定 127.0.0.1），审计事件记录关键操作。
+"""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+from .. import __version__
+from ..core import providers
+from ..core.llm_client import LLMClient
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/v1", tags=["memora"])
+
+# 隐私设置白名单（设计书 §5.7）
+_SETTINGS_KEYS = {
+    "memory_enabled": bool,
+    "retention_days": int,
+    "no_memory_topics": list,
+    "onboarding_done": bool,
+    "extraction_llm": bool,
+    "persona_llm_suggest": bool,
+}
+
+
+def _svc(request: Request):
+    return request.app.state.services
+
+
+# ── 请求模型 ──
+
+class ChatRequest(BaseModel):
+    session_id: str = ""
+    message: str
+    client_context: dict[str, Any] = Field(default_factory=dict)
+
+
+class SessionCreateRequest(BaseModel):
+    title: str = ""
+
+
+class MemoryPatch(BaseModel):
+    content: str | None = None
+    detail: str | None = None
+    type: str | None = None
+
+
+class PersonaPatchRequest(BaseModel):
+    patch: dict[str, Any]
+
+
+class LocksRequest(BaseModel):
+    fields: list[str]
+
+
+class RollbackRequest(BaseModel):
+    version_id: str
+
+
+class SettingsPatchRequest(BaseModel):
+    settings: dict[str, Any]
+
+
+class LLMConfigRequest(BaseModel):
+    provider: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+
+
+class DeleteConfirmRequest(BaseModel):
+    confirm: str = ""
+
+
+class SafetyReportRequest(BaseModel):
+    content: str = ""
+    reason: str = ""
+
+
+# ── 健康与统计 ──
+
+@router.get("/health")
+async def health():
+    return {"status": "ok", "app": "Memora", "version": __version__,
+            "time": datetime.now().isoformat(timespec="seconds")}
+
+
+@router.get("/stats")
+async def stats(request: Request):
+    svc = _svc(request)
+    return {
+        "sessions": len(svc.sessions.list_sessions(limit=10000)),
+        "memories": svc.memory_service.stats(),
+        "audit_count": svc.audit.count(),
+        "jobs_pending": svc.jobs.pending_count(),
+        "llm_configured": svc.llm_configured(),
+        "settings": {k: svc.settings.get(k) for k in _SETTINGS_KEYS},
+    }
+
+
+# ── 会话（设计书 §5.2）──
+
+@router.get("/sessions")
+async def list_sessions(request: Request):
+    svc = _svc(request)
+    return {"sessions": svc.session_service.list_sessions()}
+
+
+@router.post("/sessions")
+async def create_session(req: SessionCreateRequest, request: Request):
+    svc = _svc(request)
+    return {"session": svc.session_service.create(req.title)}
+
+
+@router.get("/sessions/{session_id}")
+async def get_session(session_id: str, request: Request,
+                      limit: int = Query(default=200, ge=1, le=1000)):
+    svc = _svc(request)
+    session = svc.session_service.get(session_id)
+    if not session:
+        raise HTTPException(404, "会话不存在")
+    messages = svc.session_service.get_messages(session_id, limit)
+    summary = svc.sessions.get_summary(session_id)
+    return {"session": session, "messages": messages, "summary": summary}
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(session_id: str, request: Request):
+    svc = _svc(request)
+    if not svc.session_service.delete(session_id):
+        raise HTTPException(404, "会话不存在")
+    return {"ok": True}
+
+
+@router.delete("/sessions/{session_id}/messages/{message_id}")
+async def delete_message(session_id: str, message_id: str, request: Request):
+    svc = _svc(request)
+    if not svc.session_service.delete_message(message_id):
+        raise HTTPException(404, "消息不存在")
+    return {"ok": True}
+
+
+# ── 聊天（设计书 §10.1：SSE 流式）──
+
+@router.post("/chat/stream")
+async def chat_stream(req: ChatRequest, request: Request):
+    svc = _svc(request)
+    if not (req.message or "").strip():
+        raise HTTPException(400, "消息不能为空")
+
+    async def gen():
+        try:
+            async for ev in svc.orchestrator.chat(
+                    req.session_id, req.message, req.client_context):
+                data = json.dumps(ev["data"], ensure_ascii=False)
+                yield f"event: {ev['event']}\ndata: {data}\n\n"
+        except Exception as e:  # noqa: BLE001
+            logger.exception("聊天流异常")
+            payload = json.dumps({"message": f"服务内部错误：{e}"},
+                                 ensure_ascii=False)
+            yield f"event: error\ndata: {payload}\n\n"
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                 "Connection": "keep-alive"})
+
+
+# ── 记忆（设计书 §10.2）──
+
+@router.get("/memories")
+async def list_memories(
+        request: Request,
+        status: str | None = Query(default=None),
+        type: str | None = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0)):
+    svc = _svc(request)
+    items = svc.memory_service.list_all(status=status, mtype=type,
+                                        limit=limit, offset=offset)
+    return {"memories": items, "stats": svc.memory_service.stats()}
+
+
+@router.post("/memories/{memory_id}/confirm")
+async def confirm_memory(memory_id: str, request: Request):
+    svc = _svc(request)
+    m = svc.memory_service.confirm(memory_id)
+    if not m:
+        raise HTTPException(404, "记忆不存在")
+    return {"memory": m}
+
+
+@router.patch("/memories/{memory_id}")
+async def patch_memory(memory_id: str, req: MemoryPatch, request: Request):
+    svc = _svc(request)
+    if req.content is not None and req.content.strip():
+        m = svc.memory_service.update_content(memory_id, req.content.strip())
+        if not m:
+            raise HTTPException(404, "记忆不存在")
+        return {"memory": m}
+    raise HTTPException(400, "没有可更新的内容")
+
+
+@router.delete("/memories/{memory_id}")
+async def delete_memory(memory_id: str, request: Request):
+    svc = _svc(request)
+    if not svc.memory_service.delete(memory_id):
+        raise HTTPException(404, "记忆不存在")
+    return {"ok": True}
+
+
+@router.post("/memories/{memory_id}/disable")
+async def disable_memory(memory_id: str, request: Request):
+    svc = _svc(request)
+    m = svc.memory_service.disable(memory_id)
+    if not m:
+        raise HTTPException(404, "记忆不存在")
+    return {"memory": m}
+
+
+# ── 人格（设计书 §10.3）──
+
+@router.get("/persona")
+async def get_persona(request: Request):
+    svc = _svc(request)
+    profile = svc.persona_service.get_or_create()
+    return profile
+
+
+@router.patch("/persona")
+async def patch_persona(req: PersonaPatchRequest, request: Request):
+    svc = _svc(request)
+    if not req.patch:
+        raise HTTPException(400, "patch 不能为空")
+    result = svc.persona_service.update_by_user(req.patch)
+    return result
+
+
+@router.get("/persona/versions")
+async def list_persona_versions(request: Request):
+    svc = _svc(request)
+    return {"versions": svc.persona_service.list_versions()}
+
+
+@router.post("/persona/rollback")
+async def rollback_persona(req: RollbackRequest, request: Request):
+    svc = _svc(request)
+    try:
+        result = svc.persona_service.rollback(req.version_id)
+    except ValueError:
+        raise HTTPException(404, "版本不存在") from None
+    return result
+
+
+@router.post("/persona/locks")
+async def set_persona_locks(req: LocksRequest, request: Request):
+    svc = _svc(request)
+    return svc.persona_service.set_locks(req.fields)
+
+
+@router.post("/persona/suggestions/{suggestion_id}/approve")
+async def approve_suggestion(suggestion_id: str, request: Request):
+    svc = _svc(request)
+    result = svc.persona_service.approve_suggestion(suggestion_id)
+    if result is None:
+        raise HTTPException(404, "提议不存在")
+    return result
+
+
+@router.post("/persona/suggestions/{suggestion_id}/reject")
+async def reject_suggestion(suggestion_id: str, request: Request):
+    svc = _svc(request)
+    if not svc.persona_service.reject_suggestion(suggestion_id):
+        raise HTTPException(404, "提议不存在")
+    return {"ok": True}
+
+
+# ── 隐私（设计书 §10.4 / §5.7）──
+
+@router.get("/settings")
+async def get_settings(request: Request):
+    svc = _svc(request)
+    return {"settings": svc.settings.get_all()}
+
+
+@router.patch("/settings")
+async def patch_settings(req: SettingsPatchRequest, request: Request):
+    svc = _svc(request)
+    changed = []
+    for key, value in req.settings.items():
+        if key not in _SETTINGS_KEYS:
+            continue
+        expected = _SETTINGS_KEYS[key]
+        if not isinstance(value, expected) or (
+                expected is int and isinstance(value, bool)):
+            raise HTTPException(400, f"设置项 {key} 类型不正确")
+        svc.settings.set(key, value)
+        changed.append(key)
+    if changed:
+        svc.audit.add("settings.updated", object_type="settings",
+                      object_id="local", detail={"changed": changed})
+        # 留存天数变化 → 立即执行清理；不记忆话题 → 同步人格边界
+        if "retention_days" in changed:
+            try:
+                svc.session_service.cleanup_retention()
+            except Exception:
+                logger.exception("留存清理失败")
+        if "no_memory_topics" in changed:
+            topics = svc.settings.get("no_memory_topics", []) or []
+            profile = svc.persona_service.get_or_create()
+            persona = profile["persona"]
+            persona.setdefault("boundaries", {})["no_memory_topics"] = topics
+            svc.personas.save_profile(
+                persona, locked_fields=profile.get("locked_fields"),
+                pending=profile.get("pending"))
+    return {"settings": svc.settings.get_all(), "changed": changed}
+
+
+@router.post("/data/export")
+async def export_data(request: Request):
+    svc = _svc(request)
+    data = svc.export_all()
+    svc.audit.add("data.exported", object_type="user", object_id="local",
+                  detail={"sections": list(data.keys())})
+    filename = f"memora-export-{datetime.now():%Y%m%d-%H%M%S}.json"
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    return Response(
+        content=payload.encode("utf-8"),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@router.post("/data/delete")
+async def delete_all_data(req: DeleteConfirmRequest, request: Request):
+    svc = _svc(request)
+    if req.confirm.strip() != "删除":
+        raise HTTPException(400, "请输入「删除」以确认此不可逆操作")
+    counts = svc.wipe_user_data()
+    return {"ok": True, "wiped": counts}
+
+
+@router.get("/audit")
+async def list_audit(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        event_type: str | None = Query(default=None)):
+    svc = _svc(request)
+    return {"events": svc.audit.list_events(limit, offset, event_type),
+            "total": svc.audit.count()}
+
+
+# ── 安全（设计书 §10.5）──
+
+@router.get("/safety/resources")
+async def safety_resources(request: Request):
+    svc = _svc(request)
+    return svc.safety.resources()
+
+
+@router.post("/safety/report")
+async def safety_report(req: SafetyReportRequest, request: Request):
+    svc = _svc(request)
+    svc.audit.add("safety.reported", object_type="user", object_id="local",
+                  detail={"reason": req.reason[:200],
+                          "content": req.content[:500]})
+    return {"ok": True,
+            "message": "已记录你的反馈。Memora 不是医疗服务；"
+                       "如遇心理危机请拨打 12356 或前往就近医院精神科。"}
+
+
+# ── 模型配置（设计书 §11：模型适配层）──
+
+def _mask_key(key: str) -> str:
+    if not key:
+        return ""
+    if len(key) <= 4:
+        return "****"
+    return "****" + key[-4:]
+
+
+@router.get("/config/providers")
+async def list_provider_catalog():
+    return {"providers": providers.list_providers()}
+
+
+@router.get("/config/llm")
+async def get_llm_config(request: Request):
+    svc = _svc(request)
+    s = providers.load_llm_settings(svc.data_dir)
+    return {"provider": s.provider, "base_url": s.base_url,
+            "api_key": _mask_key(s.api_key), "model": s.model,
+            "configured": s.is_configured()}
+
+
+@router.post("/config/llm")
+async def save_llm_config(req: LLMConfigRequest, request: Request):
+    svc = _svc(request)
+    old = providers.load_llm_settings(svc.data_dir)
+    # 前端回传掩码密钥或留空 → 保留已存密钥
+    api_key = req.api_key
+    if not api_key or api_key.startswith("****"):
+        api_key = old.api_key
+    if req.provider and req.provider not in providers.PROVIDER_CATALOG:
+        raise HTTPException(400, "未知的模型供应商")
+    s = providers.LLMSettings(provider=req.provider, base_url=req.base_url,
+                              api_key=api_key, model=req.model)
+    providers.save_llm_settings(svc.data_dir, s)
+    return {"ok": True, "configured": s.is_configured()}
+
+
+@router.post("/config/llm/test")
+async def test_llm_config(req: LLMConfigRequest, request: Request):
+    svc = _svc(request)
+    # 用请求中的配置测试；留空字段回退到已保存配置
+    saved = providers.load_llm_settings(svc.data_dir)
+    base = req.base_url.strip() or saved.base_url or (
+        providers.PROVIDER_CATALOG[req.provider].base_url
+        if req.provider in providers.PROVIDER_CATALOG else "")
+    key = req.api_key if (req.api_key and not req.api_key.startswith("****")) \
+        else saved.api_key
+    model = req.model.strip() or saved.model
+    if not base or not model:
+        return {"ok": False, "message": "请先填写服务地址和模型名称"}
+    client = LLMClient(base, key, model)
+    ok, message = await client.test_connection()
+    return {"ok": ok, "message": message}

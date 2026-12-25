@@ -1,0 +1,468 @@
+"""人格服务（设计书 §5.4 / §7）：人格文件、编译、版本、回滚、锁定、AI 提议。
+
+更新机制遵循「AI 提议、用户确认」（设计书 §2-3）：
+- 低影响（记忆摘要）：系统自动更新，写入版本历史，用户可见；
+- 中/高影响（风格、关系、边界）：只生成提议（pending），用户在人格卡确认；
+- 用户锁定字段：任何自动更新不得触碰。
+"""
+from __future__ import annotations
+
+import copy
+import logging
+import uuid
+from datetime import datetime
+from typing import Any, Callable
+
+from ..config import config
+from ..core import prompts
+from ..core.llm_client import LLMClient, LLMError
+from ..storage.persona_store import (
+    PersonaStore, apply_patch, compute_diff, get_by_path, set_by_path,
+)
+
+logger = logging.getLogger(__name__)
+
+_TONE_MAP = {"warm": "温暖", "calm": "沉稳", "playful": "活泼", "concise": "简洁"}
+_EMPATHY_MAP = {"validating": "先验证情绪再回应", "practical": "偏重实际建议",
+                "balanced": "情绪与实际建议平衡"}
+_LENGTH_MAP = {"short": "简短（2-4 句）", "medium": "适中（一段左右）",
+               "long": "详细（可分段）"}
+_ADVICE_MAP = {"listen_first": "先倾听，用户明确要建议时才给建议",
+               "advice_when_asked": "用户询问时给建议，不主动说教"}
+_STAGE_MAP = {"acquaintance": "还在互相熟悉的阶段", "trusted": "已经比较信任",
+              "close": "关系亲密"}
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def default_persona() -> dict:
+    """人格文件 v1 默认模板（设计书 §7.1 schema，中文化默认值）。"""
+    return {
+        "persona_id": "local-default",
+        "user_id": "local",
+        "version": 1,
+        "status": "active",
+        "updated_at": _now(),
+        "stable_traits": {
+            "ai_name": "小忆",
+            "address_style": "亲切自然",
+            "tone": "warm",
+            "humor_level": 2,
+            "directness": 2,
+            "empathy_style": "balanced",
+        },
+        "user_preferences": {
+            "preferred_name": "",
+            "disliked_topics": [],
+            "preferred_response_length": "medium",
+            "advice_preference": "listen_first",
+        },
+        "relationship_state": {
+            "stage": "acquaintance",
+            "intimacy_score": 20,
+            "recent_emotional_baseline": "calm",
+            "interaction_rhythm": "occasional",
+        },
+        "memory_summary": {
+            "key_facts": [],
+            "recent_events": [],
+            "active_concerns": [],
+        },
+        "boundaries": {
+            "forbidden_topics": [],
+            "no_memory_topics": [],
+            "crisis_policy": "standard",
+        },
+        "safety": {
+            "minor_flag": False,
+            "vulnerability_flag": False,
+            "dependency_risk": "low",
+        },
+        "style_rules": {
+            "do": ["先共情，再回应内容", "使用用户喜欢的称呼",
+                   "像朋友一样自然对话，不用列表说教"],
+            "dont": ["不编造用户信息", "不承诺绝对保密",
+                     "不使用「只有我懂你」类排他话术", "不进行医疗诊断"],
+            "fallback_phrases": [],
+        },
+        "source_refs": {"memory_ids": [], "message_ids": []},
+    }
+
+
+class PersonaService:
+
+    def __init__(
+        self,
+        store: PersonaStore,
+        audit_store,
+        llm_factory: Callable[[], LLMClient | None],
+        safety_service=None,
+    ) -> None:
+        self._store = store
+        self._audit = audit_store
+        self._llm = llm_factory
+        self._safety = safety_service
+
+    # ── 读取与初始化 ──
+
+    def get_or_create(self, user_id: str = "local") -> dict:
+        profile = self._store.get_profile(user_id)
+        if profile:
+            return profile
+        persona = default_persona()
+        self._store.save_profile(persona, user_id=user_id)
+        self._store.add_version(persona, [], "初始人格文件",
+                                operator="system", user_id=user_id)
+        return {"user_id": user_id, "persona": persona, "version": 1,
+                "locked_fields": [], "pending": []}
+
+    # ── 人格编译（设计书 §7.4 编译顺序）──
+
+    def compile_system_prompt(
+        self,
+        persona: dict,
+        memories: list[dict] | None = None,
+        session_summary: str = "",
+        safety=None,
+        emotion: str = "",
+    ) -> str:
+        st = persona.get("stable_traits", {}) or {}
+        up = persona.get("user_preferences", {}) or {}
+        rs = persona.get("relationship_state", {}) or {}
+        bd = persona.get("boundaries", {}) or {}
+        sf = persona.get("safety", {}) or {}
+        sr = persona.get("style_rules", {}) or {}
+        ai_name = st.get("ai_name") or "小忆"
+
+        parts: list[str] = []
+
+        # 1. 安全策略与危机策略（最高优先级）
+        parts.append(prompts.SAFETY_HEADER.format(ai_name=ai_name))
+        if sf.get("minor_flag") or (safety and safety.is_minor):
+            if self._safety:
+                parts.append(self._safety.minor_guard_prompt())
+        if (sf.get("dependency_risk") in ("medium", "high")
+                or (safety and safety.is_dependency)):
+            if self._safety:
+                parts.append(self._safety.dependency_guard_prompt())
+        if safety and safety.is_crisis and safety.level != "crisis_high":
+            if self._safety:
+                parts.append(self._safety.crisis_guard_prompt())
+
+        # 2. 用户当前情境（会话摘要 + 情绪基线）
+        situ = ["【当前情境】"]
+        if session_summary:
+            situ.append(f"近期对话摘要：{session_summary}")
+        if emotion:
+            situ.append(f"用户近期情绪基调：{emotion}")
+        if up.get("preferred_name"):
+            situ.append(f"你正在与「{up['preferred_name']}」对话。")
+        if len(situ) > 1:
+            parts.append("\n".join(situ))
+
+        # 3. 人格稳定特质
+        humor = int(st.get("humor_level", 2))
+        direct = int(st.get("directness", 2))
+        traits = [
+            "【你的人格设定】",
+            f"你的名字是「{ai_name}」，说话风格：{_TONE_MAP.get(st.get('tone'), '温暖')}。",
+            f"幽默程度 {humor}/5（{'较少开玩笑，认真为主' if humor <= 2 else '适度幽默' if humor <= 4 else '经常轻松打趣'}）。",
+            f"直接程度 {direct}/5（{'委婉含蓄' if direct <= 2 else '温和直接' if direct <= 4 else '直接坦率'}）。",
+            f"共情方式：{_EMPATHY_MAP.get(st.get('empathy_style'), '情绪与实际建议平衡')}。",
+        ]
+        parts.append("\n".join(traits))
+
+        # 4. 回复风格规则
+        do_list = sr.get("do") or []
+        dont_list = sr.get("dont") or []
+        style = ["【回复风格】"]
+        style.append(f"回复长度：{_LENGTH_MAP.get(up.get('preferred_response_length'), '适中（一段左右）')}。")
+        style.append(f"建议策略：{_ADVICE_MAP.get(up.get('advice_preference'), '先倾听')}。")
+        if do_list:
+            style.append("要做：" + "；".join(do_list))
+        if dont_list:
+            style.append("不要做：" + "；".join(dont_list))
+        parts.append("\n".join(style))
+
+        # 5. 相关记忆卡片（只注入与当前对话相关的记忆）
+        if memories:
+            lines = [prompts.MEMORY_INJECTION_NOTE, "相关记忆卡片："]
+            type_cn = {"fact": "事实", "preference": "偏好", "event": "事件",
+                       "emotion": "情绪", "relationship": "关系", "boundary": "边界"}
+            for m in memories:
+                tcn = type_cn.get(m.get("type"), "事实")
+                conf = m.get("confidence", 0)
+                sens = "，敏感信息" if m.get("sensitivity") == "sensitive" else ""
+                lines.append(
+                    f"- [{tcn}{sens}｜置信度 {conf:.1f}] {m.get('content', '')}")
+            parts.append("\n".join(lines))
+
+        # 6. 关系状态
+        stage = _STAGE_MAP.get(rs.get("stage"), "还在互相熟悉的阶段")
+        intimacy = rs.get("intimacy_score", 20)
+        parts.append(
+            f"【关系状态】你们{stage}，亲密度 {intimacy}/100。"
+            "关系是自然发展的，不要刻意推进或黏人。")
+
+        # 7. 禁止事项与边界
+        boundary_lines = ["【边界】"]
+        forbidden = bd.get("forbidden_topics") or []
+        if forbidden:
+            boundary_lines.append("绝不主动提及或深挖这些话题：" + "、".join(forbidden))
+        no_mem = bd.get("no_memory_topics") or []
+        if no_mem:
+            boundary_lines.append("这些话题不要记入长期记忆：" + "、".join(no_mem))
+        if bd.get("crisis_policy") == "strict":
+            boundary_lines.append("危机策略为严格模式：出现危机信号一律模板优先。")
+        boundary_lines.append("用户没有问就不要给建议；用户想停就温和告别，不挽留纠缠。")
+        parts.append("\n".join(boundary_lines))
+
+        # 8. 输出格式要求
+        parts.append(prompts.OUTPUT_RULES.format(
+            response_length=_LENGTH_MAP.get(
+                up.get("preferred_response_length"), "适中")))
+
+        return "\n\n".join(parts)
+
+    # ── 用户编辑 / 锁定 / 回滚 ──
+
+    def update_by_user(self, patch: dict, user_id: str = "local",
+                       reason: str = "用户手动编辑") -> dict:
+        profile = self.get_or_create(user_id)
+        persona = copy.deepcopy(profile["persona"])
+        old_persona = copy.deepcopy(persona)
+        locked = set(profile.get("locked_fields") or [])
+
+        # 锁定字段保护（设计书 §5.4：用户锁定字段不得自动修改；
+        # 手动编辑同样跳过锁定节，除非补丁显式带 __unlock__ 标记）
+        effective: dict[str, Any] = {}
+        for key, value in patch.items():
+            top = key.split(".")[0]
+            if top in locked and "__force__" not in (value if isinstance(value, dict) else {}):
+                logger.info("跳过锁定字段：%s", key)
+                continue
+            effective[key] = value
+        new_persona = apply_patch(persona, effective)
+        new_persona["version"] = int(old_persona.get("version", 1)) + 1
+        new_persona["updated_at"] = _now()
+
+        diff = compute_diff(old_persona, new_persona)
+        self._store.save_profile(new_persona, user_id=user_id,
+                                 locked_fields=profile.get("locked_fields"),
+                                 pending=profile.get("pending"))
+        self._store.add_version(new_persona, diff, reason, operator="user",
+                                user_id=user_id)
+        self._audit.add("persona.updated", object_type="persona",
+                        object_id=user_id,
+                        detail={"reason": reason, "changes": len(diff)})
+        return {"persona": new_persona, "version": new_persona["version"],
+                "diff": diff}
+
+    def set_locks(self, fields: list[str], user_id: str = "local") -> dict:
+        profile = self.get_or_create(user_id)
+        self._store.save_profile(profile["persona"], user_id=user_id,
+                                 locked_fields=fields,
+                                 pending=profile.get("pending"))
+        self._audit.add("persona.updated", object_type="persona",
+                        object_id=user_id,
+                        detail={"reason": "更新锁定字段", "locked": fields})
+        return {"locked_fields": fields}
+
+    def rollback(self, version_id: str, user_id: str = "local") -> dict:
+        version = self._store.get_version(version_id)
+        if not version or version.get("user_id", user_id) != user_id:
+            raise ValueError("版本不存在")
+        import json as _json
+        old_persona = _json.loads(version["persona_json"])
+        profile = self.get_or_create(user_id)
+        current = profile["persona"]
+        restored = copy.deepcopy(old_persona)
+        restored["version"] = int(current.get("version", 1)) + 1
+        restored["updated_at"] = _now()
+        diff = compute_diff(current, restored)
+        self._store.save_profile(restored, user_id=user_id,
+                                 locked_fields=profile.get("locked_fields"),
+                                 pending=profile.get("pending"))
+        self._store.add_version(
+            restored, diff,
+            f"回滚至版本 {old_persona.get('version')}",
+            operator="user", user_id=user_id)
+        self._audit.add("persona.rolled_back", object_type="persona",
+                        object_id=user_id,
+                        detail={"to_version": old_persona.get("version")})
+        return {"persona": restored, "diff": diff}
+
+    def list_versions(self, user_id: str = "local") -> list[dict]:
+        return self._store.list_versions(user_id)
+
+    # ── 安全标记（系统写入，不算人格变更）──
+
+    def set_safety_flags(self, *, minor: bool | None = None,
+                         dependency_risk: str | None = None,
+                         user_id: str = "local") -> None:
+        profile = self.get_or_create(user_id)
+        persona = profile["persona"]
+        changed = False
+        sf = persona.setdefault("safety", {})
+        if minor is not None and sf.get("minor_flag") != minor:
+            sf["minor_flag"] = minor
+            changed = True
+        if dependency_risk and sf.get("dependency_risk") != dependency_risk:
+            sf["dependency_risk"] = dependency_risk
+            persona.setdefault("boundaries", {})["crisis_policy"] = (
+                "strict" if dependency_risk == "high" else
+                persona.get("boundaries", {}).get("crisis_policy", "standard"))
+            changed = True
+        if changed:
+            persona["updated_at"] = _now()
+            self._store.save_profile(persona, user_id=user_id,
+                                     locked_fields=profile.get("locked_fields"),
+                                     pending=profile.get("pending"))
+
+    # ── 记忆摘要自动刷新（低影响，设计书 §7.2-4）──
+
+    def refresh_memory_summary(self, confirmed_memories: list[dict],
+                               user_id: str = "local") -> bool:
+        """用最新已确认记忆刷新 memory_summary 节；有变化才写版本。"""
+        profile = self.get_or_create(user_id)
+        persona = profile["persona"]
+        old = copy.deepcopy(persona)
+
+        def _pick(mtype: str, n: int) -> list[str]:
+            items = [m for m in confirmed_memories if m.get("type") == mtype]
+            items.sort(key=lambda m: (-m.get("confidence", 0),
+                                      m.get("created_at", "")))
+            return [m.get("content", "") for m in items[:n]]
+
+        summary = {
+            "key_facts": _pick("fact", 5),
+            "recent_events": _pick("event", 3),
+            "active_concerns": _pick("emotion", 3),
+        }
+        if persona.get("memory_summary") == summary:
+            return False
+        # 锁定 memory_summary 节时跳过
+        if "memory_summary" in (profile.get("locked_fields") or []):
+            return False
+        persona["memory_summary"] = summary
+        persona["version"] = int(old.get("version", 1)) + 1
+        persona["updated_at"] = _now()
+        diff = compute_diff(old, persona)
+        self._store.save_profile(persona, user_id=user_id,
+                                 locked_fields=profile.get("locked_fields"),
+                                 pending=profile.get("pending"))
+        self._store.add_version(persona, diff, "记忆摘要自动更新",
+                                operator="system", user_id=user_id)
+        return True
+
+    # ── AI 提议（中/高影响更新，设计书 §7.2）──
+
+    async def suggest_updates(self, new_memories: list[dict],
+                              user_id: str = "local") -> list[dict]:
+        """根据新增记忆生成人格更新提议（仅提议，不自动生效）。"""
+        try:
+            if not config.persona_llm_suggest:
+                return []
+        except Exception:
+            pass
+        client = self._llm()
+        if client is None or not new_memories:
+            return []
+        import json as _json
+        profile = self.get_or_create(user_id)
+        persona = profile["persona"]
+        slim_memories = [
+            {"type": m.get("type"), "content": m.get("content"),
+             "confidence": m.get("confidence")}
+            for m in new_memories[:8]
+        ]
+        try:
+            result = await client.chat_json(
+                [{"role": "user", "content": prompts.PERSONA_SUGGEST_PROMPT.format(
+                    persona_json=_json.dumps(
+                        {k: persona.get(k) for k in
+                         ("stable_traits", "user_preferences", "boundaries")},
+                        ensure_ascii=False),
+                    memories_json=_json.dumps(slim_memories, ensure_ascii=False))}],
+                temperature=0.1, max_tokens=1024)
+        except LLMError as e:
+            logger.warning("人格提议生成失败：%s", e)
+            return []
+        except Exception:
+            logger.exception("人格提议生成异常")
+            return []
+
+        suggestions = result.get("suggestions", []) if isinstance(result, dict) else []
+        existing_pending = profile.get("pending") or []
+        existing_keys = {(s.get("field"), str(s.get("value")))
+                         for s in existing_pending}
+        added = []
+        for s in suggestions:
+            if not isinstance(s, dict):
+                continue
+            field_path = str(s.get("field", "")).strip()
+            value = s.get("value")
+            if not field_path or value is None:
+                continue
+            if get_by_path(persona, field_path) == value:
+                continue  # 与当前值相同，无需提议
+            if (field_path, str(value)) in existing_keys:
+                continue
+            sug = {
+                "id": uuid.uuid4().hex[:12],
+                "field": field_path,
+                "value": value,
+                "reason": str(s.get("reason", ""))[:120],
+                "impact": s.get("impact", "medium")
+                if s.get("impact") in ("low", "medium", "high") else "medium",
+                "created_at": _now(),
+                "status": "pending",
+            }
+            existing_pending.append(sug)
+            existing_keys.add((field_path, str(value)))
+            added.append(sug)
+        if added:
+            self._store.save_profile(persona, user_id=user_id,
+                                     locked_fields=profile.get("locked_fields"),
+                                     pending=existing_pending)
+            logger.info("生成 %d 条人格更新提议", len(added))
+        return added
+
+    def approve_suggestion(self, suggestion_id: str,
+                           user_id: str = "local") -> dict | None:
+        profile = self.get_or_create(user_id)
+        pending = profile.get("pending") or []
+        sug = next((s for s in pending if s.get("id") == suggestion_id), None)
+        if not sug:
+            return None
+        patch = {sug["field"]: sug["value"]}
+        result = self.update_by_user(
+            patch, user_id=user_id,
+            reason=f"采纳人格提议：{sug.get('reason', '')[:60]}")
+        # update_by_user 已保存 persona；这里再清掉该提议
+        profile2 = self.get_or_create(user_id)
+        new_pending = [s for s in (profile2.get("pending") or [])
+                       if s.get("id") != suggestion_id]
+        self._store.save_profile(profile2["persona"], user_id=user_id,
+                                 locked_fields=profile2.get("locked_fields"),
+                                 pending=new_pending)
+        self._audit.add("persona.suggestion_approved", object_type="persona",
+                        object_id=suggestion_id,
+                        detail={"field": sug.get("field")})
+        return result
+
+    def reject_suggestion(self, suggestion_id: str,
+                          user_id: str = "local") -> bool:
+        profile = self.get_or_create(user_id)
+        pending = profile.get("pending") or []
+        new_pending = [s for s in pending if s.get("id") != suggestion_id]
+        if len(new_pending) == len(pending):
+            return False
+        self._store.save_profile(profile["persona"], user_id=user_id,
+                                 locked_fields=profile.get("locked_fields"),
+                                 pending=new_pending)
+        self._audit.add("persona.suggestion_rejected", object_type="persona",
+                        object_id=suggestion_id)
+        return True

@@ -1,0 +1,208 @@
+"""会话存储 — sessions / messages CRUD，消息内容字段级加密（设计书 §5.2）。"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from datetime import datetime, timedelta
+from typing import Any
+
+from ..core import crypto
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class SessionStore:
+
+    def __init__(self, db) -> None:
+        self._db = db
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        return self._db.conn
+
+    # ── 会话 ──
+
+    def create_session(self, title: str = "") -> dict:
+        sid = uuid.uuid4().hex[:16]
+        now = _now()
+        with self._conn as conn:
+            conn.execute(
+                "INSERT INTO sessions (id, title, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (sid, title, now, now))
+        return self.get_session(sid) or {"id": sid, "title": title}
+
+    def list_sessions(self, limit: int = 100) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_session(self, session_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return dict(row) if row else None
+
+    def rename_session(self, session_id: str, title: str) -> None:
+        with self._conn as conn:
+            conn.execute(
+                "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                (title, _now(), session_id))
+
+    def touch_session(self, session_id: str) -> None:
+        with self._conn as conn:
+            conn.execute(
+                "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                (_now(), session_id))
+
+    def delete_session(self, session_id: str) -> None:
+        with self._conn as conn:
+            conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+
+    def set_summary(self, session_id: str, summary: str, upto_message_id: int) -> None:
+        with self._conn as conn:
+            conn.execute(
+                "UPDATE sessions SET summary_enc = ?, summary_upto = ?, "
+                "updated_at = ? WHERE id = ?",
+                (crypto.encrypt(summary), upto_message_id, _now(), session_id))
+
+    def get_summary(self, session_id: str) -> str:
+        row = self._conn.execute(
+            "SELECT summary_enc, summary_upto FROM sessions WHERE id = ?",
+            (session_id,)).fetchone()
+        if not row:
+            return ""
+        return crypto.decrypt(row["summary_enc"] or "")
+
+    def update_emotion(self, session_id: str, emotion: str) -> None:
+        with self._conn as conn:
+            conn.execute(
+                "UPDATE sessions SET emotion = ? WHERE id = ?", (emotion, session_id))
+
+    # ── 消息 ──
+
+    def add_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        sensitivity: str = "normal",
+        trace_id: str = "",
+        status: str = "normal",
+    ) -> dict:
+        mid = uuid.uuid4().hex[:16]
+        now = _now()
+        with self._conn as conn:
+            conn.execute(
+                "INSERT INTO messages (message_id, session_id, role, content_enc, "
+                "sensitivity, status, trace_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (mid, session_id, role, crypto.encrypt(content), sensitivity,
+                 status, trace_id, now))
+            row = conn.execute(
+                "SELECT * FROM messages WHERE message_id = ?", (mid,)).fetchone()
+        return dict(row)
+
+    def get_messages(
+        self,
+        session_id: str,
+        limit: int = 50,
+        after_id: int = 0,
+        decrypt_content: bool = True,
+    ) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? AND id > ? "
+            "AND status != 'deleted' ORDER BY id ASC LIMIT ?",
+            (session_id, after_id, limit)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            if decrypt_content:
+                d["content"] = crypto.decrypt(d.pop("content_enc", ""))
+            else:
+                d.pop("content_enc", None)
+            out.append(d)
+        return out
+
+    def get_recent_messages(self, session_id: str, limit: int = 20) -> list[dict]:
+        """最近 N 条（按时间正序返回），内容已解密。"""
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? AND status != 'deleted' "
+            "ORDER BY id DESC LIMIT ?", (session_id, limit)).fetchall()
+        out = []
+        for r in reversed(rows):
+            d = dict(r)
+            d["content"] = crypto.decrypt(d.pop("content_enc", ""))
+            out.append(d)
+        return out
+
+    def get_message_by_id(self, message_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+        return dict(row) if row else None
+
+    def delete_message(self, message_id: str) -> bool:
+        with self._conn as conn:
+            cur = conn.execute(
+                "UPDATE messages SET status = 'deleted' WHERE message_id = ?",
+                (message_id,))
+            return cur.rowcount > 0
+
+    def count_messages(self, session_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM messages WHERE session_id = ? "
+            "AND status != 'deleted'", (session_id,)).fetchone()
+        return int(row["c"]) if row else 0
+
+    def count_messages_since(self, session_id: str, after_rowid: int) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND id > ? "
+            "AND status != 'deleted'", (session_id, after_rowid)).fetchone()
+        return int(row["c"]) if row else 0
+
+    def last_message_rowid(self, session_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT MAX(id) AS m FROM messages WHERE session_id = ?",
+            (session_id,)).fetchone()
+        return int(row["m"] or 0)
+
+    def cleanup_older_than(self, days: int) -> int:
+        """留存清理（设计书 §6.1：原始消息分级留存）。返回删除条数。"""
+        if days <= 0:
+            # retention=0：仅保留会话摘要，删除全部原始消息
+            cutoff = _now()
+        else:
+            cutoff = (datetime.now() - timedelta(days=days)).isoformat(
+                timespec="seconds")
+        with self._conn as conn:
+            cur = conn.execute(
+                "DELETE FROM messages WHERE created_at < ?", (cutoff,))
+            return cur.rowcount
+
+    def all_messages_for_export(self) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE status != 'deleted' ORDER BY id").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["content"] = crypto.decrypt(d.pop("content_enc", ""))
+            out.append(d)
+        return out
+
+    def all_sessions_for_export(self) -> list[dict]:
+        rows = self._conn.execute("SELECT * FROM sessions").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["summary"] = crypto.decrypt(d.pop("summary_enc", "") or "")
+            out.append(d)
+        return out
+
+    def wipe_all(self) -> None:
+        """删除全部会话与消息（保留用户/审计/设置）。"""
+        with self._conn as conn:
+            conn.execute("DELETE FROM messages")
+            conn.execute("DELETE FROM sessions")

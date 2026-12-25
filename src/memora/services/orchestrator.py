@@ -1,0 +1,218 @@
+"""回复编排服务 Orchestrator（设计书 §5.5 / §9）。
+
+核心流程：
+  用户消息 → 安全前置检查 → 会话上下文加载 → 记忆检索 → 人格编译
+  → Prompt 组装 → 模型适配层流式调用 → 后置安全检查 → 消息落库
+  → 异步记忆抽取 / 摘要 / 人格候选更新（SQLite outbox + worker）
+
+输出为 SSE 事件流（dict 事件，由 API 层序列化）：
+  meta / delta / memories / safety / replace / notice / done / error
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from typing import AsyncIterator
+
+from ..config import config
+from ..core.llm_client import LLMError
+from .safety import SafetyResult, SafetyService
+
+logger = logging.getLogger(__name__)
+
+
+class Orchestrator:
+
+    def __init__(self, services) -> None:
+        # services: services.container.Services（依赖容器）
+        self._svc = services
+
+    async def chat(
+        self,
+        session_id: str,
+        message: str,
+        client_context: dict | None = None,
+    ) -> AsyncIterator[dict]:
+        svc = self._svc
+        message = (message or "").strip()
+        if not message:
+            yield {"event": "error", "data": {"message": "消息不能为空"}}
+            return
+        trace_id = uuid.uuid4().hex[:12]
+
+        # ── 0. 会话准备 ──
+        new_session = False
+        session = svc.sessions.get_session(session_id) if session_id else None
+        if session is None:
+            session = svc.session_service.create(title=message[:24])
+            session_id = session["id"]
+            new_session = True
+        yield {"event": "meta",
+               "data": {"session_id": session_id, "trace_id": trace_id,
+                        "new_session": new_session}}
+
+        # ── 1. 安全前置检查（设计书 §5.5-2）──
+        safety = SafetyResult()
+        if config.safety_enabled:
+            safety = svc.safety.scan(message)
+
+        if safety.level == "crisis_high":
+            # 高级危机：模板优先，不走模型自由生成（设计书 §5.6）
+            reply = svc.safety.crisis_response()
+            svc.session_service.add_user_message(session_id, message, trace_id)
+            svc.session_service.add_assistant_message(session_id, reply, trace_id)
+            svc.audit.add("safety.triggered", object_type="session",
+                          object_id=session_id,
+                          detail={"level": "crisis_high", "hits": safety.hits,
+                                  "mode": "template"},
+                          trace_id=trace_id, actor="system")
+            yield {"event": "safety",
+                   "data": {"level": "crisis_high",
+                            "resources": svc.safety.resources()}}
+            yield {"event": "delta", "data": {"text": reply}}
+            yield {"event": "done",
+                   "data": {"session_id": session_id, "trace_id": trace_id,
+                            "safety_level": "crisis_high",
+                            "memory_count": 0, "template_mode": True}}
+            return
+
+        # 未成年 / 依赖信号 → 更新人格安全标记（静默，系统行为）
+        if safety.is_minor:
+            svc.persona_service.set_safety_flags(minor=True)
+            svc.audit.add("safety.minor_detected", object_type="session",
+                          object_id=session_id, detail={"hits": safety.hits},
+                          trace_id=trace_id, actor="system")
+        if safety.is_dependency:
+            svc.persona_service.set_safety_flags(dependency_risk="medium")
+            svc.audit.add("safety.dependency_flagged", object_type="session",
+                          object_id=session_id, detail={"hits": safety.hits},
+                          trace_id=trace_id, actor="system")
+
+        # ── 2. 用户消息落库（加密）──
+        user_msg = svc.session_service.add_user_message(session_id, message,
+                                                        trace_id)
+
+        # ── 3. 会话上下文 + 短期摘要 ──
+        summary, context = svc.session_service.load_context(session_id)
+        emotion = (svc.sessions.get_session(session_id) or {}).get("emotion", "")
+
+        # ── 4. 记忆检索（设计书 §8.2：只取已确认、未过期记忆）──
+        injected: list[dict] = []
+        if svc.settings.get("memory_enabled", True):
+            try:
+                injected = svc.memory_service.search(message, session_id=session_id)
+            except Exception:
+                logger.exception("记忆检索失败（本轮跳过记忆注入）")
+        if injected:
+            yield {"event": "memories",
+                   "data": {"count": len(injected),
+                            "items": [{"id": m["id"], "type": m["type"],
+                                       "content": m["content"]}
+                                      for m in injected]}}
+
+        # ── 5/6. 人格编译 + Prompt 组装（设计书 §7.4 顺序）──
+        profile = svc.persona_service.get_or_create()
+        system_prompt = svc.persona_service.compile_system_prompt(
+            profile["persona"], memories=injected, session_summary=summary,
+            safety=safety, emotion=emotion)
+
+        llm_messages = [{"role": "system", "content": system_prompt}]
+        for m in context[:-1]:  # 最后一条即刚入库的用户消息
+            if m["role"] in ("user", "assistant") and m.get("content"):
+                llm_messages.append({"role": m["role"], "content": m["content"]})
+        llm_messages.append({"role": "user", "content": message})
+
+        # ── 7. 模型适配层调用（流式）──
+        client = svc.get_llm()
+        if client is None:
+            svc.audit.add("safety.triggered", object_type="system",
+                          object_id="llm", detail={"reason": "not_configured"},
+                          trace_id=trace_id, actor="system")
+            yield {"event": "notice",
+                   "data": {"code": "llm_not_configured",
+                            "message": "还没有配置模型服务。请打开「设置」页面，"
+                                       "选择供应商并填写地址与模型名称后重试。"}}
+            yield {"event": "done",
+                   "data": {"session_id": session_id, "trace_id": trace_id,
+                            "safety_level": safety.level,
+                            "memory_count": len(injected),
+                            "llm_configured": False}}
+            return
+
+        pieces: list[str] = []
+        try:
+            async for piece in client.chat_stream(llm_messages, temperature=0.8,
+                                                  max_tokens=1024):
+                pieces.append(piece)
+                yield {"event": "delta", "data": {"text": piece}}
+        except LLMError as e:
+            logger.error("模型调用失败：%s", e)
+            yield {"event": "error",
+                   "data": {"message": f"模型调用失败：{e}",
+                            "trace_id": trace_id}}
+            yield {"event": "done",
+                   "data": {"session_id": session_id, "trace_id": trace_id,
+                            "safety_level": safety.level,
+                            "memory_count": len(injected), "llm_configured": True,
+                            "failed": True}}
+            return
+        except Exception:
+            logger.exception("模型流式输出异常")
+            yield {"event": "error",
+                   "data": {"message": "模型输出出现异常，请重试。",
+                            "trace_id": trace_id}}
+            return
+
+        reply_text = "".join(pieces).strip()
+        if not reply_text:
+            yield {"event": "error",
+                   "data": {"message": "模型没有返回内容，请重试。",
+                            "trace_id": trace_id}}
+            return
+
+        # ── 8. 后置安全检查（设计书 §5.5-8）──
+        replaced = False
+        if config.safety_enabled:
+            post = svc.safety.scan_output(reply_text)
+            if post.level == "crisis_high":
+                # 模型输出触发高危：替换为审核模板（防 prompt injection 后果）
+                reply_text = svc.safety.crisis_response()
+                replaced = True
+                svc.audit.add("safety.triggered", object_type="message",
+                              object_id=user_msg.get("message_id", ""),
+                              detail={"level": "crisis_high", "stage": "post",
+                                      "hits": post.hits},
+                              trace_id=trace_id, actor="system")
+                yield {"event": "safety",
+                       "data": {"level": "crisis_high", "stage": "post",
+                                "resources": svc.safety.resources()}}
+                yield {"event": "replace", "data": {"text": reply_text}}
+
+        # ── 9. 消息落库 + 审计 ──
+        assistant_msg = svc.session_service.add_assistant_message(
+            session_id, reply_text, trace_id)
+
+        # ── 10. 异步任务入队（设计书 §11.2：不阻塞聊天）──
+        if config.extraction_enabled and svc.settings.get("memory_enabled", True):
+            svc.jobs.enqueue("extract", {
+                "session_id": session_id,
+                "message_ids": [user_msg.get("message_id", ""),
+                                assistant_msg.get("message_id", "")],
+            })
+        try:
+            if svc.session_service.schedule_summary_if_needed(session_id):
+                pass  # summarize 任务已入队
+            if svc.settings.get("persona_llm_suggest", True) and \
+                    config.persona_llm_suggest:
+                svc.jobs.enqueue("persona_eval", {"session_id": session_id})
+        except Exception:
+            logger.exception("异步任务入队失败")
+
+        yield {"event": "done",
+               "data": {"session_id": session_id, "trace_id": trace_id,
+                        "message_id": assistant_msg.get("message_id", ""),
+                        "safety_level": safety.level,
+                        "memory_count": len(injected),
+                        "llm_configured": True,
+                        "replaced": replaced}}

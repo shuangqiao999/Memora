@@ -1,0 +1,161 @@
+"""SQLite 数据库 — 单文件、WAL 模式、统一建表（设计书 §6.2 核心数据表）。
+
+表清单：users / sessions / messages / memories / persona_profiles /
+persona_versions / audit_events / settings / jobs（异步任务 outbox）。
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    created_at    TEXT NOT NULL,
+    settings_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id            TEXT PRIMARY KEY,
+    title         TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    summary_enc   TEXT NOT NULL DEFAULT '',
+    summary_upto  INTEGER NOT NULL DEFAULT 0,
+    emotion       TEXT NOT NULL DEFAULT '',
+    relation_stage TEXT NOT NULL DEFAULT 'acquaintance',
+    intimacy      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id  TEXT NOT NULL UNIQUE,
+    session_id  TEXT NOT NULL,
+    role        TEXT NOT NULL,
+    content_enc TEXT NOT NULL DEFAULT '',
+    sensitivity TEXT NOT NULL DEFAULT 'normal',
+    status      TEXT NOT NULL DEFAULT 'normal',
+    trace_id    TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id                   TEXT PRIMARY KEY,
+    user_id              TEXT NOT NULL DEFAULT 'local',
+    session_id           TEXT NOT NULL DEFAULT '',
+    type                 TEXT NOT NULL,
+    content              TEXT NOT NULL,
+    detail               TEXT NOT NULL DEFAULT '',
+    source_message_ids   TEXT NOT NULL DEFAULT '[]',
+    confidence           REAL NOT NULL DEFAULT 0.5,
+    sensitivity          TEXT NOT NULL DEFAULT 'normal',
+    status               TEXT NOT NULL DEFAULT 'candidate',
+    requires_confirmation INTEGER NOT NULL DEFAULT 0,
+    locked               INTEGER NOT NULL DEFAULT 0,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL,
+    expires_at           TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);
+
+CREATE TABLE IF NOT EXISTS persona_profiles (
+    user_id       TEXT PRIMARY KEY,
+    persona_json  TEXT NOT NULL,
+    version       INTEGER NOT NULL DEFAULT 1,
+    locked_fields TEXT NOT NULL DEFAULT '[]',
+    pending_json  TEXT NOT NULL DEFAULT '[]',
+    updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS persona_versions (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL,
+    version      INTEGER NOT NULL,
+    persona_json TEXT NOT NULL,
+    diff_json    TEXT NOT NULL DEFAULT '[]',
+    reason       TEXT NOT NULL DEFAULT '',
+    source_refs  TEXT NOT NULL DEFAULT '[]',
+    operator     TEXT NOT NULL DEFAULT 'user',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_persona_versions ON persona_versions(user_id, version);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type  TEXT NOT NULL,
+    actor       TEXT NOT NULL DEFAULT 'user',
+    object_type TEXT NOT NULL DEFAULT '',
+    object_id   TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    trace_id    TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_events(id DESC);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id           TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    status       TEXT NOT NULL DEFAULT 'pending',
+    error        TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+"""
+
+# 默认隐私设置（设计书 §5.7）
+DEFAULT_SETTINGS: dict = {
+    "memory_enabled": True,        # 长期记忆总开关（不记忆模式）
+    "retention_days": 30,          # 原始消息留存天数（0 = 不留原始消息）
+    "no_memory_topics": [],        # 不希望被记忆的话题
+    "onboarding_done": False,      # 首次引导是否完成
+    "extraction_llm": True,        # 是否允许模型抽取记忆
+    "persona_llm_suggest": True,   # 是否允许 AI 提议人格更新
+}
+
+
+class Database:
+    """SQLite 连接管理 + 建表。WAL + NORMAL 同步，短事务安全。"""
+
+    def __init__(self, db_path: str | Path):
+        self._db_path = Path(db_path)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn: sqlite3.Connection | None = None
+        self._init()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            # check_same_thread=False：请求处理可能与建连线程不同；WAL 短事务安全
+            #（参照 StrategyForge session_store 模式）。
+            self._conn = sqlite3.connect(
+                str(self._db_path), check_same_thread=False, timeout=10)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.row_factory = sqlite3.Row
+        return self._conn
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._get_conn()
+
+    def _init(self) -> None:
+        with self._get_conn() as conn:
+            conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        if self._conn:
+            self._conn.close()
+            self._conn = None

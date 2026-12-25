@@ -1,0 +1,63 @@
+"""Memora 启动入口（打包后可用 `memora` 命令；PyInstaller 冻结后直接运行 exe）。"""
+from __future__ import annotations
+
+import sys
+import threading
+import time
+
+
+def _open_browser_when_ready(port: int, timeout_s: float = 30.0) -> None:
+    """后台线程：等待本地服务就绪后自动打开默认浏览器（仅打包版使用）。"""
+    import urllib.request
+    import webbrowser
+
+    def _wait() -> None:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            try:
+                urllib.request.urlopen(  # noqa: S310
+                    f"http://127.0.0.1:{port}/api/v1/health", timeout=1)
+                webbrowser.open(f"http://127.0.0.1:{port}/")
+                return
+            except Exception:
+                time.sleep(0.5)
+
+    threading.Thread(target=_wait, daemon=True).start()
+
+
+def main() -> None:
+    import uvicorn
+
+    from .config import config
+
+    if getattr(sys, "frozen", False):
+        # 冻结环境：直接传 app 对象（字符串导入在打包后不可靠），并打开浏览器
+        import ctypes
+
+        from .api import app
+
+        try:
+            ctypes.windll.kernel32.SetConsoleTitleW(
+                "Memora 本地服务（关闭此窗口即可退出）")
+        except Exception:
+            pass
+        from .config import config as _cfg
+        print("=" * 52)
+        print("  Memora 正在启动：http://127.0.0.1:"
+              f"{_cfg.port}  （浏览器将自动打开）")
+        print(f"  数据目录：{_cfg.data_dir}")
+        print("  关闭本窗口即可停止服务")
+        print("=" * 52)
+        _open_browser_when_ready(config.port)
+        uvicorn.run(app, host=config.host, port=config.port, log_level="info")
+    else:
+        uvicorn.run(
+            "memora.api:app",
+            host=config.host,
+            port=config.port,
+            log_level="info",
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,180 @@
+"""会话服务（设计书 §5.2）：会话/消息管理、上下文窗口、滚动摘要、留存清理。"""
+from __future__ import annotations
+
+import logging
+from typing import Callable
+
+from ..config import config
+from ..core import prompts, rules as core_rules
+from ..core.llm_client import LLMClient, LLMError
+from ..storage.session_store import SessionStore
+
+logger = logging.getLogger(__name__)
+
+
+class SessionService:
+
+    def __init__(
+        self,
+        store: SessionStore,
+        audit_store,
+        job_store,
+        llm_factory: Callable[[], LLMClient | None],
+        settings_store=None,
+    ) -> None:
+        self._store = store
+        self._audit = audit_store
+        self._jobs = job_store
+        self._llm = llm_factory
+        self._settings = settings_store
+
+    # ── 会话 ──
+
+    def create(self, title: str = "") -> dict:
+        session = self._store.create_session(title)
+        self._audit.add("session.created", object_type="session",
+                        object_id=session.get("id", ""))
+        return session
+
+    def list_sessions(self, limit: int = 100) -> list[dict]:
+        out = []
+        for s in self._store.list_sessions(limit):
+            d = dict(s)
+            d.pop("summary_enc", None)
+            d["message_count"] = self._store.count_messages(d["id"])
+            out.append(d)
+        return out
+
+    def get(self, session_id: str) -> dict | None:
+        s = self._store.get_session(session_id)
+        if s:
+            s.pop("summary_enc", None)
+        return s
+
+    def delete(self, session_id: str) -> bool:
+        if not self._store.get_session(session_id):
+            return False
+        self._store.delete_session(session_id)
+        self._audit.add("session.deleted", object_type="session",
+                        object_id=session_id)
+        return True
+
+    # ── 消息 ──
+
+    def add_user_message(self, session_id: str, content: str,
+                         trace_id: str = "") -> dict:
+        session = self._store.get_session(session_id)
+        # 首条消息自动作为会话标题（截断）
+        if session and not session.get("title") and content.strip():
+            self._store.rename_session(session_id, content.strip()[:24])
+        sensitivity = "sensitive" if core_rules.detect_sensitive(content) else "normal"
+        msg = self._store.add_message(session_id, "user", content,
+                                      sensitivity=sensitivity, trace_id=trace_id)
+        self._store.touch_session(session_id)
+        self._audit.add("message.created", object_type="message",
+                        object_id=msg.get("message_id", ""),
+                        detail={"role": "user", "session_id": session_id,
+                                "sensitivity": sensitivity},
+                        trace_id=trace_id, actor="user")
+        return msg
+
+    def add_assistant_message(self, session_id: str, content: str,
+                              trace_id: str = "", status: str = "normal") -> dict:
+        msg = self._store.add_message(session_id, "assistant", content,
+                                      trace_id=trace_id, status=status)
+        self._store.touch_session(session_id)
+        self._audit.add("message.created", object_type="message",
+                        object_id=msg.get("message_id", ""),
+                        detail={"role": "assistant", "session_id": session_id},
+                        trace_id=trace_id, actor="system")
+        return msg
+
+    def delete_message(self, message_id: str) -> bool:
+        ok = self._store.delete_message(message_id)
+        if ok:
+            self._audit.add("message.deleted", object_type="message",
+                            object_id=message_id)
+        return ok
+
+    def get_messages(self, session_id: str, limit: int = 200) -> list[dict]:
+        return self._store.get_recent_messages(session_id, limit)
+
+    # ── 上下文与摘要（设计书 §5.2 / §11.2：摘要异步化）──
+
+    def load_context(self, session_id: str,
+                     limit: int | None = None) -> tuple[str, list[dict]]:
+        """返回 (会话摘要, 最近消息列表[{role, content}])。"""
+        n = limit or config.context_recent_messages
+        summary = self._store.get_summary(session_id)
+        messages = self._store.get_recent_messages(session_id, n)
+        ctx = [{"role": m["role"], "content": m["content"]}
+               for m in messages if m.get("content")]
+        return summary, ctx
+
+    def schedule_summary_if_needed(self, session_id: str) -> bool:
+        """消息积累到阈值时入队摘要任务；返回是否入队。"""
+        session = self._store.get_session(session_id)
+        if not session:
+            return False
+        upto = int(session.get("summary_upto") or 0)
+        new_count = self._store.count_messages_since(session_id, upto)
+        if new_count >= config.summary_interval:
+            self._jobs.enqueue("summarize", {"session_id": session_id})
+            return True
+        return False
+
+    async def generate_summary(self, session_id: str) -> bool:
+        """生成/更新会话滚动摘要（异步任务调用）。"""
+        session = self._store.get_session(session_id)
+        if not session:
+            return False
+        upto = int(session.get("summary_upto") or 0)
+        rows = self._store.get_messages(session_id, limit=500, after_id=upto)
+        rows = [r for r in rows if r.get("content") and r["role"] in ("user", "assistant")]
+        if len(rows) < 4:
+            return False
+        recent = rows[-config.extraction_transcript_limit * 2:]
+        transcript = "\n".join(
+            f"{'用户' if r['role'] == 'user' else 'AI'}：{r['content']}"
+            for r in recent)
+        old_summary = self._store.get_summary(session_id)
+
+        client = self._llm()
+        if client is None:
+            return False
+        prompt_text = prompts.SESSION_SUMMARY_PROMPT.format(transcript=transcript)
+        if old_summary:
+            prompt_text = (f"已有摘要：{old_summary}\n\n"
+                           f"请结合新对话输出更新后的完整摘要。\n\n{prompt_text}")
+        try:
+            summary = await client.chat(
+                [{"role": "user", "content": prompt_text}],
+                temperature=0.2, max_tokens=512)
+        except LLMError as e:
+            logger.warning("会话摘要生成失败（会话 %s）：%s", session_id, e)
+            return False
+        summary = (summary or "").strip()
+        if not summary:
+            return False
+        last_rowid = self._store.last_message_rowid(session_id)
+        self._store.set_summary(session_id, summary, last_rowid)
+        # 摘要中的危机信号 → 更新会话情绪基线（设计书审查报告 P2-14）
+        if "危机信号" in summary:
+            self._store.update_emotion(session_id, "low")
+        logger.info("会话 %s 摘要已更新（至消息 #%d）", session_id, last_rowid)
+        return True
+
+    # ── 留存清理（设计书 §6.1）──
+
+    def cleanup_retention(self) -> int:
+        """按用户设置的留存天数清理原始消息（0 = 只保留会话摘要）。"""
+        days = 30
+        if self._settings is not None:
+            try:
+                days = int(self._settings.get("retention_days", 30))
+            except (TypeError, ValueError):
+                days = 30
+        removed = self._store.cleanup_older_than(max(0, days))
+        if removed:
+            logger.info("留存清理：删除 %d 条原始消息（留存 %s 天）", removed, days)
+        return removed

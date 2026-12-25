@@ -1,0 +1,89 @@
+"""后台任务 worker — SQLite outbox + asyncio 轮询（设计书 §11.1）。
+
+任务类型：
+- extract：记忆抽取（规则 + 模型双路）
+- summarize：会话滚动摘要
+- persona_eval：人格摘要刷新 + AI 提议生成
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from ..config import config
+
+logger = logging.getLogger(__name__)
+
+_POLL_INTERVAL = 2.0  # 秒
+
+
+async def worker_loop(svc, stop_event: asyncio.Event) -> None:
+    """主循环：领取任务 → 分发 → 标记完成/失败。"""
+    logger.info("后台任务 worker 已启动")
+    while not stop_event.is_set():
+        job = None
+        try:
+            job = svc.jobs.claim_next()
+        except Exception:
+            logger.exception("任务领取失败")
+        if job is None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=_POLL_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+            continue
+        try:
+            await _dispatch(svc, job)
+            svc.jobs.mark_done(job["id"])
+        except Exception as e:
+            logger.exception("任务 %s（%s）执行失败", job["id"], job.get("kind"))
+            try:
+                svc.jobs.mark_failed(job["id"], str(e))
+            except Exception:
+                pass
+    logger.info("后台任务 worker 已停止")
+
+
+async def _dispatch(svc, job: dict) -> None:
+    kind = job.get("kind")
+    payload = job.get("payload") or {}
+    if kind == "extract":
+        await _handle_extract(svc, payload)
+    elif kind == "summarize":
+        await _handle_summarize(svc, payload)
+    elif kind == "persona_eval":
+        await _handle_persona_eval(svc, payload)
+    else:
+        logger.warning("未知任务类型：%s", kind)
+
+
+async def _handle_extract(svc, payload: dict) -> None:
+    session_id = payload.get("session_id", "")
+    if not session_id:
+        return
+    messages = svc.sessions.get_messages(
+        session_id, limit=config.extraction_transcript_limit * 2)
+    transcript = [{"role": m["role"], "content": m["content"]}
+                  for m in messages if m.get("content")]
+    inserted = await svc.memory_service.extract(
+        session_id, transcript, payload.get("message_ids") or [])
+    if not inserted:
+        return
+    confirmed = [m for m in inserted if m.get("status") == "confirmed"]
+    if confirmed:
+        # 低影响：刷新记忆摘要（自动）；中/高影响：生成提议（待用户确认）
+        svc.persona_service.refresh_memory_summary(
+            svc.memories.active_confirmed())
+        if svc.settings.get("persona_llm_suggest", True) and \
+                config.persona_llm_suggest:
+            await svc.persona_service.suggest_updates(confirmed)
+
+
+async def _handle_summarize(svc, payload: dict) -> None:
+    session_id = payload.get("session_id", "")
+    if session_id:
+        await svc.session_service.generate_summary(session_id)
+
+
+async def _handle_persona_eval(svc, payload: dict) -> None:
+    svc.persona_service.refresh_memory_summary(svc.memories.active_confirmed())
