@@ -43,6 +43,17 @@ class MemoraConfig:
         # 记忆注入的最低相关性打分（0-1），低于此值不注入，避免上下文污染
         self.memory_min_score = float(os.getenv("MEMORA_MEMORY_MIN_SCORE", "0.08"))
 
+        # ── 语义检索（混合检索：sqlite-vec 向量索引 + RRF 融合）──
+        # 向量 KNN 取回的候选数（再经有效性与距离阈值过滤后参与融合）
+        self.vector_top_k = int(os.getenv("MEMORA_VECTOR_TOPK", "24"))
+        # 余弦距离阈值（0-2）：超过视为语义不相关，直接排除
+        self.vector_max_distance = float(os.getenv("MEMORA_VECTOR_MAX_DISTANCE", "0.62"))
+        # RRF（Reciprocal Rank Fusion）融合常数，学术标准值 60
+        self.rrf_k = int(os.getenv("MEMORA_RRF_K", "60"))
+        # Embedding 调用超时（秒）与回填批大小
+        self.embed_timeout = float(os.getenv("MEMORA_EMBED_TIMEOUT", "10.0"))
+        self.embed_batch_size = int(os.getenv("MEMORA_EMBED_BATCH", "16"))
+
         # ── 会话上下文与摘要（设计书 §5.2）──
         self.context_recent_messages = int(os.getenv("MEMORA_CONTEXT_MESSAGES", "20"))
         self.summary_interval = int(os.getenv("MEMORA_SUMMARY_INTERVAL", "20"))

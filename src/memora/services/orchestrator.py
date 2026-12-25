@@ -97,11 +97,12 @@ class Orchestrator:
         summary, context = svc.session_service.load_context(session_id)
         emotion = (svc.sessions.get_session(session_id) or {}).get("emotion", "")
 
-        # ── 4. 记忆检索（设计书 §8.2：只取已确认、未过期记忆）──
+        # ── 4. 记忆检索（设计书 §8.2：只取已确认、未过期记忆；混合检索自动降级）──
         injected: list[dict] = []
         if svc.settings.get("memory_enabled", True):
             try:
-                injected = svc.memory_service.search(message, session_id=session_id)
+                injected = await svc.memory_service.search_hybrid(
+                    message, session_id=session_id)
             except Exception:
                 logger.exception("记忆检索失败（本轮跳过记忆注入）")
         if injected:

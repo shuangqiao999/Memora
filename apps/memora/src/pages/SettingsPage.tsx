@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { LLMConfig, ProviderDef } from "../types";
+import type { EmbeddingConfig, LLMConfig, ProviderDef } from "../types";
 import { Badge, SectionTitle } from "../components";
 
 interface Props {
@@ -17,12 +17,21 @@ export default function SettingsPage({ showToast }: Props) {
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // 语义检索（混合检索）
+  const [emb, setEmb] = useState({ base_url: "", api_key: "", model: "", dim: 0 });
+  const [embStatus, setEmbStatus] = useState<EmbeddingConfig | null>(null);
+  const [embTesting, setEmbTesting] = useState(false);
+  const [embTestResult, setEmbTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [embSaving, setEmbSaving] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+
   useEffect(() => {
     (async () => {
       try {
-        const [plist, cur] = await Promise.all([
+        const [plist, cur, embCur] = await Promise.all([
           api.listProviders(),
           api.getLLMConfig(),
+          api.getEmbeddingConfig(),
         ]);
         setProviders(plist);
         setCfg({
@@ -30,6 +39,11 @@ export default function SettingsPage({ showToast }: Props) {
           api_key: cur.api_key, model: cur.model,
         });
         setConfigured(cur.configured);
+        setEmb({
+          base_url: embCur.base_url, api_key: embCur.api_key,
+          model: embCur.model, dim: embCur.dim,
+        });
+        setEmbStatus(embCur);
       } catch (e) {
         showToast("err", (e as Error).message);
       }
@@ -75,6 +89,49 @@ export default function SettingsPage({ showToast }: Props) {
   };
 
   const selected = providers.find((p) => p.slug === cfg.provider);
+
+  // ── 语义检索操作 ──
+
+  const doEmbTest = async () => {
+    setEmbTesting(true);
+    setEmbTestResult(null);
+    try {
+      const res = await api.testEmbeddingConfig(emb);
+      setEmbTestResult({ ok: res.ok, message: res.message });
+    } catch (e) {
+      setEmbTestResult({ ok: false, message: (e as Error).message });
+    } finally {
+      setEmbTesting(false);
+    }
+  };
+
+  const doEmbSave = async () => {
+    setEmbSaving(true);
+    try {
+      const res = await api.saveEmbeddingConfig(emb);
+      const status = await api.getEmbeddingConfig();
+      setEmbStatus(status);
+      showToast("ok", res.configured
+        ? "语义检索已保存，正在后台建立向量索引…"
+        : "已保存（未填模型名称，语义检索保持关闭）");
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setEmbSaving(false);
+    }
+  };
+
+  const doReindex = async () => {
+    setReindexing(true);
+    try {
+      await api.reindexMemories();
+      showToast("ok", "已清空向量索引，后台正在重新建立…");
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setReindexing(false);
+    }
+  };
 
   return (
     <div className="flex-1 overflow-y-auto">
@@ -168,6 +225,119 @@ export default function SettingsPage({ showToast }: Props) {
               >
                 {saving ? "保存中…" : "保存配置"}
               </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="card">
+          <SectionTitle
+            title="语义检索（混合检索）"
+            desc="开启后，记忆检索在字面匹配之外增加语义向量召回（sqlite-vec 本地索引 + RRF 融合），换种说法也能找到相关记忆。未配置时自动使用纯字面检索，功能不受影响。"
+            right={
+              embStatus?.configured
+                ? <Badge color="emerald">已开启</Badge>
+                : <Badge color="slate">未开启</Badge>
+            }
+          />
+          <div className="space-y-3">
+            <div>
+              <label className="label">Embedding 模型名称（留空 = 关闭语义检索）</label>
+              <input
+                className="input"
+                value={emb.model}
+                onChange={(e) => { setEmb({ ...emb, model: e.target.value }); setEmbTestResult(null); }}
+                placeholder="例如：text-embedding-v3 / bge-m3 / nomic-embed-text"
+              />
+            </div>
+            <div>
+              <label className="label">API 地址（可留空，复用上方聊天模型的端点）</label>
+              <input
+                className="input"
+                value={emb.base_url}
+                onChange={(e) => setEmb({ ...emb, base_url: e.target.value })}
+                placeholder={embStatus?.effective_base_url || "留空则复用聊天模型服务地址"}
+              />
+            </div>
+            <div>
+              <label className="label">API Key（可留空，复用聊天模型的密钥）</label>
+              <input
+                className="input"
+                type="password"
+                value={emb.api_key}
+                onChange={(e) => setEmb({ ...emb, api_key: e.target.value })}
+                placeholder={emb.api_key ? "已保存（显示为掩码）" : "留空复用聊天模型密钥"}
+              />
+            </div>
+            <div>
+              <label className="label">向量维度（可选，0 = 自动探测）</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                value={emb.dim || ""}
+                onChange={(e) => setEmb({ ...emb, dim: Number(e.target.value) || 0 })}
+                placeholder="自动"
+              />
+            </div>
+
+            {embTestResult && (
+              <div
+                className={`text-xs rounded-lg px-3 py-2 border ${
+                  embTestResult.ok
+                    ? "bg-emerald-950/40 border-emerald-900 text-emerald-300"
+                    : "bg-rose-950/40 border-rose-900 text-rose-300"
+                }`}
+              >
+                {embTestResult.ok ? "✓ " : "✗ "}
+                {embTestResult.message}
+              </div>
+            )}
+
+            {embStatus && !embStatus.available && (
+              <div className="text-xs rounded-lg px-3 py-2 border bg-amber-950/40 border-amber-900 text-amber-300">
+                本地向量索引不可用（{embStatus.load_error || "未知原因"}），当前使用纯字面检索。
+              </div>
+            )}
+            {embStatus?.available && embStatus.last_error && (
+              <div className="text-xs rounded-lg px-3 py-2 border bg-rose-950/40 border-rose-900 text-rose-300">
+                索引更新出错：{embStatus.last_error}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 pt-1 flex-wrap">
+              <button
+                className="btn-ghost"
+                onClick={doEmbTest}
+                disabled={embTesting || (!emb.model.trim() && !embStatus?.model)}
+              >
+                {embTesting ? "测试中…" : "测试连接"}
+              </button>
+              <button
+                className="btn-primary"
+                onClick={doEmbSave}
+                disabled={embSaving}
+              >
+                {embSaving ? "保存中…" : "保存配置"}
+              </button>
+              <button
+                className="btn-ghost"
+                onClick={doReindex}
+                disabled={reindexing || !embStatus?.configured}
+              >
+                {reindexing ? "重建中…" : "重建索引"}
+              </button>
+              {embStatus?.configured && (
+                <span className="text-[11px] text-slate-500">
+                  已索引 {embStatus.indexed} 条记忆
+                  {embStatus.index_model ? `（${embStatus.index_model} · ${embStatus.index_dim} 维）` : ""}
+                </span>
+              )}
+            </div>
+
+            <div className="text-[11px] text-slate-500 leading-relaxed border-t border-slate-800 pt-2 space-y-1">
+              <p>· 向量化在后台异步进行：新确认的记忆会自动进入索引，不影响聊天。</p>
+              <p>· 隐私提示：开启后，已确认记忆卡片的内容会发送到你配置的 Embedding 服务用于生成向量；向量与原文均只保存在本机。重视数据不出本机，请选择本地 Embedding 服务（如 Ollama 的 bge-m3 / nomic-embed-text）。</p>
+              <p>· 更换 Embedding 模型后索引会自动重建；也可点击「重建索引」手动触发。</p>
             </div>
           </div>
         </div>

@@ -84,24 +84,36 @@ def _config_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / _CONFIG_FILENAME
 
 
-def load_llm_settings(data_dir: str | Path) -> LLMSettings:
+def _load_raw(data_dir: str | Path) -> dict:
+    """读取配置 JSON 原文（损坏文件视为空，不阻塞启动）。"""
     path = _config_path(data_dir)
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return LLMSettings.from_dict(data if isinstance(data, dict) else {})
+            return data if isinstance(data, dict) else {}
         except Exception:
             logger.warning("模型配置文件损坏，忽略：%s", path)
-    return LLMSettings()
+    return {}
 
 
-def save_llm_settings(data_dir: str | Path, settings: LLMSettings) -> None:
+def _save_raw(data_dir: str | Path, data: dict) -> None:
     path = _config_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps(settings.to_dict(), ensure_ascii=False, indent=2),
+        json.dumps(data, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+
+def load_llm_settings(data_dir: str | Path) -> LLMSettings:
+    return LLMSettings.from_dict(_load_raw(data_dir))
+
+
+def save_llm_settings(data_dir: str | Path, settings: LLMSettings) -> None:
+    # 合并写入：保留文件中 "embedding" 等其他键
+    raw = _load_raw(data_dir)
+    raw.update(settings.to_dict())
+    _save_raw(data_dir, raw)
 
 
 def resolve(settings: LLMSettings) -> tuple[str, str, str]:
@@ -121,6 +133,61 @@ def resolve(settings: LLMSettings) -> tuple[str, str, str]:
     base_url = base_url or os.getenv("MEMORA_LLM_BASE", "")
     api_key = api_key or os.getenv("MEMORA_LLM_KEY", "")
     model = model or os.getenv("MEMORA_LLM_MODEL", "")
+    return base_url.strip(), api_key.strip(), model.strip()
+
+
+@dataclass
+class EmbeddingSettings:
+    """语义检索（embedding）配置 — 与 LLM 共用 memora_config.json 的 "embedding" 键。
+
+    base_url / api_key 留空时复用聊天模型的端点与密钥（BYOK）；
+    model 为启用语义检索的必填项；dim=0 表示从响应自动探测维度。
+    """
+
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    dim: int = 0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data) -> "EmbeddingSettings":
+        data = data if isinstance(data, dict) else {}
+        try:
+            dim = int(data.get("dim") or 0)
+        except (TypeError, ValueError):
+            dim = 0
+        return cls(
+            base_url=str(data.get("base_url", "")),
+            api_key=str(data.get("api_key", "")),
+            model=str(data.get("model", "")),
+            dim=max(0, dim),
+        )
+
+
+def load_embedding_settings(data_dir: str | Path) -> EmbeddingSettings:
+    return EmbeddingSettings.from_dict(_load_raw(data_dir).get("embedding"))
+
+
+def save_embedding_settings(data_dir: str | Path,
+                            emb: EmbeddingSettings) -> None:
+    raw = _load_raw(data_dir)
+    raw["embedding"] = emb.to_dict()
+    _save_raw(data_dir, raw)
+
+
+def resolve_embeddings(embedding: EmbeddingSettings,
+                       chat: LLMSettings) -> tuple[str, str, str]:
+    """解析生效的 embedding 端点，返回 (base_url, api_key, model)。
+
+    优先级：专用配置 > 复用聊天模型端点 > 环境变量兜底（MEMORA_EMBED_MODEL）。
+    """
+    chat_base, chat_key, _ = resolve(chat)
+    base_url = embedding.base_url.strip() or chat_base
+    api_key = embedding.api_key.strip() or chat_key
+    model = embedding.model.strip() or os.getenv("MEMORA_EMBED_MODEL", "")
     return base_url.strip(), api_key.strip(), model.strip()
 
 

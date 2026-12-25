@@ -155,6 +155,24 @@ export interface LLMConfig {
   configured: boolean;
 }
 
+export interface EmbeddingConfig {
+  base_url: string;
+  api_key: string;
+  model: string;
+  dim: number;
+  // 生效端点（base_url 留空时复用聊天模型端点）
+  effective_base_url: string;
+  effective_model: string;
+  // 运行状态
+  configured: boolean;
+  available: boolean;
+  load_error: string;
+  indexed: number;
+  index_model: string;
+  index_dim: number;
+  last_error: string;
+}
+
 export interface CrisisResource {
   name: string;
   number: string;

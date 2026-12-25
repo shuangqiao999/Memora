@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .. import __version__
 from ..core import providers
+from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,13 @@ class LLMConfigRequest(BaseModel):
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+
+
+class EmbeddingConfigRequest(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    dim: int = 0
 
 
 class DeleteConfirmRequest(BaseModel):
@@ -433,3 +441,81 @@ async def test_llm_config(req: LLMConfigRequest, request: Request):
     client = LLMClient(base, key, model)
     ok, message = await client.test_connection()
     return {"ok": ok, "message": message}
+
+
+# ── 语义检索配置（混合检索：Embedding + sqlite-vec）──
+
+@router.get("/config/embedding")
+async def get_embedding_config(request: Request):
+    svc = _svc(request)
+    s = providers.load_embedding_settings(svc.data_dir)
+    chat = providers.load_llm_settings(svc.data_dir)
+    base, _, model = providers.resolve_embeddings(s, chat)
+    return {
+        "base_url": s.base_url,
+        "api_key": _mask_key(s.api_key),
+        "model": s.model,
+        "dim": s.dim,
+        # 生效端点（base_url 留空时复用聊天模型端点）
+        "effective_base_url": base,
+        "effective_model": model,
+        **svc.embedding_status(),
+    }
+
+
+@router.post("/config/embedding")
+async def save_embedding_config(req: EmbeddingConfigRequest, request: Request):
+    svc = _svc(request)
+    old = providers.load_embedding_settings(svc.data_dir)
+    # 前端回传掩码密钥或留空 → 保留已存密钥
+    api_key = req.api_key
+    if not api_key or api_key.startswith("****"):
+        api_key = old.api_key
+    s = providers.EmbeddingSettings(
+        base_url=req.base_url.strip(), api_key=api_key,
+        model=req.model.strip(), dim=max(0, int(req.dim or 0)))
+    providers.save_embedding_settings(svc.data_dir, s)
+    svc.audit.add("settings.updated", object_type="embedding",
+                  object_id="local", detail={"model": s.model})
+    chat = providers.load_llm_settings(svc.data_dir)
+    base, _, model = providers.resolve_embeddings(s, chat)
+    return {"ok": True, "configured": bool(base and model)}
+
+
+@router.post("/config/embedding/test")
+async def test_embedding_config(req: EmbeddingConfigRequest, request: Request):
+    svc = _svc(request)
+    saved = providers.load_embedding_settings(svc.data_dir)
+    chat = providers.load_llm_settings(svc.data_dir)
+    # 留空字段回退到已保存配置；base_url 仍空则复用聊天模型端点
+    emb = providers.EmbeddingSettings(
+        base_url=req.base_url.strip() or saved.base_url,
+        api_key=req.api_key
+        if (req.api_key and not req.api_key.startswith("****"))
+        else saved.api_key,
+        model=req.model.strip() or saved.model,
+        dim=req.dim)
+    base, key, model = providers.resolve_embeddings(emb, chat)
+    if not base or not model:
+        return {"ok": False, "message": "请先填写 Embedding 模型名称"
+                                       "（服务地址可留空以复用聊天模型端点）"}
+    client = EmbeddingClient(base, key, model)
+    ok, message, dim = await client.test_connection()
+    return {"ok": ok, "message": message, "dim": dim}
+
+
+@router.post("/memory/reindex")
+async def reindex_memories(request: Request):
+    """重建语义索引：清空向量表并入队全量回填（换模型/修索引用）。"""
+    svc = _svc(request)
+    if not svc.embeddings_configured():
+        raise HTTPException(400, "请先配置 Embedding 模型")
+    if not svc.vectors.available:
+        raise HTTPException(400, "向量索引不可用："
+                                f"{svc.vectors.load_error or 'sqlite-vec 未加载'}")
+    svc.vectors.clear()
+    svc.vectors.clear_error()
+    jid = svc.jobs.enqueue("embed_backfill")
+    svc.audit.add("memory.reindexed", object_type="memory",
+                  object_id="local", detail={"job_id": jid})
+    return {"ok": True, "job_id": jid}

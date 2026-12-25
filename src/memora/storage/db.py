@@ -1,7 +1,8 @@
 """SQLite 数据库 — 单文件、WAL 模式、统一建表（设计书 §6.2 核心数据表）。
 
 表清单：users / sessions / messages / memories / persona_profiles /
-persona_versions / audit_events / settings / jobs（异步任务 outbox）。
+persona_versions / audit_events / settings / jobs（异步任务 outbox）/
+vec_meta（向量索引元信息：模型、维度、最近错误）。
 """
 from __future__ import annotations
 
@@ -112,6 +113,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+
+CREATE TABLE IF NOT EXISTS vec_meta (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
 """
 
 # 默认隐私设置（设计书 §5.7）

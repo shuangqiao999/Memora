@@ -1,8 +1,9 @@
 // ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
 import type {
-  AuditEvent, ChatDoneEvent, ChatMetaEvent, LLMConfig, MemoryItem,
-  MemoryStats, PersonaProfile, PersonaSuggestion, PersonaVersion, PrivacySettings,
-  ProviderDef, SafetyResources, SessionItem, MessageItem, Stats,
+  AuditEvent, ChatDoneEvent, ChatMetaEvent, EmbeddingConfig, LLMConfig,
+  MemoryItem, MemoryStats, PersonaProfile, PersonaSuggestion, PersonaVersion,
+  PrivacySettings, ProviderDef, SafetyResources, SessionItem, MessageItem,
+  Stats,
 } from "./types";
 
 const API_BASE = import.meta.env.DEV
@@ -150,6 +151,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(cfg),
     }),
+
+  // 语义检索（混合检索：Embedding + 本地向量索引）
+  getEmbeddingConfig: () => req<EmbeddingConfig>("/config/embedding"),
+  saveEmbeddingConfig: (cfg: Omit<EmbeddingConfig, "configured" | "available" |
+    "load_error" | "indexed" | "index_model" | "index_dim" | "last_error" |
+    "effective_base_url" | "effective_model">) =>
+    req<{ ok: boolean; configured: boolean }>("/config/embedding", {
+      method: "POST",
+      body: JSON.stringify(cfg),
+    }),
+  testEmbeddingConfig: (cfg: { base_url: string; api_key: string; model: string }) =>
+    req<{ ok: boolean; message: string; dim: number }>("/config/embedding/test", {
+      method: "POST",
+      body: JSON.stringify(cfg),
+    }),
+  reindexMemories: () =>
+    req<{ ok: boolean; job_id: string }>("/memory/reindex", { method: "POST" }),
 };
 
 // ── 聊天 SSE 流 ──

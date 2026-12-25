@@ -7,8 +7,11 @@ from pathlib import Path
 
 from ..config import config
 from ..core import crypto
+from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient
-from ..core.providers import load_llm_settings, resolve
+from ..core.providers import (
+    load_embedding_settings, load_llm_settings, resolve, resolve_embeddings,
+)
 from ..storage.audit_store import AuditStore
 from ..storage.db import Database
 from ..storage.job_store import JobStore
@@ -16,6 +19,7 @@ from ..storage.memory_store import MemoryStore
 from ..storage.persona_store import PersonaStore
 from ..storage.session_store import SessionStore
 from ..storage.settings_store import SettingsStore
+from ..storage.vector_store import VectorStore
 from .memory_service import MemoryService
 from .orchestrator import Orchestrator
 from .persona_service import PersonaService
@@ -43,11 +47,14 @@ class Services:
         self.personas = PersonaStore(self.db)
         self.audit = AuditStore(self.db)
         self.jobs = JobStore(self.db)
+        self.vectors = VectorStore(self.db)
 
         # 服务层
         self.safety = SafetyService()
         self.memory_service = MemoryService(
-            self.memories, self.settings, self.audit, self.get_llm)
+            self.memories, self.settings, self.audit, self.get_llm,
+            job_store=self.jobs, vector_store=self.vectors,
+            embedding_factory=self.get_embeddings)
         self.persona_service = PersonaService(
             self.personas, self.audit, self.get_llm, self.safety)
         self.session_service = SessionService(
@@ -64,6 +71,18 @@ class Services:
         except Exception:
             logger.exception("启动维护任务失败")
 
+        # 已配置语义检索但索引不完整/模型已换 → 入队一次回填（自愈）
+        try:
+            client = self.get_embeddings()
+            if client is not None and self.vectors.available:
+                active = self.memories.active_confirmed()
+                stale = (self.vectors.model() != client.model
+                         or any(not self.vectors.has(m["id"]) for m in active))
+                if active and stale and not self.jobs.has_pending("embed_backfill"):
+                    self.jobs.enqueue("embed_backfill")
+        except Exception:
+            logger.warning("向量回填任务入队失败", exc_info=True)
+
     # ── 模型适配 ──
 
     def get_llm(self) -> LLMClient | None:
@@ -76,6 +95,33 @@ class Services:
 
     def llm_configured(self) -> bool:
         return self.get_llm() is not None
+
+    def get_embeddings(self) -> EmbeddingClient | None:
+        """按当前配置构建 Embedding 客户端；未配置模型返回 None。
+
+        base_url / api_key 留空时自动复用聊天模型端点（BYOK 同一把钥匙）。
+        """
+        emb = load_embedding_settings(self.data_dir)
+        chat = load_llm_settings(self.data_dir)
+        base, key, model = resolve_embeddings(emb, chat)
+        if not base or not model:
+            return None
+        return EmbeddingClient(base, key, model)
+
+    def embeddings_configured(self) -> bool:
+        return self.get_embeddings() is not None
+
+    def embedding_status(self) -> dict:
+        """语义检索运行状态（设置页展示用）。"""
+        return {
+            "configured": self.embeddings_configured(),
+            "available": self.vectors.available,
+            "load_error": self.vectors.load_error,
+            "indexed": self.vectors.count(),
+            "index_model": self.vectors.model(),
+            "index_dim": self.vectors.dim(),
+            "last_error": self.vectors.error(),
+        }
 
     # ── 隐私中心：导出与删除（设计书 §5.7）──
 
@@ -105,6 +151,7 @@ class Services:
         self.sessions.wipe_all()
         self.memories.wipe_all()
         self.personas.wipe_all()
+        self.vectors.clear()  # 向量索引随用户数据一并清空（隐私一致性）
         self.audit.add("data.deleted", object_type="user", object_id="local",
                        detail={"wiped": counts})
         logger.warning("用户数据已全部删除：%s", counts)

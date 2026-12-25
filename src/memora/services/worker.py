@@ -4,6 +4,8 @@
 - extract：记忆抽取（规则 + 模型双路）
 - summarize：会话滚动摘要
 - persona_eval：人格摘要刷新 + AI 提议生成
+- embed_memory：记忆向量化入索引（混合检索·语义路）
+- embed_backfill：向量索引全量回填 / 孤儿修剪（幂等）
 """
 from __future__ import annotations
 
@@ -53,6 +55,10 @@ async def _dispatch(svc, job: dict) -> None:
         await _handle_summarize(svc, payload)
     elif kind == "persona_eval":
         await _handle_persona_eval(svc, payload)
+    elif kind == "embed_memory":
+        await svc.memory_service.embed_memories(payload.get("memory_ids") or [])
+    elif kind == "embed_backfill":
+        await svc.memory_service.embed_backfill()
     else:
         logger.warning("未知任务类型：%s", kind)
 

@@ -19,6 +19,8 @@ datas = [
 ]
 # certifi CA 证书（httpx 走 HTTPS 调用模型 API 时需要）
 datas += collect_data_files("certifi")
+# sqlite-vec 的 vec0 扩展库（向量索引；缺失时后端自动降级为字面检索）
+datas += collect_data_files("sqlite_vec")
 
 hiddenimports = [
     # uvicorn 动态导入的协议/循环实现
@@ -28,6 +30,8 @@ hiddenimports = [
     "uvicorn.protocols.websockets.auto",
     "uvicorn.lifespan.on",
     "uvicorn.lifespan.off",
+    # 函数内动态导入，PyInstaller 静态分析收集不到
+    "sqlite_vec",
 ]
 
 a = Analysis(

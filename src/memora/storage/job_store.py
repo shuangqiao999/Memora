@@ -76,6 +76,13 @@ class JobStore:
         ).fetchone()
         return int(row["c"]) if row else 0
 
+    def has_pending(self, kind: str) -> bool:
+        """是否已有同类型任务在排队/执行（用于去重入队）。"""
+        row = self._conn.execute(
+            "SELECT 1 FROM jobs WHERE kind = ? AND status IN "
+            "('pending', 'running') LIMIT 1", (kind,)).fetchone()
+        return row is not None
+
     def recent(self, limit: int = 20) -> list[dict]:
         rows = self._conn.execute(
             "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

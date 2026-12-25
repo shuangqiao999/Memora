@@ -1,7 +1,10 @@
 """记忆服务（设计书 §5.3 / §8）：双路抽取、去重、确认流、检索、衰减。
 
-检索策略（审查报告 P0-3）：MVP 用「二元组重叠 + 置信度 + 时间衰减」的确定性
-打分，中文无需分词器、可解释、可测试；阶段 2 再引入 embedding 向量检索。
+检索策略（审查报告 P0-3 → 阶段 2 混合检索）：
+- 字面路：「二元组重叠 + 置信度 + 时间衰减」确定性打分（中文免分词、可解释）；
+- 语义路：sqlite-vec 余弦 KNN（需配置 Embedding 模型，worker 异步回填索引）；
+- 融合：RRF（Reciprocal Rank Fusion）合并两路排名；未配置 Embedding、
+  扩展加载失败或调用出错时自动退回纯字面检索，功能不受影响。
 """
 from __future__ import annotations
 
@@ -45,11 +48,17 @@ class MemoryService:
         settings_store,
         audit_store,
         llm_factory: Callable[[], LLMClient | None],
+        job_store=None,
+        vector_store=None,
+        embedding_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._store = store
         self._settings = settings_store
         self._audit = audit_store
         self._llm = llm_factory
+        self._jobs = job_store
+        self._vectors = vector_store
+        self._embeddings = embedding_factory
 
     # ── 抽取（设计书 §8.1）──
 
@@ -138,6 +147,8 @@ class MemoryService:
 
         if inserted:
             logger.info("记忆抽取：会话 %s 新增 %d 条", session_id, len(inserted))
+            self._enqueue_embed(
+                [m["id"] for m in inserted if m.get("status") == "confirmed"])
         return inserted
 
     def _llm_extraction_on(self) -> bool:
@@ -195,18 +206,23 @@ class MemoryService:
             })
         return out
 
-    # ── 检索（设计书 §8.2）──
+    # ── 检索（设计书 §8.2：混合检索 = 字面打分 + 语义向量 RRF 融合）──
 
     def search(self, query: str, limit: int | None = None,
                session_id: str = "") -> list[dict]:
-        """按当前消息检索相关记忆（仅已确认、未过期、非禁用）。"""
+        """纯字面检索（同步、零依赖；混合检索的降级路径）。"""
         if not self._settings.get("memory_enabled", True):
             return []
         k = limit or config.memory_top_k
-        candidates = self._store.active_confirmed()
-        if not candidates or not (query or "").strip():
-            return []
+        return self._ranked(query, k)
 
+    def _ranked(self, query: str, k: int) -> list[dict]:
+        """字面路排名：二元组重叠 × 置信度权重 × 时间衰减，过阈值后截断。"""
+        if not (query or "").strip():
+            return []
+        candidates = self._store.active_confirmed()
+        if not candidates:
+            return []
         scored: list[tuple[float, dict]] = []
         for m in candidates:
             if m.get("confidence", 0) < config.memory_min_confidence:
@@ -216,6 +232,67 @@ class MemoryService:
                 scored.append((score, m))
         scored.sort(key=lambda x: -x[0])
         return [m for _, m in scored[:k]]
+
+    async def search_hybrid(self, query: str, limit: int | None = None,
+                            session_id: str = "") -> list[dict]:
+        """混合检索：字面排名 + 语义 KNN 经 RRF 融合。
+
+        自动降级（退回纯字面 search 结果）的场景：未配置 Embedding、
+        sqlite-vec 不可用、查询向量化失败、KNN 无命中。
+        """
+        if not self._settings.get("memory_enabled", True):
+            return []
+        query = (query or "").strip()
+        if not query:
+            return []
+        k = limit or config.memory_top_k
+        # 字面路取更宽的候选池参与融合（语义命中可补入字面未进榜的记忆）
+        literal = self._ranked(query, max(k, config.memory_top_k * 2))
+        if not self._embeddings_ready():
+            return literal[:k]
+        client = self._embeddings()
+        if client is None:
+            return literal[:k]
+        try:
+            vec = (await client.embed([query]))[0]
+        except Exception as e:  # noqa: BLE001 — 网络/服务故障一律降级
+            logger.warning("查询向量化失败，本轮退回字面检索：%s", e)
+            return literal[:k]
+        knn = [(mid, d) for mid, d in
+               self._vectors.knn(vec, config.vector_top_k)
+               if d <= config.vector_max_distance]
+        if not knn:
+            return literal[:k]
+
+        # RRF 融合：score(m) = Σ 1/(rrf_k + rank)，两路排名各自累加
+        rrf: dict[str, float] = {}
+        by_id: dict[str, dict] = {}
+        for rank, m in enumerate(literal):
+            rrf[m["id"]] = rrf.get(m["id"], 0.0) + 1.0 / (config.rrf_k + rank + 1)
+            by_id[m["id"]] = m
+        for rank, (mid, _d) in enumerate(knn):
+            if mid not in by_id:
+                m = self._store.get(mid)
+                if not self._injectable(m):
+                    continue  # KNN 不感知删除/禁用/过期——按当前状态复核
+                by_id[mid] = m
+            rrf[mid] = rrf.get(mid, 0.0) + 1.0 / (config.rrf_k + rank + 1)
+        ordered = sorted(rrf.items(), key=lambda x: -x[1])
+        return [by_id[mid] for mid, _ in ordered[:k]]
+
+    def _embeddings_ready(self) -> bool:
+        return (self._vectors is not None and self._vectors.available
+                and self._embeddings is not None)
+
+    @staticmethod
+    def _injectable(m: dict | None) -> bool:
+        """记忆是否仍可注入（状态有效 + 未过期 + 置信度达标）。"""
+        if not m or m.get("status") != "confirmed":
+            return False
+        if m.get("expires_at") and m["expires_at"] < _now().isoformat(
+                timespec="seconds"):
+            return False
+        return m.get("confidence", 0) >= config.memory_min_confidence
 
     @staticmethod
     def _relevance(query: str, memory: dict) -> float:
@@ -253,6 +330,7 @@ class MemoryService:
         self._audit.add("memory.confirmed", object_type="memory",
                         object_id=memory_id,
                         detail={"content": m.get("content", "")[:80]})
+        self._enqueue_embed([memory_id])
         return self._store.get(memory_id)
 
     def update_content(self, memory_id: str, content: str) -> dict | None:
@@ -264,6 +342,10 @@ class MemoryService:
                         object_id=memory_id,
                         detail={"old": m.get("content", "")[:80],
                                 "new": content[:80]})
+        # 内容已变：作废旧向量，重新入队向量化
+        if self._vectors is not None:
+            self._vectors.delete([memory_id])
+        self._enqueue_embed([memory_id])
         return self._store.get(memory_id)
 
     def disable(self, memory_id: str) -> dict | None:
@@ -273,6 +355,8 @@ class MemoryService:
         self._store.update(memory_id, status="disabled")
         self._audit.add("memory.disabled", object_type="memory",
                         object_id=memory_id)
+        if self._vectors is not None:
+            self._vectors.delete([memory_id])
         return self._store.get(memory_id)
 
     def delete(self, memory_id: str) -> bool:
@@ -285,6 +369,8 @@ class MemoryService:
             self._audit.add("memory.deleted", object_type="memory",
                             object_id=memory_id,
                             detail={"content": m.get("content", "")[:80]})
+            if self._vectors is not None:
+                self._vectors.delete([memory_id])
         return ok
 
     # ── 衰减与过期（设计书 §7.3）──
@@ -299,3 +385,93 @@ class MemoryService:
 
     def stats(self) -> dict:
         return self._store.stats()
+
+    # ── 语义索引（混合检索：worker 异步向量化，sqlite-vec 存储）──
+
+    def _enqueue_embed(self, memory_ids: list[str]) -> None:
+        """入队向量化任务（去重：同一时刻仅保留一个 embed_memory 任务）。"""
+        if self._jobs is None or not memory_ids:
+            return
+        try:
+            if not self._jobs.has_pending("embed_memory"):
+                self._jobs.enqueue("embed_memory", {"memory_ids": memory_ids})
+        except Exception:
+            logger.warning("向量化任务入队失败", exc_info=True)
+
+    @staticmethod
+    def _embed_text(m: dict) -> str:
+        """向量化文本：内容为主、详情为辅。"""
+        return f"{m.get('content', '')} {m.get('detail', '')}".strip()
+
+    async def embed_memories(self, memory_ids: list[str]) -> dict:
+        """向量化指定记忆并写入索引（worker 调用；失效记忆自动跳过）。"""
+        if self._embeddings is None or self._vectors is None:
+            return {"embedded": 0}
+        client = self._embeddings()
+        if client is None:
+            return {"embedded": 0}
+        items = [m for m in (self._store.get(mid) for mid in memory_ids)
+                 if self._injectable(m)]
+        if not items:
+            return {"embedded": 0}
+        try:
+            vecs = await client.embed([self._embed_text(m) for m in items])
+        except Exception as e:
+            self._vectors.set_error(str(e))
+            raise  # 交由任务系统记录失败（后续回填可补偿）
+        if not self._vectors.ensure_table(client.model, len(vecs[0])):
+            self._vectors.set_error("向量索引表创建失败")
+            return {"embedded": 0}
+        n = sum(1 for m, v in zip(items, vecs, strict=True)
+                if self._vectors.upsert(m["id"], v))
+        self._vectors.clear_error()
+        return {"embedded": n, "requested": len(items)}
+
+    async def embed_backfill(self) -> dict:
+        """全量回填：为全部有效记忆补向量，并修剪孤儿向量行。
+
+        幂等——重复执行只补缺失项；模型/维度变化时 ensure_table 自动重建。
+        """
+        result: dict = {"embedded": 0, "total": 0, "orphan_removed": 0,
+                        "pending": 0}
+        if (self._embeddings is None or self._vectors is None
+                or not self._vectors.available):
+            return result
+        client = self._embeddings()
+        if client is None:
+            return result
+        valid = [m for m in self._store.active_confirmed() if self._injectable(m)]
+        result["total"] = len(valid)
+        # 模型已更换 → 旧索引整体作废，强制全量重新向量化（ensure_table 会重建表）
+        model_changed = (bool(self._vectors.model())
+                         and self._vectors.model() != client.model)
+        todo = [m for m in valid
+                if model_changed or not self._vectors.has(m["id"])]
+        batch_size = max(1, config.embed_batch_size)
+        ok = True
+        for i in range(0, len(todo), batch_size):
+            batch = todo[i:i + batch_size]
+            try:
+                vecs = await client.embed([self._embed_text(m) for m in batch])
+            except Exception as e:
+                logger.warning("向量回填批次失败：%s", e)
+                self._vectors.set_error(str(e))
+                ok = False
+                break
+            if not self._vectors.ensure_table(client.model, len(vecs[0])):
+                self._vectors.set_error("向量索引表创建失败")
+                ok = False
+                break
+            for m, v in zip(batch, vecs, strict=True):
+                if self._vectors.upsert(m["id"], v):
+                    result["embedded"] += 1
+        # 修剪孤儿向量：对应记忆已删除/禁用/过期/置信度不达标
+        result["orphan_removed"] = self._vectors.prune(
+            {m["id"] for m in valid})
+        if ok and todo:
+            self._vectors.clear_error()
+        result["pending"] = len(todo) - result["embedded"]
+        if result["embedded"]:
+            logger.info("向量回填：新增索引 %d 条（有效记忆共 %d 条）",
+                        result["embedded"], result["total"])
+        return result

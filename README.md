@@ -31,14 +31,14 @@ Python FastAPI 后端（模块化单体，绑定 127.0.0.1）
         ├── api/          路由层（/api/v1/*，SSE 流式聊天）
         ├── services/     业务层
         │     ├── orchestrator     回复编排（设计书 §9 全流程）
-        │     ├── memory_service   记忆抽取/检索/确认流/衰减
+        │     ├── memory_service   记忆抽取/混合检索（字面+向量 RRF）/确认流/衰减
         │     ├── persona_service  人格编译/版本/回滚/锁定/AI 提议
         │     ├── session_service  会话/上下文/滚动摘要/留存清理
         │     ├── safety           危机识别/模板回复/转介资源
         │     ├── worker           后台任务（outbox + asyncio）
         │     └── container        服务容器（单一装配点）
-        ├── storage/      SQLite 存储层（字段级加密透明化）
-        └── core/         providers（模型适配）/ llm_client / crypto / rules / prompts
+        ├── storage/      SQLite 存储层（字段级加密透明化）+ sqlite-vec 向量索引
+        └── core/         providers（模型适配）/ llm_client / embeddings / crypto / rules / prompts
 ```
 
 聊天主流程（设计书 §9）：
@@ -159,9 +159,9 @@ Memora/
 ## 路线图（设计书 §15）
 
 - **阶段 1（当前 MVP）**：聊天、记忆卡片、人格文件、隐私控制、危机识别 ✅
-- **阶段 2 信任增强**：记忆冲突处理、人格版本 diff 可视化、导出删除自动化
+- **阶段 2 信任增强**：记忆冲突处理、人格版本 diff 可视化、导出删除自动化；混合检索（语义检索）已提前在本版本完成 ✅
 - **阶段 3 体验增强**：关系节奏、情绪基线、主动关怀（可控）、多模型路由
-- **阶段 4 规模化**：向量检索、多租户与合规审计（Tauri 桌面壳已在当前版本完成 ✅）
+- **阶段 4 规模化**：多租户与合规审计（Tauri 桌面壳已在当前版本完成 ✅；向量检索已并入阶段 2 完成 ✅）
 
 ## 免责声明
 
