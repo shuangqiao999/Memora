@@ -8,6 +8,7 @@ import { EmptyState, formatTime } from "../components";
 interface Props {
   settings: PrivacySettings | null;
   persona: PersonaProfile | null;
+  navCollapsed: boolean;
   onPersonaChange: () => void;
   onSettingsChange: () => void;
   onMemoryChange: () => void;
@@ -30,7 +31,7 @@ const TONE_OPTIONS = [
 ];
 
 export default function ChatPage({
-  settings, persona, onPersonaChange, onSettingsChange, onMemoryChange, showToast,
+  settings, persona, navCollapsed, onPersonaChange, onSettingsChange, onMemoryChange, showToast,
 }: Props) {
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [sessionId, setSessionId] = useState<string>("");
@@ -210,7 +211,7 @@ export default function ChatPage({
             ＋ 新建对话
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto py-1">
+        <div className={`flex-1 overflow-y-auto py-1 ${navCollapsed ? "pb-14" : ""}`}>
           {sessions.length === 0 && (
             <div className="text-xs text-slate-600 text-center py-6 px-3">
               还没有对话

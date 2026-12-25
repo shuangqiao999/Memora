@@ -168,6 +168,16 @@ export const api = {
     }),
   reindexMemories: () =>
     req<{ ok: boolean; job_id: string }>("/memory/reindex", { method: "POST" }),
+
+  // 从模型服务拉取可用模型列表（免手输模型名）
+  listModels: (p: {
+    provider?: string; base_url?: string; api_key?: string;
+    kind?: "llm" | "embedding";
+  }) =>
+    req<{ ok: boolean; models: string[] }>("/config/models", {
+      method: "POST",
+      body: JSON.stringify(p),
+    }),
 };
 
 // ── 聊天 SSE 流 ──

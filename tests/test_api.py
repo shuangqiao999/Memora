@@ -121,3 +121,100 @@ def test_llm_config_endpoints(client):
     # API Key 应被掩码
     assert r.json()["api_key"].startswith("****")
     assert "1234" in r.json()["api_key"]
+
+
+# ── 模型列表拉取（设置页「拉取模型列表」）──
+
+def test_config_models_requires_base_url(client):
+    r = client.post("/api/v1/config/models", json={"kind": "llm"})
+    assert r.status_code == 400
+    assert "API 地址" in r.json()["detail"]
+
+
+def test_config_models_returns_list(client, monkeypatch):
+    async def fake_fetch(base, key="", timeout=10.0):
+        assert base == "https://example.com/v1"
+        return ["b-model", "a-model"]  # 端点原样透传（排序在 fetch 内部）
+
+    monkeypatch.setattr("memora.api.routes.fetch_model_list", fake_fetch)
+    r = client.post("/api/v1/config/models", json={
+        "base_url": "https://example.com/v1", "kind": "llm"})
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "models": ["b-model", "a-model"]}
+
+
+def test_config_models_embedding_falls_back_to_chat_endpoint(client, monkeypatch):
+    """Embedding 留空端点 → 回退聊天模型端点（resolve_embeddings 路径）。"""
+    captured = {}
+
+    async def fake_fetch(base, key="", timeout=10.0):
+        captured["base"] = base
+        return ["text-embedding-v3"]
+
+    monkeypatch.setattr("memora.api.routes.fetch_model_list", fake_fetch)
+    # 先保存聊天配置，再以空端点请求 embedding 模型列表
+    client.post("/api/v1/config/llm", json={
+        "provider": "custom", "base_url": "https://chat.example.com/v1",
+        "api_key": "sk-c", "model": "m"})
+    r = client.post("/api/v1/config/models",
+                    json={"base_url": "", "kind": "embedding"})
+    assert r.status_code == 200
+    assert captured["base"] == "https://chat.example.com/v1"
+    assert r.json()["models"] == ["text-embedding-v3"]
+
+
+async def test_fetch_model_list_parses_and_dedupes(monkeypatch):
+    """fetch_model_list：OpenAI 标准 data[].id 解析、去重、排序。"""
+    from memora.core import llm_client
+
+    class FakeResp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"data": [{"id": "b"}, {"id": "a"}, {"id": "b"},
+                             {"name": "c"}]}
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            assert url == "https://example.com/v1/models"
+            return FakeResp()
+
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", FakeAsyncClient)
+    models = await llm_client.fetch_model_list("https://example.com/v1/")
+    assert models == ["a", "b", "c"]
+
+
+async def test_fetch_model_list_http_error(monkeypatch):
+    """fetch_model_list：非 200 → LLMError（端点转 400）。"""
+    from memora.core import llm_client
+
+    class FakeResp:
+        status_code = 401
+        text = "invalid api key"
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, headers=None):
+            return FakeResp()
+
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", FakeAsyncClient)
+    with pytest.raises(llm_client.LLMError):
+        await llm_client.fetch_model_list("https://example.com/v1")

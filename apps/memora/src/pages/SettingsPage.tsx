@@ -25,6 +25,12 @@ export default function SettingsPage({ showToast }: Props) {
   const [embSaving, setEmbSaving] = useState(false);
   const [reindexing, setReindexing] = useState(false);
 
+  // 模型列表拉取（免手输模型名）
+  const [llmModels, setLlmModels] = useState<string[]>([]);
+  const [listingModels, setListingModels] = useState(false);
+  const [embModels, setEmbModels] = useState<string[]>([]);
+  const [listingEmbModels, setListingEmbModels] = useState(false);
+
   useEffect(() => {
     (async () => {
       try {
@@ -133,6 +139,37 @@ export default function SettingsPage({ showToast }: Props) {
     }
   };
 
+  const doListModels = async () => {
+    setListingModels(true);
+    try {
+      const res = await api.listModels({
+        provider: cfg.provider, base_url: cfg.base_url,
+        api_key: cfg.api_key, kind: "llm",
+      });
+      setLlmModels(res.models);
+      if (!res.models.length) showToast("err", "服务未返回任何模型");
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setListingModels(false);
+    }
+  };
+
+  const doListEmbModels = async () => {
+    setListingEmbModels(true);
+    try {
+      const res = await api.listModels({
+        base_url: emb.base_url, api_key: emb.api_key, kind: "embedding",
+      });
+      setEmbModels(res.models);
+      if (!res.models.length) showToast("err", "服务未返回任何模型");
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setListingEmbModels(false);
+    }
+  };
+
   return (
     <div className="flex-1 overflow-y-auto">
       <div className="max-w-2xl mx-auto p-5 space-y-4">
@@ -188,13 +225,40 @@ export default function SettingsPage({ showToast }: Props) {
               </div>
             </div>
             <div>
-              <label className="label">模型名称</label>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs text-slate-400">模型名称</span>
+                <button
+                  className="text-xs text-amber-400 hover:text-amber-300 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  onClick={doListModels}
+                  disabled={listingModels || (!cfg.base_url.trim() && !cfg.provider)}
+                >
+                  {listingModels ? "拉取中…" : "⟳ 拉取模型列表"}
+                </button>
+              </div>
               <input
                 className="input"
                 value={cfg.model}
                 onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
                 placeholder="例如：deepseek-chat / glm-4 / qwen-plus"
               />
+              {llmModels.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-2 max-h-32 overflow-y-auto">
+                  {llmModels.map((m) => (
+                    <button
+                      key={m}
+                      onClick={() => setCfg({ ...cfg, model: m })}
+                      title={`填入 ${m}`}
+                      className={`tag border cursor-pointer transition-colors ${
+                        cfg.model === m
+                          ? "bg-amber-900/50 border-amber-700 text-amber-200"
+                          : "bg-slate-800 border-slate-700 text-slate-300 hover:border-amber-700 hover:text-amber-200"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {testResult && (
@@ -241,13 +305,45 @@ export default function SettingsPage({ showToast }: Props) {
           />
           <div className="space-y-3">
             <div>
-              <label className="label">Embedding 模型名称（留空 = 关闭语义检索）</label>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs text-slate-400">
+                  Embedding 模型名称（留空 = 关闭语义检索）
+                </span>
+                <button
+                  className="text-xs text-amber-400 hover:text-amber-300 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  onClick={doListEmbModels}
+                  disabled={
+                    listingEmbModels
+                    || (!emb.base_url.trim() && !cfg.base_url.trim() && !cfg.provider)
+                  }
+                >
+                  {listingEmbModels ? "拉取中…" : "⟳ 拉取模型列表"}
+                </button>
+              </div>
               <input
                 className="input"
                 value={emb.model}
                 onChange={(e) => { setEmb({ ...emb, model: e.target.value }); setEmbTestResult(null); }}
                 placeholder="例如：text-embedding-v3 / bge-m3 / nomic-embed-text"
               />
+              {embModels.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-2 max-h-32 overflow-y-auto">
+                  {embModels.map((m) => (
+                    <button
+                      key={m}
+                      onClick={() => { setEmb({ ...emb, model: m }); setEmbTestResult(null); }}
+                      title={`填入 ${m}`}
+                      className={`tag border cursor-pointer transition-colors ${
+                        emb.model === m
+                          ? "bg-amber-900/50 border-amber-700 text-amber-200"
+                          : "bg-slate-800 border-slate-700 text-slate-300 hover:border-amber-700 hover:text-amber-200"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div>
               <label className="label">API 地址（可留空，复用上方聊天模型的端点）</label>

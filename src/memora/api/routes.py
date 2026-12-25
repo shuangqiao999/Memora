@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..core import providers
 from ..core.embeddings import EmbeddingClient
-from ..core.llm_client import LLMClient
+from ..core.llm_client import LLMClient, LLMError, fetch_model_list
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["memora"])
@@ -82,6 +82,13 @@ class EmbeddingConfigRequest(BaseModel):
     api_key: str = ""
     model: str = ""
     dim: int = 0
+
+
+class ModelListRequest(BaseModel):
+    provider: str = ""
+    base_url: str = ""
+    api_key: str = ""
+    kind: str = "llm"  # llm = 聊天模型服务 / embedding = 向量化模型服务
 
 
 class DeleteConfirmRequest(BaseModel):
@@ -519,3 +526,38 @@ async def reindex_memories(request: Request):
     svc.audit.add("memory.reindexed", object_type="memory",
                   object_id="local", detail={"job_id": jid})
     return {"ok": True, "job_id": jid}
+
+
+# ── 模型列表拉取（设置页免手输模型名）──
+
+@router.post("/config/models")
+async def list_remote_models(req: ModelListRequest, request: Request):
+    """从模型服务拉取可用模型列表（OpenAI 兼容 GET /models）。
+
+    端点解析与「测试连接」一致：留空字段回退已保存配置；
+    kind=embedding 时还可回退复用聊天模型端点。
+    """
+    svc = _svc(request)
+    saved = providers.load_llm_settings(svc.data_dir)
+    if req.kind == "embedding":
+        saved_emb = providers.load_embedding_settings(svc.data_dir)
+        base = req.base_url.strip() or saved_emb.base_url
+        key = req.api_key \
+            if (req.api_key and not req.api_key.startswith("****")) \
+            else saved_emb.api_key
+        base, key, _ = providers.resolve_embeddings(
+            providers.EmbeddingSettings(base_url=base, api_key=key), saved)
+    else:
+        base = req.base_url.strip() or saved.base_url or (
+            providers.PROVIDER_CATALOG[req.provider].base_url
+            if req.provider in providers.PROVIDER_CATALOG else "")
+        key = req.api_key \
+            if (req.api_key and not req.api_key.startswith("****")) \
+            else saved.api_key
+    if not base:
+        raise HTTPException(400, "请先填写 API 地址（或选择供应商）")
+    try:
+        models = await fetch_model_list(base, key)
+    except LLMError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "models": models}

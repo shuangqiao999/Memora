@@ -56,6 +56,40 @@ def parse_json_block(text: str) -> Any:
     return None
 
 
+async def fetch_model_list(base_url: str, api_key: str = "",
+                           timeout: float = 10.0) -> list[str]:
+    """经 OpenAI 兼容 GET /models 端点拉取模型列表（设置页「拉取模型列表」用）。
+
+    兼容 OpenAI 标准（data[].id）与部分服务的裸数组/name 字段。
+    """
+    base = (base_url or "").rstrip("/")
+    if not base:
+        raise LLMError("未提供模型服务地址")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        async with httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout, connect=5.0)) as client:
+            resp = await client.get(f"{base}/models", headers=headers)
+    except Exception as e:  # noqa: BLE001
+        raise LLMError(f"无法连接模型服务：{e}") from e
+    if resp.status_code != 200:
+        raise LLMError(
+            f"模型服务返回 HTTP {resp.status_code}：{resp.text[:200]}")
+    try:
+        data = resp.json()
+    except Exception as e:
+        raise LLMError("模型服务响应不是合法 JSON") from e
+    items = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise LLMError("模型服务响应格式异常（缺少 data 数组）")
+    ids: list[str] = []
+    for it in items:
+        mid = (it.get("id") or it.get("name")) if isinstance(it, dict) else it
+        if mid:
+            ids.append(str(mid))
+    return sorted(set(ids))
+
+
 class LLMClient:
     """OpenAI 兼容客户端。所有调用统一经全局并发信号量。"""
 

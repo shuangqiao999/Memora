@@ -24,6 +24,7 @@ interface Toast {
 
 export default function App() {
   const [page, setPage] = useState<PageKey>("chat");
+  const [navOpen, setNavOpen] = useState(false);
   const [settings, setSettings] = useState<PrivacySettings | null>(null);
   const [personaProfile, setPersonaProfile] = useState<PersonaProfile | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
@@ -87,61 +88,85 @@ export default function App() {
 
   return (
     <div className="h-full flex">
-      {/* ── 侧边导航 ── */}
-      <aside className="w-16 md:w-44 shrink-0 border-r border-slate-800 bg-slate-950/80 flex flex-col">
-        <div className="px-3 md:px-4 py-4 border-b border-slate-800">
-          <div className="hidden md:block">
-            <div className="text-amber-500 font-bold text-lg leading-tight">
-              Memora
+      {/* ── 侧边导航（可收缩：点右侧区域任意处自动收起）── */}
+      <aside
+        className={`shrink-0 bg-slate-950/80 flex flex-col overflow-hidden transition-all duration-200 ${
+          navOpen ? "w-16 md:w-44 border-r border-slate-800" : "w-0"
+        }`}
+      >
+        {/* 内层固定宽度：收缩动画期间内容不被压扁 */}
+        <div className="w-16 md:w-44 h-full shrink-0 flex flex-col">
+          <div className="px-3 md:px-4 py-4 border-b border-slate-800">
+            <div className="hidden md:block">
+              <div className="text-amber-500 font-bold text-lg leading-tight">
+                Memora
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                记忆伴侣 · 本地隐私优先
+              </div>
             </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              记忆伴侣 · 本地隐私优先
+            <div className="md:hidden text-amber-500 font-bold text-xl text-center">
+              M
             </div>
           </div>
-          <div className="md:hidden text-amber-500 font-bold text-xl text-center">
-            M
+          <nav className="flex-1 py-2 space-y-1 px-2 overflow-y-auto">
+            {NAV.map((item) => {
+              const active = page === item.key;
+              const badge = badgeFor(item.key);
+              return (
+                <button
+                  key={item.key}
+                  onClick={() => {
+                    setPage(item.key);
+                    setNavOpen(false); // 选择页面后自动收起，平时保持两栏
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-sm transition-colors cursor-pointer ${
+                    active
+                      ? "bg-amber-900/30 text-amber-300"
+                      : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+                  }`}
+                >
+                  <span className="text-base leading-none">{item.icon}</span>
+                  <span className="hidden md:inline flex-1 text-left">{item.label}</span>
+                  {badge > 0 && (
+                    <span className="hidden md:inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-600 text-white text-[10px]">
+                      {badge > 99 ? "99+" : badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+          <div className="px-2 pb-1">
+            <button
+              onClick={() => setNavOpen(false)}
+              title="收起导航"
+              className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-sm text-slate-500 hover:bg-slate-800/60 hover:text-slate-300 cursor-pointer transition-colors"
+            >
+              <span className="text-base leading-none">«</span>
+              <span className="hidden md:inline">收起导航</span>
+            </button>
           </div>
-        </div>
-        <nav className="flex-1 py-2 space-y-1 px-2">
-          {NAV.map((item) => {
-            const active = page === item.key;
-            const badge = badgeFor(item.key);
-            return (
-              <button
-                key={item.key}
-                onClick={() => setPage(item.key)}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-sm transition-colors cursor-pointer ${
-                  active
-                    ? "bg-amber-900/30 text-amber-300"
-                    : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
-                }`}
-              >
-                <span className="text-base leading-none">{item.icon}</span>
-                <span className="hidden md:inline flex-1 text-left">{item.label}</span>
-                {badge > 0 && (
-                  <span className="hidden md:inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-amber-600 text-white text-[10px]">
-                    {badge > 99 ? "99+" : badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-        <div className="p-3 text-[10px] leading-relaxed text-slate-600 hidden md:block">
-          数据仅存储在本机
-          <br />
-          AI 提议 · 用户确认
-          <br />
-          不替代专业心理帮助
+          <div className="p-3 text-[10px] leading-relaxed text-slate-600 hidden md:block">
+            数据仅存储在本机
+            <br />
+            AI 提议 · 用户确认
+            <br />
+            不替代专业心理帮助
+          </div>
         </div>
       </aside>
 
-      {/* ── 主区域 ── */}
-      <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
+      {/* ── 主区域（点击任意处收起导航）── */}
+      <main
+        className="flex-1 min-w-0 flex flex-col overflow-hidden"
+        onClick={navOpen ? () => setNavOpen(false) : undefined}
+      >
         {page === "chat" && (
           <ChatPage
             settings={settings}
             persona={personaProfile}
+            navCollapsed={!navOpen}
             onPersonaChange={refreshPersona}
             onSettingsChange={refreshSettings}
             onMemoryChange={refreshPendingCount}
@@ -172,6 +197,17 @@ export default function App() {
         )}
         {page === "settings" && <SettingsPage showToast={showToast} />}
       </main>
+
+      {/* ── 唤出导航按钮（导航收起时显示；左下角为各页空白区，不遮挡操作）── */}
+      {!navOpen && (
+        <button
+          onClick={() => setNavOpen(true)}
+          title="展开导航"
+          className="fixed bottom-4 left-4 z-30 w-10 h-10 rounded-full bg-slate-800/95 border border-slate-700 text-slate-300 hover:text-amber-300 hover:border-amber-700 shadow-lg flex items-center justify-center text-lg cursor-pointer transition-colors"
+        >
+          ☰
+        </button>
+      )}
 
       {/* ── 全局提示 ── */}
       {toast && (
