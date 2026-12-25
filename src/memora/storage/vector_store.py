@@ -81,10 +81,13 @@ class VectorStore:
 
     # ── 表管理 ──
 
-    def ensure_table(self, model: str, dim: int) -> bool:
-        """确保 vec0 表存在且与当前模型/维度匹配；不匹配则重建（索引清零）。"""
+    def ensure_table(self, model: str, dim: int) -> tuple[bool, bool]:
+        """确保 vec0 表存在且与当前模型/维度匹配；不匹配则重建（索引清零）。
+
+        返回 (是否可用, 是否发生了重建)。调用方据 rebuilt 决定是否触发全量回填。
+        """
         if not self.available or dim <= 0:
-            return False
+            return False, False
         try:
             need_rebuild = self.model() != model or self.dim() != dim
             if not need_rebuild:
@@ -103,10 +106,11 @@ class VectorStore:
                     self._meta_set("dim", str(dim))
                 self.clear_error()
                 logger.info("向量索引已重建（model=%s, dim=%d）", model, dim)
-            return True
+                return True, True
+            return True, False
         except Exception:
             logger.exception("向量索引表创建失败")
-            return False
+            return False, False
 
     # ── 写入 ──
 

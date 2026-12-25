@@ -269,7 +269,7 @@ export default function SettingsPage({ showToast }: Props) {
               />
             </div>
             <div>
-              <label className="label">向量维度（可选，0 = 自动探测）</label>
+              <label className="label">向量维度（可选，0 = 自动探测；填写后会校验服务返回的维度）</label>
               <input
                 className="input"
                 type="number"

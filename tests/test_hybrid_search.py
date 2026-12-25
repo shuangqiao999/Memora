@@ -18,6 +18,7 @@ class FakeEmbedder:
 
     def __init__(self, model: str = "fake-embed") -> None:
         self.model = model
+        self.dim = 0  # 配置维度（0 = 自动探测），与 EmbeddingClient 对齐
         self.vectors: dict[str, list[float]] = {
             QUERY: [1.0, 0.0, 0.0, 0.0, 0.0],
             CAT: [0.95, 0.05, 0.0, 0.0, 0.0],
@@ -127,6 +128,77 @@ async def test_model_change_rebuilds_index(svc):
     assert result["embedded"] == 1
     assert svc.vectors.model() == "fake-embed-v2"
     assert svc.vectors.count() == 1
+
+
+async def test_dim_change_same_model_self_heals(svc):
+    """同名模型维度变化：检索时检测陈旧索引 → 自动回填 → 语义召回恢复。"""
+    _confirmed(svc, "cat", CAT)
+    _attach(svc, FakeEmbedder("same-model"))  # 5 维
+    await svc.memory_service.embed_backfill()
+    assert svc.vectors.dim() == 5
+
+    # 同名模型但服务升级后返回 8 维向量
+    fake2 = FakeEmbedder("same-model")
+    fake2.vectors[QUERY] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    fake2.vectors[CAT] = [0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    fake2.default = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    _attach(svc, fake2)
+
+    # 聊天检索路径：检测维度不一致 → 降级字面 + 自动入队回填
+    hybrid = await svc.memory_service.search_hybrid(QUERY)
+    assert hybrid == []  # 字面无命中，语义本轮降级
+    assert svc.vectors.dim() == 5  # 索引尚未重建
+    assert svc.jobs.has_pending("embed_backfill")
+    assert "不一致" in svc.vectors.error()
+
+    # 回填执行（模拟 worker）→ 探测到新维度 → 重建 + 全量重embed
+    result = await svc.memory_service.embed_backfill()
+    assert result["embedded"] == 1
+    assert svc.vectors.dim() == 8
+    assert svc.vectors.error() == ""  # 成功后清除警告
+
+    # 语义召回恢复
+    hybrid2 = await svc.memory_service.search_hybrid(QUERY)
+    assert [m["id"] for m in hybrid2] == ["cat"]
+
+
+async def test_configured_dim_mismatch_warns(svc):
+    """配置维度与服务实际返回不符：按实际维度建索引，仅记录警告不中断。"""
+    _confirmed(svc, "cat", CAT)
+    fake = FakeEmbedder()
+    fake.dim = 999  # 配置 999，实际响应 5 维
+    _attach(svc, fake)
+    result = await svc.memory_service.embed_backfill()
+    assert result["embedded"] == 1  # 未中断
+    assert svc.vectors.dim() == 5   # 按实际维度建索引
+    assert "维度不符" in svc.vectors.error()
+
+
+async def test_embed_memories_rebuild_enqueues_backfill(svc):
+    """增量向量化触发索引重建 → 旧向量作废 → 自动入队回填补齐其余记忆。"""
+    _confirmed(svc, "cat", CAT)
+    _confirmed(svc, "city", CITY)
+    _attach(svc, FakeEmbedder("m1"))
+    await svc.memory_service.embed_backfill()
+    assert svc.vectors.count() == 2
+
+    # 更换模型后新记忆入库：embed_memories 触发重建（m1 → m2）
+    fake2 = FakeEmbedder("m2")
+    _attach(svc, fake2)
+    _confirmed(svc, "dog", "用户捡了一只流浪狗")
+    result = await svc.memory_service.embed_memories(["dog"])
+    assert result["embedded"] == 1
+    assert svc.vectors.model() == "m2"
+    assert svc.vectors.has("dog")
+    # 重建作废了 cat/city 的旧向量 → 已自动入队全量回填
+    assert not svc.vectors.has("cat")
+    assert svc.jobs.has_pending("embed_backfill")
+
+    # 回填补齐 → 索引完整
+    await svc.memory_service.embed_backfill()
+    assert svc.vectors.has("cat")
+    assert svc.vectors.has("city")
+    assert svc.vectors.count() == 3
 
 
 async def test_confirm_and_update_enqueue_embed_job(svc):

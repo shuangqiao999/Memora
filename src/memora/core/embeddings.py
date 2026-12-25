@@ -23,11 +23,13 @@ class EmbeddingError(Exception):
 class EmbeddingClient:
 
     def __init__(self, base_url: str, api_key: str = "", model: str = "",
-                 timeout: float | None = None):
+                 timeout: float | None = None, dim: int = 0):
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
         self.model = model or ""
         self.timeout = timeout if timeout is not None else config.embed_timeout
+        # 用户配置的期望维度（0 = 自动探测）；与服务实际返回不符时记录警告
+        self.dim = max(0, int(dim or 0))
 
     def _headers(self) -> dict[str, str]:
         h = {"Content-Type": "application/json"}

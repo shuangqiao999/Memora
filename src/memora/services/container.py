@@ -106,7 +106,7 @@ class Services:
         base, key, model = resolve_embeddings(emb, chat)
         if not base or not model:
             return None
-        return EmbeddingClient(base, key, model)
+        return EmbeddingClient(base, key, model, dim=emb.dim)
 
     def embeddings_configured(self) -> bool:
         return self.get_embeddings() is not None

@@ -27,6 +27,9 @@ _TTL_DAYS = {
     "event": 180,
 }
 
+# 回填前的维度探测文本（一次轻量调用，用于发现同名模型的维度变化）
+_PROBE_TEXT = "memora 向量索引维度探测"
+
 
 def _now() -> datetime:
     return datetime.now()
@@ -258,6 +261,15 @@ class MemoryService:
         except Exception as e:  # noqa: BLE001 — 网络/服务故障一律降级
             logger.warning("查询向量化失败，本轮退回字面检索：%s", e)
             return literal[:k]
+        # 索引维度陈旧检测（如同名模型维度变化尚未回填）：
+        # 记录警告并自动入队回填自愈，本轮降级字面检索
+        idx_dim = self._vectors.dim()
+        if idx_dim and len(vec) != idx_dim:
+            self._vectors.set_error(
+                f"索引维度（{idx_dim}）与当前 Embedding 模型"
+                f"（{len(vec)}）不一致，正在自动重建索引")
+            self._enqueue_backfill()
+            return literal[:k]
         knn = [(mid, d) for mid, d in
                self._vectors.knn(vec, config.vector_top_k)
                if d <= config.vector_max_distance]
@@ -398,10 +410,31 @@ class MemoryService:
         except Exception:
             logger.warning("向量化任务入队失败", exc_info=True)
 
+    def _enqueue_backfill(self) -> None:
+        """入队全量回填任务（去重；索引重建/维度陈旧时触发自愈）。"""
+        if self._jobs is None:
+            return
+        try:
+            if not self._jobs.has_pending("embed_backfill"):
+                self._jobs.enqueue("embed_backfill")
+        except Exception:
+            logger.warning("向量回填任务入队失败", exc_info=True)
+
     @staticmethod
     def _embed_text(m: dict) -> str:
         """向量化文本：内容为主、详情为辅。"""
         return f"{m.get('content', '')} {m.get('detail', '')}".strip()
+
+    def _check_dim(self, client, actual_dim: int) -> bool:
+        """校验响应维度与用户配置维度；不符仅记录警告（不中断，实际维度优先）。"""
+        if client.dim and actual_dim and client.dim != actual_dim:
+            msg = (f"Embedding 维度不符：配置 {client.dim}，"
+                   f"服务实际返回 {actual_dim}，已按实际维度建索引")
+            logger.warning(msg)
+            if self._vectors is not None:
+                self._vectors.set_error(msg)
+            return False
+        return True
 
     async def embed_memories(self, memory_ids: list[str]) -> dict:
         """向量化指定记忆并写入索引（worker 调用；失效记忆自动跳过）。"""
@@ -419,18 +452,28 @@ class MemoryService:
         except Exception as e:
             self._vectors.set_error(str(e))
             raise  # 交由任务系统记录失败（后续回填可补偿）
-        if not self._vectors.ensure_table(client.model, len(vecs[0])):
+        table_ok, rebuilt = self._vectors.ensure_table(
+            client.model, len(vecs[0]))
+        if not table_ok:
             self._vectors.set_error("向量索引表创建失败")
             return {"embedded": 0}
+        # 维度校验放在 ensure_table 之后（重建时的 clear_error 不会覆盖本警告）
+        dim_ok = self._check_dim(client, len(vecs[0]))
         n = sum(1 for m, v in zip(items, vecs, strict=True)
                 if self._vectors.upsert(m["id"], v))
-        self._vectors.clear_error()
+        if dim_ok:
+            self._vectors.clear_error()
+        if rebuilt:
+            # 重建已作废全部旧向量 → 立即入队全量回填补齐其余记忆
+            self._enqueue_backfill()
         return {"embedded": n, "requested": len(items)}
 
     async def embed_backfill(self) -> dict:
         """全量回填：为全部有效记忆补向量，并修剪孤儿向量行。
 
-        幂等——重复执行只补缺失项；模型/维度变化时 ensure_table 自动重建。
+        幂等——重复执行只补缺失项。执行前先做一次轻量维度探测：
+        模型更换或维度变化（含同名模型升级）都会触发索引自动重建
+        并全量重新向量化。
         """
         result: dict = {"embedded": 0, "total": 0, "orphan_removed": 0,
                         "pending": 0}
@@ -442,11 +485,29 @@ class MemoryService:
             return result
         valid = [m for m in self._store.active_confirmed() if self._injectable(m)]
         result["total"] = len(valid)
-        # 模型已更换 → 旧索引整体作废，强制全量重新向量化（ensure_table 会重建表）
-        model_changed = (bool(self._vectors.model())
-                         and self._vectors.model() != client.model)
-        todo = [m for m in valid
-                if model_changed or not self._vectors.has(m["id"])]
+        if not valid:
+            return result
+
+        # ── 维度探测：一次轻量调用获知当前真实维度 ──
+        try:
+            probe = await client.embed([_PROBE_TEXT])
+        except Exception as e:
+            logger.warning("向量回填探测失败：%s", e)
+            self._vectors.set_error(str(e))
+            result["pending"] = len(valid)
+            return result
+        probe_dim = len(probe[0])
+        table_ok, rebuilt = self._vectors.ensure_table(client.model, probe_dim)
+        if not table_ok:
+            self._vectors.set_error("向量索引表创建失败")
+            result["pending"] = len(valid)
+            return result
+        # 维度校验放在 ensure_table 之后（重建时的 clear_error 不会覆盖本警告）
+        dim_ok = self._check_dim(client, probe_dim)
+
+        # 重建 → 旧向量已全部作废，全量重新向量化；否则只补缺失项
+        todo = valid if rebuilt else [
+            m for m in valid if not self._vectors.has(m["id"])]
         batch_size = max(1, config.embed_batch_size)
         ok = True
         for i in range(0, len(todo), batch_size):
@@ -458,17 +519,13 @@ class MemoryService:
                 self._vectors.set_error(str(e))
                 ok = False
                 break
-            if not self._vectors.ensure_table(client.model, len(vecs[0])):
-                self._vectors.set_error("向量索引表创建失败")
-                ok = False
-                break
             for m, v in zip(batch, vecs, strict=True):
                 if self._vectors.upsert(m["id"], v):
                     result["embedded"] += 1
         # 修剪孤儿向量：对应记忆已删除/禁用/过期/置信度不达标
         result["orphan_removed"] = self._vectors.prune(
             {m["id"] for m in valid})
-        if ok and todo:
+        if ok and dim_ok:
             self._vectors.clear_error()
         result["pending"] = len(todo) - result["embedded"]
         if result["embedded"]:
