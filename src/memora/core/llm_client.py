@@ -56,38 +56,75 @@ def parse_json_block(text: str) -> Any:
     return None
 
 
+def _extract_model_ids(data) -> list[str] | None:
+    """从多种响应结构宽松提取模型名；无法识别返回 None。
+
+    兼容：OpenAI {"data":[{"id"|"name"}]}、Ollama 原生 {"models":[{"name"}]}、
+    裸数组（字符串或对象）。
+    """
+    items = None
+    if isinstance(data, dict):
+        if isinstance(data.get("data"), list):
+            items = data["data"]
+        elif isinstance(data.get("models"), list):
+            items = data["models"]
+    elif isinstance(data, list):
+        items = data
+    if items is None:
+        return None
+    ids: list[str] = []
+    for it in items:
+        mid = ((it.get("id") or it.get("name") or it.get("model"))
+               if isinstance(it, dict) else it)
+        if mid:
+            ids.append(str(mid))
+    return ids
+
+
 async def fetch_model_list(base_url: str, api_key: str = "",
                            timeout: float = 10.0) -> list[str]:
-    """经 OpenAI 兼容 GET /models 端点拉取模型列表（设置页「拉取模型列表」用）。
+    """从模型服务拉取可用模型列表（设置页「拉取模型列表」用）。
 
-    兼容 OpenAI 标准（data[].id）与部分服务的裸数组/name 字段。
+    先试 OpenAI 兼容 GET /models；失败（404/结构无法识别）自动回退
+    Ollama 原生 GET /api/tags。响应结构兼容见 _extract_model_ids。
+    全部失败时错误信息附各端点响应片段，便于定位对方服务结构。
     """
     base = (base_url or "").rstrip("/")
     if not base:
         raise LLMError("未提供模型服务地址")
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    try:
-        async with httpx.AsyncClient(
-                timeout=httpx.Timeout(timeout, connect=5.0)) as client:
-            resp = await client.get(f"{base}/models", headers=headers)
-    except Exception as e:  # noqa: BLE001
-        raise LLMError(f"无法连接模型服务：{e}") from e
-    if resp.status_code != 200:
-        raise LLMError(
-            f"模型服务返回 HTTP {resp.status_code}：{resp.text[:200]}")
-    try:
-        data = resp.json()
-    except Exception as e:
-        raise LLMError("模型服务响应不是合法 JSON") from e
-    items = data.get("data") if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        raise LLMError("模型服务响应格式异常（缺少 data 数组）")
-    ids: list[str] = []
-    for it in items:
-        mid = (it.get("id") or it.get("name")) if isinstance(it, dict) else it
-        if mid:
-            ids.append(str(mid))
-    return sorted(set(ids))
+    root = base[:-3].rstrip("/") if base.endswith("/v1") else base
+    candidates = [f"{base}/models"]
+    # LM Studio 等服务的路由挂在 /v1 下：无 /v1 后缀时补试 {base}/v1/models
+    # （这类服务对未知路径常返回 200 + {"error":…}，不能就此判定成功）
+    if not base.endswith("/v1"):
+        candidates.append(f"{base}/v1/models")
+    if f"{root}/api/tags" not in candidates:
+        candidates.append(f"{root}/api/tags")
+
+    failures: list[str] = []
+    async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout, connect=5.0)) as client:
+        for url in candidates:
+            try:
+                resp = await client.get(url, headers=headers)
+            except Exception as e:  # noqa: BLE001
+                failures.append(f"{url} 无法连接：{e}")
+                continue
+            if resp.status_code != 200:
+                failures.append(f"{url} HTTP {resp.status_code}：{resp.text[:80]}")
+                continue
+            try:
+                data = resp.json()
+            except Exception:
+                failures.append(f"{url} 响应非 JSON：{resp.text[:80]}")
+                continue
+            ids = _extract_model_ids(data)
+            if ids is None:
+                failures.append(f"{url} 结构无法识别：{resp.text[:120]}")
+                continue
+            return sorted(set(ids))
+    raise LLMError("未能拉取模型列表：" + "；".join(failures)[:300])
 
 
 class LLMClient:

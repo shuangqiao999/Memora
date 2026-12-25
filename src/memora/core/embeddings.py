@@ -38,55 +38,104 @@ class EmbeddingClient:
         return h
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        """批量向量化；失败抛 EmbeddingError（瞬时故障自动重试一次）。"""
+        """批量向量化；失败抛 EmbeddingError（瞬时故障自动重试一次）。
+
+        端点顺序：OpenAI 兼容 /embeddings → Ollama 原生 /api/embed
+        （单条文本时再试旧版 /api/embeddings）；响应结构宽松解析，
+        见 _parse。全部端点失败时错误信息附各端点响应片段。
+        """
         if not self.base_url or not self.model:
             raise EmbeddingError("未配置 Embedding 服务")
+        base = self.base_url
+        root = base[:-3].rstrip("/") if base.endswith("/v1") else base
         payload = {"model": self.model, "input": list(texts)}
+        candidates: list[tuple[str, dict]] = [
+            (f"{base}/embeddings", payload),
+        ]
+        # LM Studio 等服务的路由挂在 /v1 下：无 /v1 后缀时补试 {base}/v1/embeddings
+        # （这类服务对未知路径常返回 200 + {"error":…}，需继续尝试下一候选）
+        if not base.endswith("/v1"):
+            candidates.append((f"{base}/v1/embeddings", payload))
+        candidates.append((f"{root}/api/embed", payload))
+        if len(texts) == 1:
+            candidates.append(
+                (f"{root}/api/embeddings",
+                 {"model": self.model, "prompt": texts[0]}))
+
+        failures: list[str] = []
         last_err: Exception | None = None
         for attempt in range(2):
-            try:
-                async with httpx.AsyncClient(
-                        timeout=httpx.Timeout(self.timeout,
-                                              connect=min(10.0, self.timeout))) as client:
-                    resp = await client.post(
-                        f"{self.base_url}/embeddings",
-                        json=payload, headers=self._headers())
-                if resp.status_code == 200:
-                    return self._parse(resp.json(), len(texts))
-                body = resp.text[:200]
-                if resp.status_code == 429 or resp.status_code >= 500:
-                    # 限流/服务端错误：可重试
+            for url, payload in candidates:
+                try:
+                    async with httpx.AsyncClient(
+                            timeout=httpx.Timeout(self.timeout,
+                                                  connect=min(10.0, self.timeout))) as client:
+                        resp = await client.post(
+                            url, json=payload, headers=self._headers())
+                except Exception as e:  # noqa: BLE001 — 网络层异常，可重试
+                    last_err = e
+                    failures.append(f"{url} 无法连接：{e}")
+                    continue
+                if resp.status_code != 200:
                     last_err = EmbeddingError(
-                        f"Embedding 服务返回 HTTP {resp.status_code}：{body}")
-                else:
-                    raise EmbeddingError(
-                        f"Embedding 服务返回 HTTP {resp.status_code}：{body}")
-            except EmbeddingError:
-                raise
-            except Exception as e:  # noqa: BLE001 — 网络层异常，可重试
-                last_err = e
+                        f"Embedding 服务返回 HTTP {resp.status_code}："
+                        f"{resp.text[:120]}")
+                    failures.append(f"{url} HTTP {resp.status_code}：{resp.text[:80]}")
+                    continue
+                try:
+                    raw = resp.json()
+                except Exception:
+                    last_err = EmbeddingError(
+                        f"Embedding 响应不是合法 JSON：{resp.text[:120]}")
+                    failures.append(f"{url} 响应非 JSON：{resp.text[:80]}")
+                    continue
+                try:
+                    return self._parse(raw, len(texts))
+                except EmbeddingError as e:
+                    last_err = e
+                    failures.append(f"{url} {e}")
             if attempt == 0:
                 await asyncio.sleep(0.5)
-        raise EmbeddingError(f"Embedding 调用失败：{last_err}")
+        raise EmbeddingError(
+            f"Embedding 调用失败：{last_err}（已试端点：{'；'.join(failures)[:300]}）"
+            if len(failures) > 1 else f"Embedding 调用失败：{last_err}")
 
     @staticmethod
     def _parse(data, expect: int) -> list[list[float]]:
-        """解析 OpenAI 兼容响应：data[] 按 index 排序，校验维度一致。"""
-        if not isinstance(data, dict):
-            raise EmbeddingError("Embedding 响应不是 JSON 对象")
-        items = data.get("data")
-        if not isinstance(items, list) or not items:
-            raise EmbeddingError("Embedding 响应缺少 data 数组")
-        items = sorted(items, key=lambda x: x.get("index", 0)
-                       if isinstance(x, dict) else 0)
-        vecs: list[list[float]] = []
-        for it in items[:expect]:
-            if not isinstance(it, dict):
-                raise EmbeddingError("Embedding 响应条目格式错误")
-            vec = it.get("embedding")
-            if not isinstance(vec, list) or not vec:
-                raise EmbeddingError("Embedding 响应缺少 embedding 向量")
-            vecs.append([float(x) for x in vec])
+        """宽松解析多种 Embedding 响应结构，校验数量与维度一致。
+
+        兼容：OpenAI {"data":[{"embedding":[…]}]}、Ollama 原生
+        {"embeddings":[[…]]}、单条 {"embedding":[…]}、
+        裸数组 [[…]] 或 [{"embedding":[…]}]。
+        """
+        if isinstance(data, dict) and data.get("error") not in (None, "", [], {}):
+            raise EmbeddingError(f"Embedding 服务报错：{data['error']}")
+        vecs: list[list[float]] | None = None
+        if isinstance(data, dict):
+            items = data.get("data")
+            if isinstance(items, list) and items:
+                items = sorted(items, key=lambda x: x.get("index", 0)
+                               if isinstance(x, dict) else 0)
+                vecs = []
+                for it in items[:expect]:
+                    vec = it.get("embedding") if isinstance(it, dict) else None
+                    if not isinstance(vec, list) or not vec:
+                        raise EmbeddingError("Embedding 响应条目缺少 embedding 向量")
+                    vecs.append([float(x) for x in vec])
+            elif isinstance(data.get("embeddings"), list):
+                vecs = [[float(x) for x in v]
+                        for v in data["embeddings"][:expect]]
+            elif isinstance(data.get("embedding"), list):
+                vecs = [[float(x) for x in data["embedding"]]]
+        elif isinstance(data, list):
+            if data and all(isinstance(v, list) for v in data):
+                vecs = [[float(x) for x in v] for v in data[:expect]]
+            elif data and all(isinstance(it, dict)
+                              and isinstance(it.get("embedding"), list)
+                              for it in data):
+                vecs = [[float(x) for x in it["embedding"]] for it in data[:expect]]
+        if vecs is None:
+            raise EmbeddingError(f"Embedding 响应结构无法识别：{str(data)[:160]}")
         if len(vecs) != expect:
             raise EmbeddingError(
                 f"Embedding 响应数量不符：期望 {expect} 条，实际 {len(vecs)} 条")
