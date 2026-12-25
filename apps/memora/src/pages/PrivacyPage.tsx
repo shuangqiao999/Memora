@@ -130,6 +130,21 @@ export default function PrivacyPage({
             />
           </SettingRow>
           <SettingRow
+            label="自动确认新记忆"
+            desc={
+              "开启后，新抽取的记忆直接生效、不再逐条手动确认（省去点击）。" +
+              "代价：抽错的内容也可能直接进入对话参考；你仍可随时到「记忆」页禁用或删除。"
+            }
+          >
+            <Toggle
+              checked={form.memory_auto_confirm}
+              onChange={(v) =>
+                patch({ memory_auto_confirm: v },
+                  v ? "新记忆将自动确认生效" : "新记忆恢复逐条确认")
+              }
+            />
+          </SettingRow>
+          <SettingRow
             label="AI 人格提议"
             desc="允许 AI 根据新记忆提出人格卡更新建议（仍需你逐条确认）"
           >

@@ -152,6 +152,7 @@ DEFAULT_SETTINGS: dict = {
     "no_memory_topics": [],        # 不希望被记忆的话题
     "onboarding_done": False,      # 首次引导是否完成
     "extraction_llm": True,        # 是否允许模型抽取记忆
+    "memory_auto_confirm": False,  # 新记忆免确认直接生效（默认关：候选需逐条确认）
     "persona_llm_suggest": True,   # 是否允许 AI 提议人格更新
     "graph_llm_edges": False,      # 图谱是否启用 LLM 关系边（消耗 token，默认关）
     "safety_llm_check": False,     # LLM 语义安检（消耗 token，默认关；关键词安检始终生效）

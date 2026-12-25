@@ -36,16 +36,25 @@ export default function MemoryPage({
   const [stats, setStats] = useState<MemoryStats>({ total: 0, by_status: {} });
   const [filter, setFilter] = useState("all");
   const [typeFilter, setTypeFilter] = useState<string>("");
+  const [queryInput, setQueryInput] = useState("");
+  const [query, setQuery] = useState("");
   const [editingId, setEditingId] = useState<string>("");
   const [editText, setEditText] = useState("");
   const [loading, setLoading] = useState(true);
 
+  // 搜索框防抖：停止输入 300ms 后再发请求
+  useEffect(() => {
+    const t = setTimeout(() => setQuery(queryInput.trim()), 300);
+    return () => clearTimeout(t);
+  }, [queryInput]);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const params: { status?: string; type?: string } = {};
+      const params: { status?: string; type?: string; q?: string } = {};
       if (filter !== "all") params.status = filter;
       if (typeFilter) params.type = typeFilter;
+      if (query) params.q = query;
       const data = await api.listMemories(params);
       setMemories(data.memories);
       setStats(data.stats);
@@ -54,7 +63,7 @@ export default function MemoryPage({
     } finally {
       setLoading(false);
     }
-  }, [filter, typeFilter, showToast]);
+  }, [filter, typeFilter, query, showToast]);
 
   useEffect(() => {
     load();
@@ -149,6 +158,12 @@ export default function MemoryPage({
               <option key={k} value={k}>{v}</option>
             ))}
           </select>
+          <input
+            value={queryInput}
+            onChange={(e) => setQueryInput(e.target.value)}
+            placeholder="🔍 搜索记忆内容或原话…"
+            className="input !w-52 !py-1 text-xs"
+          />
           <button onClick={load} className="btn-ghost !py-1 text-xs ml-auto">
             刷新
           </button>
@@ -209,6 +224,11 @@ export default function MemoryPage({
                     ) : (
                       <div className="text-sm text-slate-200 leading-relaxed">
                         {m.content}
+                      </div>
+                    )}
+                    {m.detail && m.detail !== m.content && (
+                      <div className="mt-1.5 text-xs text-slate-500 border-l-2 border-slate-700 pl-2 italic leading-relaxed">
+                        原话：{m.detail}
                       </div>
                     )}
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-[11px] text-slate-500">

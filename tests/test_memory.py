@@ -90,3 +90,39 @@ async def test_sensitive_topic_never_remembered(svc):
     # 「前男友」相关记忆被过滤；无关的生日记忆不受影响
     assert all("前男友" not in m["content"] for m in inserted)
     assert any("6月1日" in m["content"] for m in inserted)
+
+
+async def test_auto_confirm_skips_candidate_gate(svc):
+    # 默认：敏感内容（健康类）→ 候选待确认，不参与对话
+    first = await svc.memory_service.extract(
+        "s1", [{"role": "user", "content": "最近状态不好，一直在吃药"}], ["m1"])
+    sens = [m for m in first if m.get("sensitivity") == "sensitive"]
+    assert sens and all(m["status"] == "candidate" for m in sens)
+    # 清理占位记忆：敏感占位模板仅类别一词之差，会被相似度去重拦截
+    for m in sens:
+        svc.memory_service.delete(m["id"])
+
+    # 开启「自动确认新记忆」→ 同类内容直接生效
+    svc.settings.set("memory_auto_confirm", True)
+    second = await svc.memory_service.extract(
+        "s2", [{"role": "user", "content": "这个月又欠了网贷"}], ["m2"])
+    sens2 = [m for m in second if m.get("sensitivity") == "sensitive"]
+    assert sens2 and all(m["status"] == "confirmed" for m in sens2)
+
+
+def test_list_search_by_content_and_quote(svc):
+    svc.memories.insert({
+        "id": "q1", "type": "fact", "content": "喜欢喝奶茶",
+        "detail": "我平时最喜欢喝珍珠奶茶了", "confidence": 0.9,
+        "status": "confirmed",
+    })
+    svc.memories.insert({
+        "id": "q2", "type": "fact", "content": "住在杭州",
+        "confidence": 0.9, "status": "confirmed",
+    })
+    # 按记忆内容命中
+    assert [m["id"] for m in svc.memory_service.list_all(q="奶茶")] == ["q1"]
+    # 按原话引用（detail）命中——该内容不出现在记忆正文里
+    assert [m["id"] for m in svc.memory_service.list_all(q="珍珠")] == ["q1"]
+    # 无命中返回空
+    assert svc.memory_service.list_all(q="不存在的词") == []

@@ -115,10 +115,13 @@ class MemoryService:
             mtype = c.get("type") if c.get("type") in MEMORY_TYPES else "fact"
 
             # 生效判定（设计书 §5.3-3/5）：低置信度、敏感、边界类 → 候选待确认；
-            # 规则路高置信非敏感 → 自动生效（用户仍可在记忆中心撤销）
+            # 规则路高置信非敏感 → 自动生效（用户仍可在记忆中心撤销）。
+            # 「自动确认新记忆」开启时跳过待确认门槛（用户自担抽取误差）。
+            auto_confirm = bool(self._settings.get("memory_auto_confirm", False))
             requires_confirmation = (
-                sensitive or mtype == "boundary" or conf < 0.85
-                or c.get("source") == "llm"
+                not auto_confirm
+                and (sensitive or mtype == "boundary" or conf < 0.85
+                     or c.get("source") == "llm")
             )
             status = "candidate" if requires_confirmation else "confirmed"
 
@@ -463,9 +466,10 @@ class MemoryService:
         return self._store.mark_expired()
 
     def list_all(self, status: str | None = None, mtype: str | None = None,
-                 limit: int = 200, offset: int = 0) -> list[dict]:
+                 limit: int = 200, offset: int = 0,
+                 q: str | None = None) -> list[dict]:
         return self._store.list_memories(status=status, mtype=mtype,
-                                         limit=limit, offset=offset)
+                                         limit=limit, offset=offset, q=q)
 
     def stats(self) -> dict:
         return self._store.stats()

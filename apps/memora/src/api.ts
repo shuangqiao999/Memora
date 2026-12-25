@@ -64,10 +64,11 @@ export const api = {
     }),
 
   // 记忆
-  listMemories: (params: { status?: string; type?: string } = {}) => {
+  listMemories: (params: { status?: string; type?: string; q?: string } = {}) => {
     const q = new URLSearchParams();
     if (params.status) q.set("status", params.status);
     if (params.type) q.set("type", params.type);
+    if (params.q) q.set("q", params.q);
     const qs = q.toString();
     return req<{ memories: MemoryItem[]; stats: MemoryStats }>(
       `/memories${qs ? `?${qs}` : ""}`,

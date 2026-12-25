@@ -126,6 +126,7 @@ export interface PrivacySettings {
   no_memory_topics: string[];
   onboarding_done: boolean;
   extraction_llm: boolean;
+  memory_auto_confirm: boolean;
   persona_llm_suggest: boolean;
   graph_llm_edges: boolean;
   safety_llm_check: boolean;

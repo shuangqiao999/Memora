@@ -29,6 +29,7 @@ _SETTINGS_KEYS = {
     "no_memory_topics": list,
     "onboarding_done": bool,
     "extraction_llm": bool,
+    "memory_auto_confirm": bool,
     "persona_llm_suggest": bool,
     "graph_llm_edges": bool,
     "safety_llm_check": bool,
@@ -236,11 +237,12 @@ async def list_memories(
         request: Request,
         status: str | None = Query(default=None),
         type: str | None = Query(default=None),
+        q: str | None = Query(default=None),
         limit: int = Query(default=200, ge=1, le=1000),
         offset: int = Query(default=0, ge=0)):
     svc = _svc(request)
     items = svc.memory_service.list_all(status=status, mtype=type,
-                                        limit=limit, offset=offset)
+                                        limit=limit, offset=offset, q=q)
     # 「仅本会话」记忆附上来源会话标题（前端展示用；会话可能已删除→空串）
     titles: dict[str, str] = {}
     for m in items:

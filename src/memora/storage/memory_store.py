@@ -72,6 +72,7 @@ class MemoryStore:
         mtype: str | None = None,
         limit: int = 200,
         offset: int = 0,
+        q: str | None = None,
     ) -> list[dict]:
         sql = "SELECT * FROM memories WHERE 1=1"
         params: list[Any] = []
@@ -83,6 +84,11 @@ class MemoryStore:
         if mtype:
             sql += " AND type = ?"
             params.append(mtype)
+        if q and q.strip():
+            # 关键词搜索：记忆内容 + 原话引用（detail）一起匹配
+            sql += " AND (content LIKE ? OR detail LIKE ?)"
+            like = f"%{q.strip()}%"
+            params.extend([like, like])
         sql += " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         rows = self._conn.execute(sql, params).fetchall()

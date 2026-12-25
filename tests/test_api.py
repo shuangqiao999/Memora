@@ -62,6 +62,26 @@ def test_memory_endpoints(client):
     assert "12356" in r.text
 
 
+def test_memory_search_by_keyword(client):
+    # ?q= 同时匹配记忆内容与原话引用（detail）
+    svc = client.app.state.services
+    svc.memories.insert({
+        "id": "apiq1", "type": "fact", "content": "喜欢喝奶茶",
+        "detail": "我平时最喜欢喝珍珠奶茶了", "confidence": 0.9,
+        "status": "confirmed",
+    })
+    svc.memories.insert({
+        "id": "apiq2", "type": "fact", "content": "住在杭州",
+        "confidence": 0.9, "status": "confirmed",
+    })
+    r = client.get("/api/v1/memories", params={"q": "珍珠"})
+    assert r.status_code == 200
+    assert [m["id"] for m in r.json()["memories"]] == ["apiq1"]
+
+    r = client.get("/api/v1/memories", params={"q": "杭州"})
+    assert [m["id"] for m in r.json()["memories"]] == ["apiq2"]
+
+
 def test_persona_endpoints(client):
     r = client.get("/api/v1/persona")
     assert r.status_code == 200
