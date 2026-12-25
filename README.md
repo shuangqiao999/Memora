@@ -157,7 +157,7 @@ Rename-Item apps\memora\src-tauri\resources\memora-backend\Memora.exe memora-bac
 
 # 5. 构建桌面安装程序（NSIS）
 cd apps\memora; npm run tauri -- build
-# 产物：src-tauri\target\release\bundle\nsis\Memora_0.1.0_x64-setup.exe
+# 产物：src-tauri\target\release\bundle\nsis\Memora_0.2.0_x64-setup.exe
 ```
 
 便携版（免安装）：把 `src-tauri\target\release\memora.exe`、`packaging\使用说明.txt` 与 `memora-backend\` 目录（第 4 步产物）放在同一目录压缩为 zip 即可。

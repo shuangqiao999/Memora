@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from .. import __version__
 from ..bot.qq_bot import QQBotRunner
 from ..config import config
 from ..services.container import Services
@@ -45,7 +46,7 @@ def create_app(services: Services | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Memora",
-        version="0.1.0",
+        version=__version__,
         description="聊天陪伴式 AI 工具：长期记忆 + 动态人格 + 用户可控",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
