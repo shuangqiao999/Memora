@@ -51,6 +51,8 @@ export default function ChatPage({
 
   const aiName = persona?.persona?.stable_traits?.ai_name || "小忆";
   const memoryEnabled = settings?.memory_enabled !== false;
+  // 当前会话的无痕状态（会话列表刷新后自动更新）
+  const currentSession = sessions.find((s) => s.id === sessionId);
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -113,6 +115,22 @@ export default function ChatPage({
       if (id === sessionId) newChat();
       refreshSessions();
       showToast("ok", "会话已删除");
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  // 无痕会话开关：开启后本会话不读不写长期记忆（聊天记录仍正常保存）
+  const toggleSessionMemory = async (s: SessionItem) => {
+    try {
+      await api.setSessionMemory(s.id, !s.memory_disabled);
+      refreshSessions();
+      showToast(
+        "ok",
+        s.memory_disabled
+          ? "已恢复本会话的长期记忆"
+          : "已设为无痕会话：不读、不写长期记忆",
+      );
     } catch (e) {
       showToast("err", (e as Error).message);
     }
@@ -229,8 +247,29 @@ export default function ChatPage({
             >
               <div className="flex items-center gap-1">
                 <div className="flex-1 min-w-0 text-[13px] text-slate-200 truncate">
+                  {s.memory_disabled && (
+                    <span title="无痕会话：不读不写长期记忆">🔕 </span>
+                  )}
                   {s.title || "新对话"}
                 </div>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSessionMemory(s);
+                  }}
+                  className={`opacity-0 group-hover:opacity-100 text-xs px-1 cursor-pointer ${
+                    s.memory_disabled
+                      ? "text-amber-400/80 hover:text-amber-300"
+                      : "text-slate-500 hover:text-amber-400"
+                  }`}
+                  title={
+                    s.memory_disabled
+                      ? "恢复本会话的长期记忆"
+                      : "设为无痕会话（不读、不写长期记忆）"
+                  }
+                >
+                  {s.memory_disabled ? "🔔" : "🔕"}
+                </button>
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -289,6 +328,14 @@ export default function ChatPage({
         {!memoryEnabled && (
           <div className="mx-3 mt-3 px-3 py-2 rounded-lg bg-slate-800/60 border border-slate-700 text-xs text-slate-400">
             🔕 不记忆模式已开启：本次聊天不会沉淀长期记忆。可在「记忆」页随时恢复。
+          </div>
+        )}
+
+        {/* 无痕会话提示 */}
+        {memoryEnabled && currentSession?.memory_disabled && (
+          <div className="mx-3 mt-3 px-3 py-2 rounded-lg bg-slate-800/60 border border-slate-700 text-xs text-slate-400">
+            🕶️ 无痕会话：本会话不读取、也不写入长期记忆（聊天记录仍按留存策略保存）。
+            在左侧会话列表点 🔔 可恢复。
           </div>
         )}
 

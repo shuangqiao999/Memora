@@ -217,17 +217,20 @@ class MemoryService:
 
     def search(self, query: str, limit: int | None = None,
                session_id: str = "") -> list[dict]:
-        """纯字面检索（同步、零依赖；混合检索的降级路径）。"""
+        """纯字面检索（同步、零依赖；混合检索的降级路径）。
+
+        session_id 给定时按记忆作用域过滤：「仅本会话」记忆只在来源会话出现。
+        """
         if not self._settings.get("memory_enabled", True):
             return []
         k = limit or config.memory_top_k
-        return self._ranked(query, k)
+        return self._ranked(query, k, session_id)
 
-    def _ranked(self, query: str, k: int) -> list[dict]:
+    def _ranked(self, query: str, k: int, session_id: str = "") -> list[dict]:
         """字面路排名：二元组重叠 × 置信度权重 × 时间衰减，过阈值后截断。"""
         if not (query or "").strip():
             return []
-        candidates = self._store.active_confirmed()
+        candidates = self._store.active_confirmed(session_id)
         if not candidates:
             return []
         scored: list[tuple[float, dict]] = []
@@ -253,8 +256,10 @@ class MemoryService:
         if not query:
             return []
         k = limit or config.memory_top_k
-        # 字面路取更宽的候选池参与融合（语义命中可补入字面未进榜的记忆）
-        literal = self._ranked(query, max(k, config.memory_top_k * 2))
+        # 字面路取更宽的候选池参与融合（语义命中可补入字面未进榜的记忆）；
+        # 两路都按 session_id 做作用域过滤（「仅本会话」记忆不跨会话）
+        literal = self._ranked(query, max(k, config.memory_top_k * 2),
+                               session_id)
         if not self._embeddings_ready():
             return literal[:k]
         client = self._embeddings()
@@ -289,8 +294,9 @@ class MemoryService:
         for rank, (mid, _d) in enumerate(knn):
             if mid not in by_id:
                 m = self._store.get(mid)
-                if not self._injectable(m):
-                    continue  # KNN 不感知删除/禁用/过期——按当前状态复核
+                # KNN 不感知删除/禁用/过期/作用域——按当前状态与来源会话复核
+                if not self._visible_in(m, session_id):
+                    continue
                 by_id[mid] = m
             rrf[mid] = rrf.get(mid, 0.0) + 1.0 / (config.rrf_k + rank + 1)
         ordered = sorted(rrf.items(), key=lambda x: -x[1])
@@ -302,13 +308,26 @@ class MemoryService:
 
     @staticmethod
     def _injectable(m: dict | None) -> bool:
-        """记忆是否仍可注入（状态有效 + 未过期 + 置信度达标）。"""
+        """记忆是否仍可注入（状态有效 + 未过期 + 置信度达标）。
+
+        不带会话上下文（向量回填/入队等全局场景）：不做作用域过滤。
+        """
         if not m or m.get("status") != "confirmed":
             return False
         if m.get("expires_at") and m["expires_at"] < _now().isoformat(
                 timespec="seconds"):
             return False
         return m.get("confidence", 0) >= config.memory_min_confidence
+
+    @classmethod
+    def _visible_in(cls, m: dict | None, session_id: str) -> bool:
+        """记忆在当前会话上下文中是否可见（_injectable + 作用域过滤）。"""
+        if not cls._injectable(m):
+            return False
+        if m and m.get("scope") == "session" \
+                and m.get("session_id") != session_id:
+            return False
+        return True
 
     @staticmethod
     def _relevance(query: str, memory: dict) -> float:
@@ -363,6 +382,24 @@ class MemoryService:
         if self._vectors is not None:
             self._vectors.delete([memory_id])
         self._enqueue_embed([memory_id])
+        return self._store.get(memory_id)
+
+    def set_scope(self, memory_id: str, scope: str) -> dict | None:
+        """设置记忆作用域：global = 所有会话可用；session = 仅来源会话可用。
+
+        向量无需重算（向量化文本不变），仅更新元数据并记审计。
+        """
+        if scope not in ("global", "session"):
+            return None
+        m = self._store.get(memory_id)
+        if not m or m["status"] == "deleted":
+            return None
+        if m.get("scope") != scope:
+            self._store.update(memory_id, scope=scope)
+            self._audit.add("memory.scope_changed", object_type="memory",
+                            object_id=memory_id,
+                            detail={"scope": scope,
+                                    "content": m.get("content", "")[:80]})
         return self._store.get(memory_id)
 
     def disable(self, memory_id: str) -> dict | None:

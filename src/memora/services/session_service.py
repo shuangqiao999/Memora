@@ -41,6 +41,7 @@ class SessionService:
         for s in self._store.list_sessions(limit):
             d = dict(s)
             d.pop("summary_enc", None)
+            d["memory_disabled"] = bool(d.get("memory_disabled"))
             d["message_count"] = self._store.count_messages(d["id"])
             out.append(d)
         return out
@@ -49,7 +50,18 @@ class SessionService:
         s = self._store.get_session(session_id)
         if s:
             s.pop("summary_enc", None)
+            s["memory_disabled"] = bool(s.get("memory_disabled"))
         return s
+
+    def set_memory_disabled(self, session_id: str, disabled: bool) -> bool:
+        """切换无痕会话（不读不写长期记忆）。返回会话是否存在。"""
+        if not self._store.get_session(session_id):
+            return False
+        self._store.set_memory_disabled(session_id, disabled)
+        self._audit.add("session.memory_toggled", object_type="session",
+                        object_id=session_id,
+                        detail={"memory_disabled": bool(disabled)})
+        return True
 
     def delete(self, session_id: str) -> bool:
         if not self._store.get_session(session_id):

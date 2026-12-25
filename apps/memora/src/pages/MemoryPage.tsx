@@ -171,6 +171,9 @@ export default function MemoryPage({
                   <Badge color={TYPE_COLOR[m.type] || "slate"}>
                     {TYPE_LABEL[m.type] || m.type}
                   </Badge>
+                  {m.scope === "session" && (
+                    <Badge color="violet">仅本会话</Badge>
+                  )}
                   {m.sensitivity === "sensitive" && (
                     <Badge color="rose">敏感</Badge>
                   )}
@@ -212,7 +215,14 @@ export default function MemoryPage({
                       <span>置信度 {(m.confidence * 100).toFixed(0)}%</span>
                       <span>{formatTime(m.created_at)}</span>
                       {m.expires_at && <span>有效期至 {m.expires_at.slice(0, 10)}</span>}
-                      {m.session_id && <span>来自会话 {m.session_id.slice(0, 6)}…</span>}
+                      {m.session_id && (
+                        <span>
+                          来自{" "}
+                          {m.scope === "session" && m.source_title
+                            ? `「${m.source_title}」`
+                            : `会话 ${m.session_id.slice(0, 6)}…`}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -245,6 +255,28 @@ export default function MemoryPage({
                     </>
                   )}
                   <button
+                    className="btn-ghost !py-1 text-xs"
+                    title={
+                      m.scope === "session"
+                        ? "当前仅在来源会话可用，点击恢复为所有会话可用"
+                        : "当前所有会话可用，点击改为仅在来源会话使用"
+                    }
+                    onClick={() =>
+                      act(
+                        () =>
+                          api.patchMemoryScope(
+                            m.id,
+                            m.scope === "session" ? "global" : "session",
+                          ),
+                        m.scope === "session"
+                          ? "已改为全局记忆：所有会话都可参考"
+                          : "已改为仅本会话：只在来源会话使用，不跨会话",
+                      )
+                    }
+                  >
+                    {m.scope === "session" ? "改为全局" : "改为仅本会话"}
+                  </button>
+                  <button
                     className="btn-danger !py-1 text-xs ml-auto"
                     onClick={() => {
                       if (window.confirm("删除这条记忆？此操作不可恢复。")) {
@@ -263,6 +295,8 @@ export default function MemoryPage({
         <div className="text-[11px] text-slate-600 leading-relaxed px-1 pb-4">
           说明：「待确认」的记忆不会参与对话；只有你确认采纳后，AI 才会在聊天中参考它们。
           敏感内容（健康、财务、身份等）默认需要你逐条确认。
+          作用域：「全局」记忆在所有会话中都可被参考；「仅本会话」记忆只在抽取它的会话里使用，
+          不会出现在其他会话（含 QQ 群聊/私聊）中。
         </div>
       </div>
     </div>

@@ -51,6 +51,12 @@ export const api = {
       `/sessions/${sessionId}/messages/${messageId}`,
       { method: "DELETE" },
     ),
+  // 无痕会话开关：开启后本会话不读不写长期记忆
+  setSessionMemory: (id: string, memory_disabled: boolean) =>
+    req<{ ok: boolean; session: SessionItem }>(`/sessions/${id}/memory`, {
+      method: "PATCH",
+      body: JSON.stringify({ memory_disabled }),
+    }),
 
   // 记忆
   listMemories: (params: { status?: string; type?: string } = {}) => {
@@ -68,6 +74,12 @@ export const api = {
     req<{ memory: MemoryItem }>(`/memories/${id}`, {
       method: "PATCH",
       body: JSON.stringify({ content }),
+    }),
+  // 记忆作用域：global = 所有会话可用；session = 仅来源会话可用
+  patchMemoryScope: (id: string, scope: "global" | "session") =>
+    req<{ memory: MemoryItem }>(`/memories/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ scope }),
     }),
   disableMemory: (id: string) =>
     req<{ memory: MemoryItem }>(`/memories/${id}/disable`, { method: "POST" }),

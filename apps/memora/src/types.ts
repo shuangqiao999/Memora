@@ -7,6 +7,8 @@ export interface SessionItem {
   updated_at: string;
   emotion?: string;
   message_count?: number;
+  // 无痕会话：本会话不读不写长期记忆
+  memory_disabled?: boolean;
 }
 
 export interface MessageItem {
@@ -23,6 +25,8 @@ export interface MessageItem {
 export type MemoryType =
   | "fact" | "preference" | "event" | "emotion" | "relationship" | "boundary";
 export type MemoryStatus = "candidate" | "confirmed" | "disabled" | "deleted" | "expired";
+// 记忆作用域：global = 所有会话可用；session = 仅来源会话可用
+export type MemoryScope = "global" | "session";
 
 export interface MemoryItem {
   id: string;
@@ -36,6 +40,9 @@ export interface MemoryItem {
   status: MemoryStatus;
   requires_confirmation: boolean;
   locked: boolean;
+  scope?: MemoryScope;
+  // 仅本会话记忆：来源会话标题（列表接口附带；会话已删除时为空）
+  source_title?: string;
   created_at: string;
   updated_at: string;
   expires_at?: string;
@@ -257,6 +264,7 @@ export interface ChatMetaEvent {
   session_id: string;
   trace_id: string;
   new_session: boolean;
+  memory_disabled?: boolean;
 }
 export interface ChatDoneEvent {
   session_id: string;

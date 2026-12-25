@@ -48,9 +48,12 @@ class Orchestrator:
             session = svc.session_service.create(title=message[:24])
             session_id = session["id"]
             new_session = True
+        # 无痕会话：本会话不读不写长期记忆（聊天记录仍正常保存）
+        memory_off = bool(session.get("memory_disabled"))
         yield {"event": "meta",
                "data": {"session_id": session_id, "trace_id": trace_id,
-                        "new_session": new_session}}
+                        "new_session": new_session,
+                        "memory_disabled": memory_off}}
 
         # ── 1. 安全前置检查（设计书 §5.5-2）──
         safety = SafetyResult()
@@ -97,14 +100,20 @@ class Orchestrator:
         summary, context = svc.session_service.load_context(session_id)
         emotion = (svc.sessions.get_session(session_id) or {}).get("emotion", "")
 
-        # ── 4. 记忆检索（设计书 §8.2：只取已确认、未过期记忆；混合检索自动降级）──
+        # ── 4. 记忆检索（设计书 §8.2：只取已确认、未过期记忆；混合检索自动降级；
+        #     作用域过滤：「仅本会话」记忆只在来源会话注入；无痕会话整体跳过）──
         injected: list[dict] = []
         if svc.settings.get("memory_enabled", True):
-            try:
-                injected = await svc.memory_service.search_hybrid(
-                    message, session_id=session_id)
-            except Exception:
-                logger.exception("记忆检索失败（本轮跳过记忆注入）")
+            if memory_off:
+                yield {"event": "notice",
+                       "data": {"code": "session_memory_off",
+                                "message": "这是无痕会话：本轮不读取、也不写入长期记忆。"}}
+            else:
+                try:
+                    injected = await svc.memory_service.search_hybrid(
+                        message, session_id=session_id)
+                except Exception:
+                    logger.exception("记忆检索失败（本轮跳过记忆注入）")
         if injected:
             yield {"event": "memories",
                    "data": {"count": len(injected),
@@ -194,8 +203,10 @@ class Orchestrator:
         assistant_msg = svc.session_service.add_assistant_message(
             session_id, reply_text, trace_id)
 
-        # ── 10. 异步任务入队（设计书 §11.2：不阻塞聊天）──
-        if config.extraction_enabled and svc.settings.get("memory_enabled", True):
+        # ── 10. 异步任务入队（设计书 §11.2：不阻塞聊天；无痕会话不抽取记忆）──
+        if (config.extraction_enabled
+                and svc.settings.get("memory_enabled", True)
+                and not memory_off):
             svc.jobs.enqueue("extract", {
                 "session_id": session_id,
                 "message_ids": [user_msg.get("message_id", ""),

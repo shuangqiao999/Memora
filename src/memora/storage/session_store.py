@@ -68,6 +68,15 @@ class SessionStore:
                 "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
                 (title, _now(), session_id))
 
+    def set_memory_disabled(self, session_id: str, disabled: bool) -> bool:
+        """设置无痕会话标记（不读不写长期记忆）。返回是否命中会话。"""
+        with self._conn as conn:
+            cur = conn.execute(
+                "UPDATE sessions SET memory_disabled = ?, updated_at = ? "
+                "WHERE id = ?",
+                (int(bool(disabled)), _now(), session_id))
+            return cur.rowcount > 0
+
     def touch_session(self, session_id: str) -> None:
         with self._conn as conn:
             conn.execute(

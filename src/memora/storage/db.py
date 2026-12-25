@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     summary_upto  INTEGER NOT NULL DEFAULT 0,
     emotion       TEXT NOT NULL DEFAULT '',
     relation_stage TEXT NOT NULL DEFAULT 'acquaintance',
-    intimacy      INTEGER NOT NULL DEFAULT 0
+    intimacy      INTEGER NOT NULL DEFAULT 0,
+    memory_disabled INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -57,6 +58,7 @@ CREATE TABLE IF NOT EXISTS memories (
     status               TEXT NOT NULL DEFAULT 'candidate',
     requires_confirmation INTEGER NOT NULL DEFAULT 0,
     locked               INTEGER NOT NULL DEFAULT 0,
+    scope                TEXT NOT NULL DEFAULT 'global',
     created_at           TEXT NOT NULL,
     updated_at           TEXT NOT NULL,
     expires_at           TEXT NOT NULL DEFAULT ''
@@ -173,6 +175,27 @@ class Database:
     def _init(self) -> None:
         with self._get_conn() as conn:
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """旧库轻量列迁移（幂等）：新增列用 ALTER TABLE 补齐，默认值兜底。
+
+        - memories.scope：记忆作用域（global = 所有会话可用 / session = 仅来源会话）
+        - sessions.memory_disabled：无痕会话标记（不读不写长期记忆）
+        """
+        def _cols(table: str) -> set[str]:
+            return {r["name"] for r in
+                    conn.execute(f"PRAGMA table_info({table})")}
+
+        if "scope" not in _cols("memories"):
+            conn.execute("ALTER TABLE memories ADD COLUMN "
+                         "scope TEXT NOT NULL DEFAULT 'global'")
+            logger.info("数据库迁移：memories 新增 scope 列")
+        if "memory_disabled" not in _cols("sessions"):
+            conn.execute("ALTER TABLE sessions ADD COLUMN "
+                         "memory_disabled INTEGER NOT NULL DEFAULT 0")
+            logger.info("数据库迁移：sessions 新增 memory_disabled 列")
 
     def close(self) -> None:
         if self._conn:

@@ -50,10 +50,15 @@ class SessionCreateRequest(BaseModel):
     title: str = ""
 
 
+class SessionMemoryRequest(BaseModel):
+    memory_disabled: bool = False  # True = 无痕会话（不读不写长期记忆）
+
+
 class MemoryPatch(BaseModel):
     content: str | None = None
     detail: str | None = None
     type: str | None = None
+    scope: str | None = None  # global = 所有会话 / session = 仅来源会话
 
 
 class PersonaPatchRequest(BaseModel):
@@ -171,6 +176,17 @@ async def delete_message(session_id: str, message_id: str, request: Request):
     return {"ok": True}
 
 
+@router.patch("/sessions/{session_id}/memory")
+async def set_session_memory(session_id: str, req: SessionMemoryRequest,
+                             request: Request):
+    """切换无痕会话：开启后本会话不读取、也不写入长期记忆。"""
+    svc = _svc(request)
+    if not svc.session_service.set_memory_disabled(session_id,
+                                                   req.memory_disabled):
+        raise HTTPException(404, "会话不存在")
+    return {"ok": True, "session": svc.session_service.get(session_id)}
+
+
 # ── 聊天（设计书 §10.1：SSE 流式）──
 
 @router.post("/chat/stream")
@@ -209,6 +225,15 @@ async def list_memories(
     svc = _svc(request)
     items = svc.memory_service.list_all(status=status, mtype=type,
                                         limit=limit, offset=offset)
+    # 「仅本会话」记忆附上来源会话标题（前端展示用；会话可能已删除→空串）
+    titles: dict[str, str] = {}
+    for m in items:
+        if m.get("scope") == "session" and m.get("session_id"):
+            sid = m["session_id"]
+            if sid not in titles:
+                s = svc.sessions.get_session(sid)
+                titles[sid] = (s or {}).get("title", "")
+            m["source_title"] = titles[sid]
     return {"memories": items, "stats": svc.memory_service.stats()}
 
 
@@ -224,12 +249,21 @@ async def confirm_memory(memory_id: str, request: Request):
 @router.patch("/memories/{memory_id}")
 async def patch_memory(memory_id: str, req: MemoryPatch, request: Request):
     svc = _svc(request)
+    result = None
+    if req.scope is not None:
+        if req.scope not in ("global", "session"):
+            raise HTTPException(400, "scope 只能是 global 或 session")
+        result = svc.memory_service.set_scope(memory_id, req.scope)
+        if not result:
+            raise HTTPException(404, "记忆不存在")
     if req.content is not None and req.content.strip():
         m = svc.memory_service.update_content(memory_id, req.content.strip())
         if not m:
             raise HTTPException(404, "记忆不存在")
-        return {"memory": m}
-    raise HTTPException(400, "没有可更新的内容")
+        result = m
+    if result is None:
+        raise HTTPException(400, "没有可更新的内容")
+    return {"memory": result}
 
 
 @router.delete("/memories/{memory_id}")

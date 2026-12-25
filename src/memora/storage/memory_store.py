@@ -9,6 +9,8 @@ from typing import Any
 
 MEMORY_TYPES = ("fact", "preference", "event", "emotion", "relationship", "boundary")
 MEMORY_STATUS = ("candidate", "confirmed", "disabled", "deleted", "expired")
+# 记忆作用域：global = 所有会话可用；session = 仅来源会话可用（跨会话隔离）
+MEMORY_SCOPES = ("global", "session")
 
 
 def _now() -> str:
@@ -28,12 +30,16 @@ class MemoryStore:
         """插入记忆卡片。item 需含 type/content；其余字段有默认值。"""
         mid = item.get("id") or uuid.uuid4().hex[:16]
         now = _now()
+        scope = item.get("scope", "global")
+        if scope not in MEMORY_SCOPES:
+            scope = "global"
         with self._conn as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO memories (id, user_id, session_id, type, "
                 "content, detail, source_message_ids, confidence, sensitivity, "
-                "status, requires_confirmation, locked, created_at, updated_at, "
-                "expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "status, requires_confirmation, locked, scope, created_at, "
+                "updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?)",
                 (
                     mid,
                     item.get("user_id", "local"),
@@ -48,6 +54,7 @@ class MemoryStore:
                     item.get("status", "candidate"),
                     int(item.get("requires_confirmation", 0)),
                     int(item.get("locked", 0)),
+                    scope,
                     item.get("created_at", now),
                     now,
                     item.get("expires_at", ""),
@@ -81,10 +88,19 @@ class MemoryStore:
         rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
-    def active_confirmed(self) -> list[dict]:
-        """全部已确认且未过期的记忆（检索候选集）。"""
-        rows = self._conn.execute(
-            "SELECT * FROM memories WHERE status = 'confirmed'").fetchall()
+    def active_confirmed(self, session_id: str | None = None) -> list[dict]:
+        """全部已确认且未过期的记忆（检索候选集）。
+
+        session_id 为 None 时返回全库（图谱/向量回填/人格摘要等全局视图）；
+        为字符串时按作用域过滤：global 记忆对所有会话可见，
+        scope=session 的记忆仅在来源会话（session_id 相等）可见。
+        """
+        sql = "SELECT * FROM memories WHERE status = 'confirmed'"
+        params: list[Any] = []
+        if session_id is not None:
+            sql += " AND (scope <> 'session' OR session_id = ?)"
+            params.append(session_id)
+        rows = self._conn.execute(sql, params).fetchall()
         now = _now()
         out = []
         for r in rows:
@@ -97,7 +113,7 @@ class MemoryStore:
     def update(self, memory_id: str, **fields) -> bool:
         allowed = {"content", "detail", "type", "confidence", "sensitivity",
                    "status", "requires_confirmation", "locked", "expires_at",
-                   "source_message_ids"}
+                   "source_message_ids", "scope"}
         sets, params = [], []
         for k, v in fields.items():
             if k not in allowed:
