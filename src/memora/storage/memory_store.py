@@ -137,6 +137,28 @@ class MemoryStore:
         """软删除（保留审计追溯；检索层永不返回）。"""
         return self.update(memory_id, status="deleted")
 
+    def session_scoped(self, session_id: str) -> list[dict]:
+        """某会话名下全部未删除的「仅本会话」记忆（删除会话时级联清理用）。
+
+        含 candidate/confirmed/disabled/expired 各状态（deleted 除外）——
+        它们都属于该会话，会话删除后不再有会话上下文可引用。
+        """
+        if not session_id:
+            return []
+        rows = self._conn.execute(
+            "SELECT * FROM memories WHERE session_id = ? "
+            "AND scope = 'session' AND status != 'deleted'",
+            (session_id,)).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    def count_session_scoped(self) -> dict[str, int]:
+        """各会话名下「仅本会话」记忆计数（会话列表回显，删除确认框用）。"""
+        rows = self._conn.execute(
+            "SELECT session_id, COUNT(*) AS c FROM memories "
+            "WHERE scope = 'session' AND status != 'deleted' "
+            "GROUP BY session_id").fetchall()
+        return {r["session_id"]: int(r["c"]) for r in rows}
+
     def find_similar(self, content: str, limit: int = 5) -> list[dict]:
         """去重用：内容子串/被包含的已有记忆。"""
         if not content:

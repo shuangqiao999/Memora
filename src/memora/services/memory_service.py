@@ -431,6 +431,32 @@ class MemoryService:
                 self._relations.delete_for(memory_id)
         return ok
 
+    def delete_session_scoped(self, session_id: str) -> list[dict]:
+        """级联清理：软删除某会话名下全部「仅本会话」记忆（全局记忆保留）。
+
+        删除会话时由路由层调用；同步清理向量索引与图谱关系边，
+        审计事件带 cascade=session_deleted 标记以便追溯。
+        返回实际清理的记忆列表。
+        """
+        items = self._store.session_scoped(session_id)
+        deleted: list[dict] = []
+        for m in items:
+            if self._store.delete(m["id"]):
+                deleted.append(m)
+                self._audit.add("memory.deleted", object_type="memory",
+                                object_id=m["id"],
+                                detail={"content": m.get("content", "")[:80],
+                                        "cascade": "session_deleted"})
+        if deleted:
+            if self._vectors is not None:
+                self._vectors.delete([m["id"] for m in deleted])
+            if self._relations is not None:
+                for m in deleted:
+                    self._relations.delete_for(m["id"])
+            logger.info("会话删除级联：清理 %d 条「仅本会话」记忆（会话 %s）",
+                        len(deleted), session_id)
+        return deleted
+
     # ── 衰减与过期（设计书 §7.3）──
 
     def apply_decay(self) -> int:

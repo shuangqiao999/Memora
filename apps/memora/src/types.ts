@@ -9,6 +9,8 @@ export interface SessionItem {
   message_count?: number;
   // 无痕会话：本会话不读不写长期记忆
   memory_disabled?: boolean;
+  // 「仅本会话」记忆条数（删除会话确认框提示用）
+  scoped_memory_count?: number;
 }
 
 export interface MessageItem {

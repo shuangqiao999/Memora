@@ -337,3 +337,112 @@ def test_api_session_memory_route(tmp_path):
         assert r.json()["session"]["memory_disabled"] is False
     finally:
         s.close()
+
+
+# ── 删除会话级联清理「仅本会话」记忆 ──
+
+def test_store_session_scoped_and_count(tmp_path):
+    s = _svc(tmp_path, "cascade-store")
+    try:
+        s.memories.insert({"id": "g1", "session_id": "A", "type": "fact",
+                           "content": "A全局", "status": "confirmed"})
+        s.memories.insert({"id": "s1", "session_id": "A", "type": "fact",
+                           "content": "A会话记忆", "status": "confirmed",
+                           "scope": "session"})
+        s.memories.insert({"id": "s2", "session_id": "A", "type": "fact",
+                           "content": "A会话候选", "status": "candidate",
+                           "scope": "session"})
+        s.memories.insert({"id": "s3", "session_id": "B", "type": "fact",
+                           "content": "B会话记忆", "status": "confirmed",
+                           "scope": "session"})
+        s.memories.insert({"id": "s4", "session_id": "A", "type": "fact",
+                           "content": "A已删", "status": "deleted",
+                           "scope": "session"})
+        # 只取该会话名下未删除的「仅本会话」记忆
+        assert {m["id"] for m in s.memories.session_scoped("A")} == {"s1", "s2"}
+        assert {m["id"] for m in s.memories.session_scoped("B")} == {"s3"}
+        assert s.memories.session_scoped("") == []
+        assert s.memories.session_scoped("nope") == []
+        counts = s.memories.count_session_scoped()
+        assert counts == {"A": 2, "B": 1}
+    finally:
+        s.close()
+
+
+def test_service_delete_session_scoped(tmp_path):
+    s = _svc(tmp_path, "cascade-svc")
+    try:
+        s.memories.insert({"id": "g1", "session_id": "A", "type": "fact",
+                           "content": "A全局", "status": "confirmed"})
+        s.memories.insert({"id": "s1", "session_id": "A", "type": "fact",
+                           "content": "A会话记忆", "status": "confirmed",
+                           "scope": "session"})
+        deleted = s.memory_service.delete_session_scoped("A")
+        assert [m["id"] for m in deleted] == ["s1"]
+        # 全局记忆保留；会话记忆软删除
+        assert s.memories.get("g1") is not None
+        assert s.memories.get("s1")["status"] == "deleted"
+        # 审计带级联标记
+        events = s.audit.list_events(limit=10)
+        cascaded = [e for e in events
+                    if e["event_type"] == "memory.deleted"
+                    and e["detail"].get("cascade") == "session_deleted"]
+        assert len(cascaded) == 1
+        # 无记忆 / 空会话 ID → 空列表，不报错
+        assert s.memory_service.delete_session_scoped("A") == []
+        assert s.memory_service.delete_session_scoped("") == []
+    finally:
+        s.close()
+
+
+def test_api_session_list_scoped_count(tmp_path):
+    s = _svc(tmp_path, "cascade-count")
+    try:
+        sess = s.session_service.create("会话A")
+        sid = sess["id"]
+        s.memories.insert({"id": "s1", "session_id": sid, "type": "fact",
+                           "content": "会话记忆", "status": "confirmed",
+                           "scope": "session"})
+        s.memories.insert({"id": "g1", "session_id": sid, "type": "fact",
+                           "content": "全局", "status": "confirmed"})
+        c = TestClient(create_app(s))
+        listed = {x["id"]: x
+                  for x in c.get("/api/v1/sessions").json()["sessions"]}
+        assert listed[sid]["scoped_memory_count"] == 1
+    finally:
+        s.close()
+
+
+def test_api_delete_session_cascade(tmp_path):
+    s = _svc(tmp_path, "cascade-api")
+    try:
+        sess = s.session_service.create("会话A")
+        sid = sess["id"]
+        s.memories.insert({"id": "g1", "session_id": sid, "type": "fact",
+                           "content": "A全局", "status": "confirmed"})
+        s.memories.insert({"id": "s1", "session_id": sid, "type": "fact",
+                           "content": "A会话记忆", "status": "confirmed",
+                           "scope": "session"})
+        c = TestClient(create_app(s))
+        # 默认不级联：会话删除，记忆保留
+        r = c.delete(f"/api/v1/sessions/{sid}")
+        assert r.status_code == 200
+        assert r.json()["deleted_memories"] == 0
+        assert s.memories.get("s1") is not None
+        # 带级联参数：清理「仅本会话」记忆，全局保留
+        sess2 = s.session_service.create("会话B")
+        sid2 = sess2["id"]
+        s.memories.insert({"id": "s2", "session_id": sid2, "type": "fact",
+                           "content": "B会话记忆", "status": "confirmed",
+                           "scope": "session"})
+        r = c.delete(f"/api/v1/sessions/{sid2}?delete_memories=true")
+        assert r.status_code == 200
+        assert r.json()["deleted_memories"] == 1
+        assert s.memories.get("s2")["status"] == "deleted"
+        assert s.memories.get("g1") is not None
+        assert s.memories.get("s1") is not None
+        # 不存在的会话 → 404
+        r = c.delete("/api/v1/sessions/nope?delete_memories=true")
+        assert r.status_code == 404
+    finally:
+        s.close()

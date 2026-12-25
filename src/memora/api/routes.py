@@ -139,7 +139,12 @@ async def stats(request: Request):
 @router.get("/sessions")
 async def list_sessions(request: Request):
     svc = _svc(request)
-    return {"sessions": svc.session_service.list_sessions()}
+    sessions = svc.session_service.list_sessions()
+    # 附「仅本会话」记忆计数（前端删除会话确认框提示用）
+    counts = svc.memories.count_session_scoped()
+    for s in sessions:
+        s["scoped_memory_count"] = counts.get(s["id"], 0)
+    return {"sessions": sessions}
 
 
 @router.post("/sessions")
@@ -161,11 +166,21 @@ async def get_session(session_id: str, request: Request,
 
 
 @router.delete("/sessions/{session_id}")
-async def delete_session(session_id: str, request: Request):
+async def delete_session(session_id: str, request: Request,
+                         delete_memories: bool = Query(default=False)):
+    """删除会话及其全部消息。
+
+    delete_memories=true 时一并级联清理该会话名下所有「仅本会话」记忆
+    （全局记忆保留）；前端删除确认框会先提示将被清理的记忆条数。
+    """
     svc = _svc(request)
-    if not svc.session_service.delete(session_id):
+    if not svc.session_service.get(session_id):
         raise HTTPException(404, "会话不存在")
-    return {"ok": True}
+    cascade: list[dict] = []
+    if delete_memories:
+        cascade = svc.memory_service.delete_session_scoped(session_id)
+    svc.session_service.delete(session_id)
+    return {"ok": True, "deleted_memories": len(cascade)}
 
 
 @router.delete("/sessions/{session_id}/messages/{message_id}")

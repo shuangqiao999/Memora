@@ -44,8 +44,13 @@ export const api = {
     req<{ session: SessionItem; messages: MessageItem[]; summary: string }>(
       `/sessions/${id}`,
     ),
-  deleteSession: (id: string) =>
-    req<{ ok: boolean }>(`/sessions/${id}`, { method: "DELETE" }),
+  // 删除会话；deleteMemories=true 时一并清理其名下「仅本会话」记忆
+  //（全局记忆保留；返回实际清理条数）
+  deleteSession: (id: string, deleteMemories = false) =>
+    req<{ ok: boolean; deleted_memories: number }>(
+      `/sessions/${id}${deleteMemories ? "?delete_memories=true" : ""}`,
+      { method: "DELETE" },
+    ),
   deleteMessage: (sessionId: string, messageId: string) =>
     req<{ ok: boolean }>(
       `/sessions/${sessionId}/messages/${messageId}`,

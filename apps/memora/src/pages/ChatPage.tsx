@@ -108,12 +108,18 @@ export default function ChatPage({
     textareaRef.current?.focus();
   };
 
-  const removeSession = async (id: string) => {
-    if (!window.confirm("删除该会话？其中的消息将一并删除，此操作不可恢复。")) return;
+  // 删除会话；名下有「仅本会话」记忆时确认框提示将一并清理（全局记忆保留）
+  const removeSession = async (s: SessionItem) => {
+    const n = s.scoped_memory_count ?? 0;
+    const tip = n > 0
+      ? `\n同时会清理其名下 ${n} 条「仅本会话」记忆（全局记忆保留）。`
+      : "";
+    if (!window.confirm(`删除该会话？其中的消息将一并删除，此操作不可恢复。${tip}`)) return;
     try {
-      await api.deleteSession(id);
-      if (id === sessionId) newChat();
+      const r = await api.deleteSession(s.id, n > 0);
+      if (s.id === sessionId) newChat();
       refreshSessions();
+      if (r.deleted_memories > 0) onMemoryChange();
       showToast("ok", "会话已删除");
     } catch (e) {
       showToast("err", (e as Error).message);
@@ -273,7 +279,7 @@ export default function ChatPage({
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    removeSession(s.id);
+                    removeSession(s);
                   }}
                   className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 text-xs px-1 cursor-pointer"
                   title="删除会话"
