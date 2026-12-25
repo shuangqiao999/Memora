@@ -90,26 +90,37 @@ python run.py          # 直接访问 http://127.0.0.1:8700
 
 ---
 
-## 打包 Windows 安装包
+## 打包 Windows 桌面版
+
+桌面版 = Tauri 2 壳（WebView2 原生窗口 + 系统托盘 + 单实例）+ PyInstaller 打包的本地服务（sidecar，静默拉起、无黑窗口）：
 
 ```powershell
-# 1. 构建前端（产物会被打进 exe）
-cd apps\memora; npm run build; cd ..\..
+# 1. 构建前端 → apps\memora\dist（打进桌面壳）
+cd apps\memora; npm install; npm run build; cd ..\..
 
-# 2. 生成图标（首次）
-python packaging\make_icon.py
+# 2. 生成桌面图标（首次）
+python packaging\make_app_icons.py
 
-# 3. PyInstaller 打包 → dist-package\Memora\
+# 3. PyInstaller 构建后端 → dist-package\Memora\
 pyinstaller packaging\Memora.spec --noconfirm --distpath dist-package --workpath build\pyinstaller
 
-# 4.（可选）Inno Setup 生成安装程序 → installer-output\Memora-Setup-0.1.0.exe
-ISCC packaging\installer.iss
+# 4. 后端复制进 Tauri 资源目录（改名 memora-backend.exe）
+New-Item -ItemType Directory -Force apps\memora\src-tauri\resources\memora-backend
+Copy-Item dist-package\Memora\* apps\memora\src-tauri\resources\memora-backend\ -Recurse -Force
+Rename-Item apps\memora\src-tauri\resources\memora-backend\Memora.exe memora-backend.exe
+
+# 5. 构建桌面安装程序（NSIS）
+cd apps\memora; npm run tauri -- build
+# 产物：src-tauri\target\release\bundle\nsis\Memora_0.1.0_x64-setup.exe
 ```
 
-打包版行为：
-- 双击 `Memora.exe` 自动打开浏览器访问 `http://127.0.0.1:8700`；
+桌面版行为：
+- 双击桌面图标「Memora 记忆伴侣」直接打开原生窗口，无需浏览器、无控制台黑窗；
+- 点 × 最小化到系统托盘，托盘菜单可「显示窗口 / 退出」；
+- 本地服务由壳以 sidecar 方式静默拉起；壳退出时经 Windows Job Object 自动回收后端（杜绝孤儿进程占用 8700）；
+- 重复启动自动聚焦已有窗口（单实例）；启动诊断日志在 `%LOCALAPPDATA%\Memora\logs\launcher.log`；
 - 用户数据保存在 `%LOCALAPPDATA%\Memora\`（可用 `MEMORA_DATA_DIR` 覆盖）；
-- 卸载时会询问是否一并删除本地数据。
+- 卸载默认保留数据，卸载向导勾选「删除应用数据」才会一并删除；静默卸载（`/S`）默认保留。
 
 ## 测试
 
@@ -140,6 +151,8 @@ Memora/
 │   ├── core/                模型适配/加密/规则/提示词
 │   └── data/                危机关键词与转介资源（JSON，可更新）
 ├── apps/memora/             React 前端（Vite + Tailwind，全中文）
+│   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理）
+├── packaging/               打包脚本（PyInstaller spec、图标生成、使用说明）
 └── tests/                   pytest 测试
 ```
 
@@ -148,7 +161,7 @@ Memora/
 - **阶段 1（当前 MVP）**：聊天、记忆卡片、人格文件、隐私控制、危机识别 ✅
 - **阶段 2 信任增强**：记忆冲突处理、人格版本 diff 可视化、导出删除自动化
 - **阶段 3 体验增强**：关系节奏、情绪基线、主动关怀（可控）、多模型路由
-- **阶段 4 规模化**：Tauri 桌面壳打包、向量检索、多租户与合规审计
+- **阶段 4 规模化**：向量检索、多租户与合规审计（Tauri 桌面壳已在当前版本完成 ✅）
 
 ## 免责声明
 
