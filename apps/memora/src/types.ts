@@ -124,6 +124,7 @@ export interface PrivacySettings {
   onboarding_done: boolean;
   extraction_llm: boolean;
   persona_llm_suggest: boolean;
+  graph_llm_edges: boolean;
 }
 
 export interface AuditEvent {
@@ -188,6 +189,47 @@ export interface SafetyResources {
 export interface MemoryStats {
   total: number;
   by_status: Record<string, number>;
+}
+
+// ── 记忆图谱（参照 openakita：节点=记忆卡片，边=相似度/LLM 关系双轨）──
+export interface GraphNode {
+  id: string;
+  label: string;
+  content: string;
+  type: MemoryType;
+  confidence: number;
+  sensitive: boolean;
+  created_at: string;
+  degree: number;
+  size: number;
+}
+
+export interface GraphLink {
+  source: string;
+  target: string;
+  weight: number;
+  kind: "similarity" | "relation";
+  label?: string;
+}
+
+export interface GraphMeta {
+  node_count: number;
+  link_count: number;
+  similarity_links: number;
+  relation_links: number;
+  embedded: number;
+  threshold: number;
+  max_nodes: number;
+  min_distance: number | null;
+  llm_edges_enabled: boolean;
+  memory_enabled?: boolean;
+  note?: string;
+}
+
+export interface MemoryGraph {
+  nodes: GraphNode[];
+  links: GraphLink[];
+  meta: GraphMeta;
 }
 
 export interface Stats {

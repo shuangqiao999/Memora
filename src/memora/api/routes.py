@@ -29,6 +29,7 @@ _SETTINGS_KEYS = {
     "onboarding_done": bool,
     "extraction_llm": bool,
     "persona_llm_suggest": bool,
+    "graph_llm_edges": bool,
 }
 
 
@@ -526,6 +527,50 @@ async def reindex_memories(request: Request):
     svc.audit.add("memory.reindexed", object_type="memory",
                   object_id="local", detail={"job_id": jid})
     return {"ok": True, "job_id": jid}
+
+
+# ── 记忆图谱（参照 openakita：相似度边 + LLM 关系边双轨）──
+
+@router.get("/graph")
+async def get_graph(request: Request, limit: int = Query(default=0, ge=0, le=500)):
+    """图谱可视化数据：{nodes, links, meta}。相似度边即时计算，关系边并入。"""
+    svc = _svc(request)
+    data = svc.graph_service.build_graph(limit=limit or None)
+    # meta 中的 LLM 边开关以实际设置为准（build_graph 内置 False 占位）
+    data["meta"]["llm_edges_enabled"] = svc.graph_service.llm_edges_enabled()
+    data["meta"]["memory_enabled"] = bool(
+        svc.settings.get("memory_enabled", True))
+    # 自愈：有节点但向量索引为空（如此前回填失败遗留）且已配置 Embedding
+    # → 重新入队回填，避免图谱永远没有相似度边（has_pending 去重防抖）
+    m = data["meta"]
+    if m["node_count"] > 0 and m["embedded"] == 0 \
+            and svc.embeddings_configured():
+        if svc.jobs.has_pending("embed_backfill"):
+            m["note"] = "向量索引补齐中，稍后刷新查看连线"
+        else:
+            try:
+                svc.jobs.enqueue("embed_backfill")
+                m["note"] = "向量索引补齐任务已入队，稍后刷新查看连线"
+            except Exception:
+                logger.warning("图谱自愈回填入队失败", exc_info=True)
+    return data
+
+
+@router.post("/graph/rebuild-relations")
+async def rebuild_graph_relations(request: Request):
+    """为全部有效记忆补抽 LLM 关系边（幂等；需开启 graph_llm_edges 且已配置模型）。"""
+    svc = _svc(request)
+    if not svc.graph_service.llm_edges_enabled():
+        raise HTTPException(400, "请先在设置中开启「图谱 LLM 关系边」")
+    if not svc.llm_configured():
+        raise HTTPException(400, "请先配置聊天模型服务")
+    active = [m["id"] for m in svc.memories.active_confirmed()]
+    if not active:
+        return {"ok": True, "job_id": "", "queued": 0}
+    jid = svc.jobs.enqueue("graph_extract", {"memory_ids": active})
+    svc.audit.add("graph.rebuild", object_type="graph", object_id="local",
+                  detail={"job_id": jid, "count": len(active)})
+    return {"ok": True, "job_id": jid, "queued": len(active)}
 
 
 # ── 模型列表拉取（设置页免手输模型名）──

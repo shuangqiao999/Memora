@@ -1,9 +1,9 @@
 // ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
 import type {
   AuditEvent, ChatDoneEvent, ChatMetaEvent, EmbeddingConfig, LLMConfig,
-  MemoryItem, MemoryStats, PersonaProfile, PersonaSuggestion, PersonaVersion,
-  PrivacySettings, ProviderDef, SafetyResources, SessionItem, MessageItem,
-  Stats,
+  MemoryItem, MemoryGraph, MemoryStats, PersonaProfile, PersonaSuggestion,
+  PersonaVersion, PrivacySettings, ProviderDef, SafetyResources, SessionItem,
+  MessageItem, Stats,
 } from "./types";
 
 const API_BASE = import.meta.env.DEV
@@ -168,6 +168,15 @@ export const api = {
     }),
   reindexMemories: () =>
     req<{ ok: boolean; job_id: string }>("/memory/reindex", { method: "POST" }),
+
+  // 记忆图谱（相似度边 + LLM 关系边）
+  getGraph: (limit = 0) =>
+    req<MemoryGraph>(`/graph${limit ? `?limit=${limit}` : ""}`),
+  rebuildGraphRelations: () =>
+    req<{ ok: boolean; job_id: string; queued: number }>(
+      "/graph/rebuild-relations",
+      { method: "POST" },
+    ),
 
   // 从模型服务拉取可用模型列表（免手输模型名）
   listModels: (p: {

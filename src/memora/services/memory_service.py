@@ -54,6 +54,7 @@ class MemoryService:
         job_store=None,
         vector_store=None,
         embedding_factory: Callable[[], Any] | None = None,
+        relation_store=None,
     ) -> None:
         self._store = store
         self._settings = settings_store
@@ -62,6 +63,7 @@ class MemoryService:
         self._jobs = job_store
         self._vectors = vector_store
         self._embeddings = embedding_factory
+        self._relations = relation_store
 
     # ── 抽取（设计书 §8.1）──
 
@@ -150,8 +152,10 @@ class MemoryService:
 
         if inserted:
             logger.info("记忆抽取：会话 %s 新增 %d 条", session_id, len(inserted))
-            self._enqueue_embed(
-                [m["id"] for m in inserted if m.get("status") == "confirmed"])
+            confirmed_ids = [m["id"] for m in inserted
+                             if m.get("status") == "confirmed"]
+            self._enqueue_embed(confirmed_ids)
+            self._enqueue_graph(confirmed_ids)
         return inserted
 
     def _llm_extraction_on(self) -> bool:
@@ -343,6 +347,7 @@ class MemoryService:
                         object_id=memory_id,
                         detail={"content": m.get("content", "")[:80]})
         self._enqueue_embed([memory_id])
+        self._enqueue_graph([memory_id])
         return self._store.get(memory_id)
 
     def update_content(self, memory_id: str, content: str) -> dict | None:
@@ -369,6 +374,8 @@ class MemoryService:
                         object_id=memory_id)
         if self._vectors is not None:
             self._vectors.delete([memory_id])
+        if self._relations is not None:
+            self._relations.delete_for(memory_id)
         return self._store.get(memory_id)
 
     def delete(self, memory_id: str) -> bool:
@@ -383,6 +390,8 @@ class MemoryService:
                             detail={"content": m.get("content", "")[:80]})
             if self._vectors is not None:
                 self._vectors.delete([memory_id])
+            if self._relations is not None:
+                self._relations.delete_for(memory_id)
         return ok
 
     # ── 衰减与过期（设计书 §7.3）──
@@ -419,6 +428,20 @@ class MemoryService:
                 self._jobs.enqueue("embed_backfill")
         except Exception:
             logger.warning("向量回填任务入队失败", exc_info=True)
+
+    def _enqueue_graph(self, memory_ids: list[str]) -> None:
+        """入队图谱 LLM 关系抽取任务（仅当设置开启；去重合并）。"""
+        if self._jobs is None or not memory_ids:
+            return
+        try:
+            if not self._settings.get("graph_llm_edges", False):
+                return
+            pending = self._jobs.pending_payload("graph_extract") or {}
+            merged = list(dict.fromkeys(
+                (pending.get("memory_ids") or []) + list(memory_ids)))
+            self._jobs.enqueue("graph_extract", {"memory_ids": merged[:20]})
+        except Exception:
+            logger.warning("图谱关系任务入队失败", exc_info=True)
 
     @staticmethod
     def _embed_text(m: dict) -> str:

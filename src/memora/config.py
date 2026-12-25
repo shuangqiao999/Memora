@@ -54,6 +54,19 @@ class MemoraConfig:
         self.embed_timeout = float(os.getenv("MEMORA_EMBED_TIMEOUT", "10.0"))
         self.embed_batch_size = int(os.getenv("MEMORA_EMBED_BATCH", "16"))
 
+        # ── 记忆图谱（参照 openakita 关系图谱：相似度边 + LLM 关系边）──
+        # 图谱节点上限（按时间取最近的已确认记忆，防止大规模渲染卡顿）
+        self.graph_max_nodes = int(os.getenv("MEMORA_GRAPH_MAX_NODES", "160"))
+        # 相似度边阈值（余弦距离 0-2）：小于等于此值连边；0.5 ≈ 相似度 0.5
+        self.graph_edge_max_distance = float(
+            os.getenv("MEMORA_GRAPH_EDGE_DISTANCE", "0.5"))
+        # 每个节点最多保留的最近邻边数（控制图密度，避免毛线球）
+        self.graph_max_edges_per_node = int(
+            os.getenv("MEMORA_GRAPH_EDGES_PER_NODE", "4"))
+        # LLM 关系抽取：单次喂给模型的候选记忆条数上限
+        self.graph_relation_candidates = int(
+            os.getenv("MEMORA_GRAPH_RELATION_CANDIDATES", "80"))
+
         # ── 会话上下文与摘要（设计书 §5.2）──
         self.context_recent_messages = int(os.getenv("MEMORA_CONTEXT_MESSAGES", "20"))
         self.summary_interval = int(os.getenv("MEMORA_SUMMARY_INTERVAL", "20"))

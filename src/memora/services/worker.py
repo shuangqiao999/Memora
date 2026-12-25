@@ -6,6 +6,7 @@
 - persona_eval：人格摘要刷新 + AI 提议生成
 - embed_memory：记忆向量化入索引（混合检索·语义路）
 - embed_backfill：向量索引全量回填 / 孤儿修剪（幂等）
+- graph_extract：图谱 LLM 关系边抽取（可选双轨，幂等）
 """
 from __future__ import annotations
 
@@ -59,6 +60,8 @@ async def _dispatch(svc, job: dict) -> None:
         await svc.memory_service.embed_memories(payload.get("memory_ids") or [])
     elif kind == "embed_backfill":
         await svc.memory_service.embed_backfill()
+    elif kind == "graph_extract":
+        await svc.graph_service.extract_relations(payload.get("memory_ids") or [])
     else:
         logger.warning("未知任务类型：%s", kind)
 

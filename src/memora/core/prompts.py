@@ -91,6 +91,25 @@ PERSONA_SUGGEST_PROMPT = """你是人格文件维护器。根据新增记忆，�
 只输出 JSON：{{"suggestions": [{{"field": "点号路径，如 user_preferences.preferred_name", "value": 新值, "reason": "一句话理由（中文）", "impact": "low|medium|high"}}]}}
 没有需要调整的就输出 {{"suggestions": []}}"""
 
+# ── 记忆图谱：LLM 关系边抽取（可选双轨之一，消耗 token）──
+
+GRAPH_RELATION_PROMPT = """你是记忆关系分析器。下面给出一条【新记忆】和一组【已有记忆】（每条带编号）。
+请判断【新记忆】与哪些【已有记忆】存在明确关联（同一人物、事件、话题、因果或偏好关联），并给出简短关系说明。
+
+【已有记忆】
+{candidates}
+
+【新记忆】
+{new_memory}
+
+判断原则：
+- 只输出有把握的关联，宁缺毋滥；不确定就不连；
+- relation 为不超过 12 字的中文短语（如「同一位家人」「同一工作项目」「因果相关」「偏好一致」）；
+- target_id 必须从【已有记忆】每行开头方括号内的记忆ID中原样选取。
+
+只输出 JSON：{{"links": [{{"target_id": "记忆ID", "relation": "关系短语"}}]}}
+没有关联就输出 {{"links": []}}"""
+
 # ── 危机场景的模型约束（当选择让模型参与危机回复时注入）──
 
 CRISIS_MODEL_GUARD = """【安全模式】用户当前消息包含强烈的心理危机信号。

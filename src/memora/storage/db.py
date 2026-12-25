@@ -118,6 +118,18 @@ CREATE TABLE IF NOT EXISTS vec_meta (
     key        TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memory_relations (
+    id          TEXT PRIMARY KEY,
+    source_id   TEXT NOT NULL,
+    target_id   TEXT NOT NULL,
+    relation    TEXT NOT NULL DEFAULT '',
+    origin      TEXT NOT NULL DEFAULT 'llm',
+    created_at  TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relations_pair
+    ON memory_relations(source_id, target_id);
+CREATE INDEX IF NOT EXISTS idx_relations_target ON memory_relations(target_id);
 """
 
 # 默认隐私设置（设计书 §5.7）
@@ -128,6 +140,7 @@ DEFAULT_SETTINGS: dict = {
     "onboarding_done": False,      # 首次引导是否完成
     "extraction_llm": True,        # 是否允许模型抽取记忆
     "persona_llm_suggest": True,   # 是否允许 AI 提议人格更新
+    "graph_llm_edges": False,      # 图谱是否启用 LLM 关系边（消耗 token，默认关）
 }
 
 

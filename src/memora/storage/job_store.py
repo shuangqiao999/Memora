@@ -83,6 +83,18 @@ class JobStore:
             "('pending', 'running') LIMIT 1", (kind,)).fetchone()
         return row is not None
 
+    def pending_payload(self, kind: str) -> dict | None:
+        """同类型最早排队任务的 payload（合并入队用，如 graph_extract）。"""
+        row = self._conn.execute(
+            "SELECT payload_json FROM jobs WHERE kind = ? AND status = 'pending' "
+            "ORDER BY id ASC LIMIT 1", (kind,)).fetchone()
+        if not row:
+            return None
+        try:
+            return json.loads(row["payload_json"] or "{}")
+        except Exception:
+            return {}
+
     def recent(self, limit: int = 20) -> list[dict]:
         rows = self._conn.execute(
             "SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()

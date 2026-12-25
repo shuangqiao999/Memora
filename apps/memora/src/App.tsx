@@ -3,15 +3,17 @@ import { api } from "./api";
 import type { PrivacySettings, PersonaProfile } from "./types";
 import ChatPage from "./pages/ChatPage";
 import MemoryPage from "./pages/MemoryPage";
+import GraphPage from "./pages/GraphPage";
 import PersonaPage from "./pages/PersonaPage";
 import PrivacyPage from "./pages/PrivacyPage";
 import SettingsPage from "./pages/SettingsPage";
 
-type PageKey = "chat" | "memory" | "persona" | "privacy" | "settings";
+type PageKey = "chat" | "memory" | "graph" | "persona" | "privacy" | "settings";
 
 const NAV: Array<{ key: PageKey; label: string; icon: string }> = [
   { key: "chat", label: "聊天", icon: "💬" },
   { key: "memory", label: "记忆", icon: "🧠" },
+  { key: "graph", label: "图谱", icon: "🕸️" },
   { key: "persona", label: "人格", icon: "🎭" },
   { key: "privacy", label: "隐私", icon: "🔒" },
   { key: "settings", label: "设置", icon: "⚙️" },
@@ -178,6 +180,13 @@ export default function App() {
             settings={settings}
             onSettingsChange={refreshSettings}
             onMemoryChange={refreshPendingCount}
+            showToast={showToast}
+          />
+        )}
+        {page === "graph" && (
+          <GraphPage
+            settings={settings}
+            onSettingsChange={refreshSettings}
             showToast={showToast}
           />
         )}

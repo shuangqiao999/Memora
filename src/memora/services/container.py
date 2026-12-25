@@ -14,12 +14,14 @@ from ..core.providers import (
 )
 from ..storage.audit_store import AuditStore
 from ..storage.db import Database
+from ..storage.graph_store import RelationStore
 from ..storage.job_store import JobStore
 from ..storage.memory_store import MemoryStore
 from ..storage.persona_store import PersonaStore
 from ..storage.session_store import SessionStore
 from ..storage.settings_store import SettingsStore
 from ..storage.vector_store import VectorStore
+from .graph_service import GraphService
 from .memory_service import MemoryService
 from .orchestrator import Orchestrator
 from .persona_service import PersonaService
@@ -48,17 +50,22 @@ class Services:
         self.audit = AuditStore(self.db)
         self.jobs = JobStore(self.db)
         self.vectors = VectorStore(self.db)
+        self.relations = RelationStore(self.db)
 
         # 服务层
         self.safety = SafetyService()
         self.memory_service = MemoryService(
             self.memories, self.settings, self.audit, self.get_llm,
             job_store=self.jobs, vector_store=self.vectors,
-            embedding_factory=self.get_embeddings)
+            embedding_factory=self.get_embeddings,
+            relation_store=self.relations)
         self.persona_service = PersonaService(
             self.personas, self.audit, self.get_llm, self.safety)
         self.session_service = SessionService(
             self.sessions, self.audit, self.jobs, self.get_llm, self.settings)
+        self.graph_service = GraphService(
+            self.memories, self.vectors, self.relations, self.settings,
+            self.get_llm)
         self.orchestrator = Orchestrator(self)
 
         # 启动时执行一次留存清理与过期处理（设计书 §6.1）
@@ -152,6 +159,7 @@ class Services:
         self.memories.wipe_all()
         self.personas.wipe_all()
         self.vectors.clear()  # 向量索引随用户数据一并清空（隐私一致性）
+        self.relations.clear()  # 图谱关系边随记忆一并清空
         self.audit.add("data.deleted", object_type="user", object_id="local",
                        detail={"wiped": counts})
         logger.warning("用户数据已全部删除：%s", counts)

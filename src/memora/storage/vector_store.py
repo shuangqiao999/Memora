@@ -203,6 +203,29 @@ class VectorStore:
         except Exception:
             return False
 
+    def fetch_vector(self, memory_id: str) -> list[float] | None:
+        """按 id 取回单个向量（图谱逐节点求近邻用）；无则 None。
+
+        sqlite-vec 仅提供 serialize_float32（原生字节序 float32），
+        反序列化用 array('f') 还原（同机序列化/反序列化，格式一致）。
+        """
+        if not self.available:
+            return None
+        try:
+            import array as _array
+
+            row = self._conn.execute(
+                f"SELECT embedding FROM {_TABLE} WHERE memory_id = ?",
+                (memory_id,)).fetchone()
+            if not row or not row[0]:
+                return None
+            buf = _array.array("f")
+            buf.frombytes(bytes(row[0]))
+            return list(buf)
+        except Exception:
+            logger.debug("向量读取失败：%s", memory_id)
+            return None
+
     def count(self) -> int:
         if not self.available:
             return 0
