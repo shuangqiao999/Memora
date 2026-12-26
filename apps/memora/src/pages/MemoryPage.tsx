@@ -27,7 +27,16 @@ const FILTERS = [
   { key: "candidate", label: "待确认" },
   { key: "confirmed", label: "已确认" },
   { key: "disabled", label: "已禁用" },
+  { key: "expired", label: "已过期" },
 ];
+
+// 候选有效期倒计时（天）：≤3 天时前端提示「即将过期」（v0.4.1）
+function daysUntil(expiresAt?: string): number | null {
+  if (!expiresAt) return null;
+  const t = new Date(expiresAt).getTime();
+  if (Number.isNaN(t)) return null;
+  return Math.ceil((t - Date.now()) / 86400000);
+}
 
 export default function MemoryPage({
   settings, onSettingsChange, onMemoryChange, showToast,
@@ -175,8 +184,16 @@ export default function MemoryPage({
         ) : memories.length === 0 ? (
           <EmptyState
             icon="🧠"
-            title={filter === "candidate" ? "暂无待确认的记忆" : "还没有记忆"}
-            desc="聊聊天，AI 会在不打扰你的情况下抽取值得记住的信息；低置信度和敏感内容会先放在「待确认」里等你决定。"
+            title={
+              filter === "candidate" ? "暂无待确认的记忆"
+                : filter === "expired" ? "没有已过期的记忆"
+                  : "还没有记忆"
+            }
+            desc={
+              filter === "expired"
+                ? "14 天未确认的候选、超过有效期的情绪/事件记忆会出现在这里；可恢复候选（重新计 14 天）或彻底删除，不会静默消失。"
+                : "聊聊天，AI 会在不打扰你的情况下抽取值得记住的信息；低置信度和敏感内容会先放在「待确认」里等你决定。"
+            }
           />
         ) : (
           <div className="space-y-2.5">
@@ -235,6 +252,15 @@ export default function MemoryPage({
                       <span>置信度 {(m.confidence * 100).toFixed(0)}%</span>
                       <span>{formatTime(m.created_at)}</span>
                       {m.expires_at && <span>有效期至 {m.expires_at.slice(0, 10)}</span>}
+                      {m.status === "candidate" && (() => {
+                        const d = daysUntil(m.expires_at);
+                        if (d === null || d <= 0) return null;
+                        return (
+                          <span className={d <= 3 ? "text-amber-400" : ""}>
+                            ⏰ {d <= 3 ? `${d} 天后过期，请尽快处理` : `${d} 天后过期`}
+                          </span>
+                        );
+                      })()}
                       {m.session_id && (
                         <span>
                           来自{" "}
@@ -248,64 +274,92 @@ export default function MemoryPage({
                 </div>
                 {/* 操作区 */}
                 <div className="flex gap-2 mt-2.5 pl-1">
-                  {(m.status === "candidate" || m.status === "disabled") && (
-                    <button
-                      className="btn-primary !py-1 text-xs"
-                      onClick={() => act(() => api.confirmMemory(m.id), "记忆已确认")}
-                    >
-                      {m.status === "disabled" ? "恢复使用" : "确认采纳"}
-                    </button>
-                  )}
-                  {m.status === "confirmed" && (
+                  {m.status === "expired" ? (
                     <>
+                      {m.requires_confirmation && (
+                        <button
+                          className="btn-primary !py-1 text-xs"
+                          onClick={() =>
+                            act(() => api.restoreMemory(m.id),
+                              "已恢复为待确认，有效期重新计 14 天")
+                          }
+                        >
+                          恢复候选
+                        </button>
+                      )}
                       <button
-                        className="btn-ghost !py-1 text-xs"
-                        onClick={() => startEdit(m)}
+                        className="btn-danger !py-1 text-xs"
+                        onClick={() => {
+                          if (window.confirm("彻底删除这条过期记忆？此操作不可恢复。")) {
+                            act(() => api.purgeMemory(m.id), "过期记忆已彻底删除");
+                          }
+                        }}
                       >
-                        编辑
+                        彻底删除
                       </button>
+                    </>
+                  ) : (
+                    <>
+                      {(m.status === "candidate" || m.status === "disabled") && (
+                        <button
+                          className="btn-primary !py-1 text-xs"
+                          onClick={() => act(() => api.confirmMemory(m.id), "记忆已确认")}
+                        >
+                          {m.status === "disabled" ? "恢复使用" : "确认采纳"}
+                        </button>
+                      )}
+                      {m.status === "confirmed" && (
+                        <>
+                          <button
+                            className="btn-ghost !py-1 text-xs"
+                            onClick={() => startEdit(m)}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            className="btn-ghost !py-1 text-xs"
+                            onClick={() =>
+                              act(() => api.disableMemory(m.id), "记忆已禁用，不再参与对话")
+                            }
+                          >
+                            禁用
+                          </button>
+                        </>
+                      )}
                       <button
                         className="btn-ghost !py-1 text-xs"
+                        title={
+                          m.scope === "session"
+                            ? "当前仅在来源会话可用，点击恢复为所有会话可用"
+                            : "当前所有会话可用，点击改为仅在来源会话使用"
+                        }
                         onClick={() =>
-                          act(() => api.disableMemory(m.id), "记忆已禁用，不再参与对话")
+                          act(
+                            () =>
+                              api.patchMemoryScope(
+                                m.id,
+                                m.scope === "session" ? "global" : "session",
+                              ),
+                            m.scope === "session"
+                              ? "已改为全局记忆：所有会话都可参考"
+                              : "已改为仅本会话：只在来源会话使用，不跨会话",
+                          )
                         }
                       >
-                        禁用
+                        {m.scope === "session" ? "改为全局" : "改为仅本会话"}
+                      </button>
+                      <button
+                        className="btn-danger !py-1 text-xs ml-auto"
+                        onClick={() => {
+                          if (window.confirm("删除这条记忆？此操作不可恢复。")) {
+                            act(() => api.deleteMemory(m.id), "记忆已删除");
+                          }
+                        }}
+                      >
+                        删除
                       </button>
                     </>
                   )}
-                  <button
-                    className="btn-ghost !py-1 text-xs"
-                    title={
-                      m.scope === "session"
-                        ? "当前仅在来源会话可用，点击恢复为所有会话可用"
-                        : "当前所有会话可用，点击改为仅在来源会话使用"
-                    }
-                    onClick={() =>
-                      act(
-                        () =>
-                          api.patchMemoryScope(
-                            m.id,
-                            m.scope === "session" ? "global" : "session",
-                          ),
-                        m.scope === "session"
-                          ? "已改为全局记忆：所有会话都可参考"
-                          : "已改为仅本会话：只在来源会话使用，不跨会话",
-                      )
-                    }
-                  >
-                    {m.scope === "session" ? "改为全局" : "改为仅本会话"}
-                  </button>
-                  <button
-                    className="btn-danger !py-1 text-xs ml-auto"
-                    onClick={() => {
-                      if (window.confirm("删除这条记忆？此操作不可恢复。")) {
-                        act(() => api.deleteMemory(m.id), "记忆已删除");
-                      }
-                    }}
-                  >
-                    删除
-                  </button>
                 </div>
               </div>
             ))}
@@ -314,7 +368,9 @@ export default function MemoryPage({
 
         <div className="text-[11px] text-slate-600 leading-relaxed px-1 pb-4">
           说明：「待确认」的记忆不会参与对话；只有你确认采纳后，AI 才会在聊天中参考它们。
-          敏感内容（健康、财务、身份等）默认需要你逐条确认。
+          敏感内容（健康、财务、身份等）与边界规则始终需要你逐条确认。
+          14 天未确认的候选会自动转入「已过期」——在「已过期」视图可恢复（重新计 14 天）
+          或彻底删除，不会静默消失。
           作用域：「全局」记忆在所有会话中都可被参考；「仅本会话」记忆只在抽取它的会话里使用，
           不会出现在其他会话（含 QQ 群聊/私聊）中。
         </div>

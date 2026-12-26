@@ -124,13 +124,24 @@ class MemoryService:
             sensitive = c.get("sensitivity") == "sensitive"
             mtype = c.get("type") if c.get("type") in MEMORY_TYPES else "fact"
 
+            # 内容级二次兜底（v0.4.1 承诺闭环）：不信任上游（尤其模型路）
+            # 的类型/敏感标签，对候选自身文本（内容+原话+引用）用规则路
+            # 重扫一遍——敏感关键词或边界句式（不要再提/别问/不想聊）命中
+            # 即强制人工确认，「自动确认」开关无效。
+            blob = f"{content} {detail} {quote}".strip()
+            sens_rescan = core_rules.detect_sensitive(blob)
+            bnd_rescan = core_rules.detect_boundary(blob)
+            if sens_rescan:
+                sensitive = True
+
             # 生效判定（设计书 §5.3-3/5 + 审查意见 #1）：
-            # 硬门槛——敏感内容、边界类**永远**需人工确认（「自动确认」
-            # 开关不豁免），防止健康/财务/身份等敏感信息被静默写入；
-            # 软门槛——低置信度、模型抽取的记忆默认进候选，开启
-            # 「自动确认新记忆」时直接生效（用户自担抽取误差）。
+            # 硬门槛——敏感内容（含重扫命中）、边界类**永远**需人工确认
+            # （「自动确认」开关不豁免），防止健康/财务/身份等敏感信息
+            # 被静默写入；软门槛——低置信度、模型抽取的记忆默认进候选，
+            # 开启「自动确认新记忆」时直接生效（用户自担抽取误差）。
             auto_confirm = bool(self._settings.get("memory_auto_confirm", False))
-            hard_gate = sensitive or mtype == "boundary"
+            hard_gate = (sensitive or mtype == "boundary"
+                         or bool(bnd_rescan))
             soft_gate = conf < 0.85 or c.get("source") == "llm"
             requires_confirmation = hard_gate or (soft_gate and not auto_confirm)
             status = "candidate" if requires_confirmation else "confirmed"
@@ -297,21 +308,32 @@ class MemoryService:
                 f"（{len(vec)}）不一致，正在自动重建索引")
             self._enqueue_backfill()
             return literal[:k]
-        # 过采样再过滤（审查意见 #7）：KNN 是全局索引，直接取 top_k 会被
-        # 其他会话的「仅本会话」记忆挤占名额；改取 3×top_k，先按距离阈值
-        # 与当前可见性（状态/作用域/过期）过滤，再截取 top_k 参与融合
+        # 自适应过采样（审查意见 #7 + v0.4.1）：KNN 是全局索引，直接取
+        # top_k 会被其他会话的「仅本会话」记忆挤占名额。先取 3×top_k，
+        # 按距离阈值与当前可见性（状态/作用域/过期）过滤；可见结果不足
+        # top_k 时倍增重取（6×、10× 封顶），极端「仅本会话」占比下
+        # 全局记忆仍能召回。
         knn: list[dict] = []
-        for mid, d in self._vectors.knn(vec, config.vector_top_k * 3):
-            if d > config.vector_max_distance:
-                continue
-            m = self._store.get(mid)
-            if not self._visible_in(m, session_id):
-                continue
-            knn.append(m)
+        for mult in (3, 6, 10):
+            knn = []
+            for mid, d in self._vectors.knn(vec, config.vector_top_k * mult):
+                if d > config.vector_max_distance:
+                    continue
+                m = self._store.get(mid)
+                if not self._visible_in(m, session_id):
+                    continue
+                knn.append(m)
+                if len(knn) >= config.vector_top_k:
+                    break
             if len(knn) >= config.vector_top_k:
                 break
         if not knn:
             return literal[:k]
+        # 融合前对齐两路基数：字面路非空且 KNN 路更宽时，把 KNN 截到
+        # 字面路长度，避免单凭候选数量优势主导 RRF 融合权重
+        # （字面路为空时不对齐——语义路单独召回正是混合检索的价值）
+        if literal and len(knn) > len(literal):
+            knn = knn[:len(literal)]
 
         # RRF 融合：score(m) = Σ 1/(rrf_k + rank)，两路排名各自累加
         rrf: dict[str, float] = {}
@@ -366,16 +388,17 @@ class MemoryService:
         # 前缀包含加成（用户消息开头往往是关键词）
         if len(query) >= 4 and query[:4] in text:
             overlap += 0.3
-        # 时间衰减：按类型取半衰期（审查意见 #3）——情绪/事件 30 天正常
-        # 衰减，事实/偏好/边界/关系 365 天极慢衰减（稳定事实不掉排名）
+        # 时间衰减：边界类**永不衰减**（v0.4.1：边界是用户的明确指令，
+        # 「不要再提 X」不因时间流逝而失效或掉出检索排名）；情绪/事件
+        # 30 天半衰正常衰减；事实/偏好/关系 365 天极慢衰减（审查意见 #3）
         created = memory.get("created_at", "")
+        mtype = memory.get("type", "")
         recency = 1.0
-        if created:
+        if created and mtype != "boundary":
             try:
                 days = (datetime.now()
                         - datetime.fromisoformat(created)).days
-                halflife = _HALFLIFE_DAYS.get(
-                    memory.get("type", ""), _HALFLIFE_DEFAULT)
+                halflife = _HALFLIFE_DAYS.get(mtype, _HALFLIFE_DEFAULT)
                 recency = math.exp(-days / halflife)
             except ValueError:
                 pass
@@ -466,6 +489,43 @@ class MemoryService:
             if self._relations is not None:
                 self._relations.delete_for(memory_id)
         return ok
+
+    def restore_expired(self, memory_id: str) -> dict | None:
+        """恢复过期候选（v0.4.1 候选可查可恢复）：回到待确认并重计 14 天。
+
+        仅对「过期的候选」（requires_confirmation）生效；已过期待确认
+        时限的记忆不应静默消失，用户可在记忆页「已过期」视图找回。
+        """
+        m = self._store.get(memory_id)
+        if not m or m["status"] != "expired" \
+                or not m.get("requires_confirmation"):
+            return None
+        expires = _iso(_now() + timedelta(days=_CANDIDATE_TTL_DAYS))
+        self._store.update(memory_id, status="candidate", expires_at=expires)
+        self._audit.add("memory.restored", object_type="memory",
+                        object_id=memory_id,
+                        detail={"content": m.get("content", "")[:80]})
+        return self._store.get(memory_id)
+
+    def purge(self, memory_id: str) -> bool:
+        """物理删除过期记忆（v0.4.1「永久删除」：硬删行，非软删除）。
+
+        仅允许对已过期记忆操作（过期前仍可走确认/禁用/删除常规通道）；
+        同步清理向量索引与图谱关系边，审计留痕。
+        """
+        m = self._store.get(memory_id)
+        if not m or m["status"] != "expired":
+            return False
+        if not self._store.purge(memory_id):
+            return False
+        self._audit.add("memory.purged", object_type="memory",
+                        object_id=memory_id,
+                        detail={"content": m.get("content", "")[:80]})
+        if self._vectors is not None:
+            self._vectors.delete([memory_id])
+        if self._relations is not None:
+            self._relations.delete_for(memory_id)
+        return True
 
     def delete_session_scoped(self, session_id: str) -> list[dict]:
         """级联清理：软删除某会话名下全部「仅本会话」记忆（全局记忆保留）。

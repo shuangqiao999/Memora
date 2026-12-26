@@ -159,6 +159,13 @@ class MemoryStore:
         """软删除（保留审计追溯；检索层永不返回）。"""
         return self.update(memory_id, status="deleted")
 
+    def purge(self, memory_id: str) -> bool:
+        """物理删除（硬删行；仅记忆服务对过期记忆调用，v0.4.1）。"""
+        with self._conn as conn:
+            cur = conn.execute("DELETE FROM memories WHERE id = ?",
+                               (memory_id,))
+            return cur.rowcount > 0
+
     def session_scoped(self, session_id: str) -> list[dict]:
         """某会话名下全部未删除的「仅本会话」记忆（删除会话时级联清理用）。
 

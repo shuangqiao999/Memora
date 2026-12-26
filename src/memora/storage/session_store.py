@@ -102,6 +102,19 @@ class SessionStore:
                 "UPDATE sessions SET extract_upto = ? WHERE id = ?",
                 (int(rowid), session_id))
 
+    def advance_all_extract_upto(self) -> int:
+        """全部会话位点推进到各自当前最后一条消息（v0.4.1）。
+
+        「不记忆模式」全局关闭期间产生的消息视为不可抽取——重新开启
+        记忆后不补抽；返回受影响的会话数。
+        """
+        with self._conn as conn:
+            cur = conn.execute(
+                "UPDATE sessions SET extract_upto = ("
+                "  SELECT COALESCE(MAX(id), 0) FROM messages "
+                "  WHERE messages.session_id = sessions.id)")
+            return cur.rowcount
+
     def get_summary(self, session_id: str) -> str:
         row = self._conn.execute(
             "SELECT summary_enc, summary_upto FROM sessions WHERE id = ?",

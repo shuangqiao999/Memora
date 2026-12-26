@@ -91,6 +91,10 @@ export const api = {
     req<{ memory: MemoryItem }>(`/memories/${id}/disable`, { method: "POST" }),
   deleteMemory: (id: string) =>
     req<{ ok: boolean }>(`/memories/${id}`, { method: "DELETE" }),
+  restoreMemory: (id: string) =>
+    req<{ memory: MemoryItem }>(`/memories/${id}/restore`, { method: "POST" }),
+  purgeMemory: (id: string) =>
+    req<{ ok: boolean }>(`/memories/${id}/purge`, { method: "POST" }),
 
   // 人格
   getPersona: () => req<PersonaProfile>("/persona"),

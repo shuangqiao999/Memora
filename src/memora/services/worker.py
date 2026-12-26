@@ -73,10 +73,16 @@ async def _handle_extract(svc, payload: dict) -> None:
     session_id = payload.get("session_id", "")
     if not session_id:
         return
+    session = svc.sessions.get_session(session_id) or {}
+    # v0.4.1 承诺闭环双保险：会话当前处于无痕状态、或全局记忆已关闭时，
+    # 即使任务在切换前已入队也不抽取（位点锁定在切换时已兜底，此处
+    # 防御队列时序竞争）。位点不推进，切回后只抽切换后的新消息。
+    if session.get("memory_disabled") or \
+            not svc.settings.get("memory_enabled", True):
+        return
     # 增量抽取（审查意见 #2）：只取会话上次抽取位点之后的新消息，
     # 杜绝滑动窗口对同一批对话的重复抽取与语义重复膨胀。
     # 抽取失败时位点不推进（任务标记失败），下轮任务自动补上。
-    session = svc.sessions.get_session(session_id) or {}
     after = int(session.get("extract_upto") or 0)
     messages = svc.sessions.get_messages(
         session_id, limit=config.extraction_transcript_limit * 2,

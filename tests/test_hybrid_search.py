@@ -124,6 +124,42 @@ async def test_knn_oversamples_before_scope_filter(svc, monkeypatch):
     assert not any(i.startswith("b") for i in ids)  # B 的会话记忆不串扰
 
 
+async def test_knn_adaptive_oversample_extreme_scope_ratio(svc, monkeypatch):
+    """v0.4.1 KNN 自适应过采样：「仅本会话」记忆挤占最近邻且超出 3×top_k
+    时，倍增过采样（6×、10× 封顶）仍能召回全局记忆；旧固定 3× 逻辑在
+    此极端占比下会整体降级、全局记忆漏召。"""
+    import math
+
+    from memora.config import config
+    monkeypatch.setattr(config, "vector_top_k", 4)
+
+    fake = FakeEmbedder()
+    # 20 条 B 会话「仅本会话」记忆占据最近邻（角度 0.01~0.20 rad），
+    # 3×top_k=12 的全被作用域过滤；全局记忆在 21/22 位（6×=24 才够到）
+    for i in range(20):
+        th = 0.01 * (i + 1)
+        fake.vectors[f"B会话的猫话题{i}"] = [math.cos(th), math.sin(th), 0, 0, 0]
+    fake.vectors["全局猫记忆甲"] = [math.cos(0.30), math.sin(0.30), 0, 0, 0]
+    fake.vectors["全局猫记忆乙"] = [math.cos(0.31), math.sin(0.31), 0, 0, 0]
+    for i in range(20):
+        svc.memories.insert({"id": f"b{i}", "type": "fact",
+                             "content": f"B会话的猫话题{i}", "confidence": 0.9,
+                             "status": "confirmed", "scope": "session",
+                             "session_id": "B"})
+    svc.memories.insert({"id": "a1", "type": "fact", "content": "全局猫记忆甲",
+                         "confidence": 0.9, "status": "confirmed"})
+    svc.memories.insert({"id": "a2", "type": "fact", "content": "全局猫记忆乙",
+                         "confidence": 0.9, "status": "confirmed"})
+    _attach(svc, fake)
+    await svc.memory_service.embed_backfill()
+    assert svc.vectors.count() == 22
+
+    res = await svc.memory_service.search_hybrid(QUERY, session_id="A")
+    ids = [m["id"] for m in res]
+    assert "a1" in ids and "a2" in ids        # 全局记忆经倍增过采样被召回
+    assert not any(i.startswith("b") for i in ids)  # B 会话记忆不串扰
+
+
 async def test_backfill_idempotent_and_orphan_pruned(svc):
     _confirmed(svc, "cat", CAT)
     _confirmed(svc, "city", CITY)

@@ -301,6 +301,25 @@ async def disable_memory(memory_id: str, request: Request):
     return {"memory": m}
 
 
+@router.post("/memories/{memory_id}/restore")
+async def restore_memory(memory_id: str, request: Request):
+    """恢复过期候选（v0.4.1）：回到待确认并重计 14 天有效期。"""
+    svc = _svc(request)
+    m = svc.memory_service.restore_expired(memory_id)
+    if not m:
+        raise HTTPException(404, "过期候选不存在或不可恢复")
+    return {"memory": m}
+
+
+@router.post("/memories/{memory_id}/purge")
+async def purge_memory(memory_id: str, request: Request):
+    """永久删除过期记忆（v0.4.1）：物理删行，非软删除。"""
+    svc = _svc(request)
+    if not svc.memory_service.purge(memory_id):
+        raise HTTPException(404, "过期记忆不存在")
+    return {"ok": True}
+
+
 # ── 人格（设计书 §10.3）──
 
 @router.get("/persona")
@@ -387,6 +406,9 @@ async def get_settings(request: Request):
 async def patch_settings(req: SettingsPatchRequest, request: Request):
     svc = _svc(request)
     changed = []
+    # 记忆开关旧值（v0.4.1：关闭期间产生的消息不补抽——重开时锁定全体
+    # 会话的抽取位点，与无痕会话切换同一承诺）
+    old_memory_enabled = bool(svc.settings.get("memory_enabled", True))
     for key, value in req.settings.items():
         if key not in _SETTINGS_KEYS:
             continue
@@ -396,6 +418,14 @@ async def patch_settings(req: SettingsPatchRequest, request: Request):
             raise HTTPException(400, f"设置项 {key} 类型不正确")
         svc.settings.set(key, value)
         changed.append(key)
+    if "memory_enabled" in changed and \
+            not old_memory_enabled and svc.settings.get("memory_enabled", True):
+        try:
+            n = svc.sessions.advance_all_extract_upto()
+            logger.info("记忆重新开启：锁定 %d 个会话的抽取位点"
+                        "（不记忆期间的消息不补抽）", n)
+        except Exception:
+            logger.exception("记忆重开位点锁定失败")
     if changed:
         svc.audit.add("settings.updated", object_type="settings",
                       object_id="local", detail={"changed": changed})

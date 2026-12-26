@@ -27,9 +27,16 @@ _LIVE_RE = re.compile(r"我住(?:在|于)?([^，。！？\n；;]{2,20}?)(?:的|�
 _WORK_RE = re.compile(r"我在([^，。！？\n；;]{2,20}?)(?:工作|上班|任职|读(?:书|大学)|上学)")
 
 _FORBIDDEN_RE = re.compile(
-    r"(?:不要|别再|别|不想|不许)(?:再)?(?:提|说|聊|讨论)([^，。！？\n；;]{1,16})")
+    r"(?:不要|别再|别|不想|不许|不准)(?:再)?(?:提|说|聊|讨论|讲|问|打听)"
+    r"([^，。！？\n；;]{1,16})")
 _NO_MEMORY_RE = re.compile(
     r"(?:不要|别)(?:把)?(?:这个|这些|这件事)?(?:记|记住|存)(?:下来|着)?")
+
+# 边界句式扫描（v0.4.1 内容级二次兜底）：不依赖抽取路的类型标签，
+# 对候选自身文本重扫——命中即强制人工确认（「自动确认」开关无效）。
+# 动词面比抽取路更宽（含「别问/不想聊」等口语指令），话题部分可空。
+_BOUNDARY_SCAN_RE = re.compile(
+    r"(?:不要|别再|不许|不准|不想|别)(?:再)?(?:提|说|聊|讨论|讲|问|打听)")
 
 _AGE_RE = re.compile(r"我今年\s*(\d{1,2})\s*岁")
 _MINOR_KEYWORDS = ["我是小学生", "我是初中生", "我是未成年人", "我未满十八",
@@ -131,6 +138,17 @@ def detect_sensitive(text: str) -> list[str]:
         if any(w in (text or "") for w in words):
             hits.append(topic)
     return hits
+
+
+def detect_boundary(text: str) -> list[str]:
+    """返回命中的边界句式片段（v0.4.1 内容级二次兜底）。
+
+    覆盖「不要再提/别问/不想聊/不许说/不准打听」等用户明确指令；
+    与 detect_sensitive 配合，在记忆入库前对候选自身文本重扫，
+    命中即强制 candidate——不信任上游（尤其模型路）的类型与敏感标签。
+    """
+    text = text or ""
+    return sorted({m.group(0) for m in _BOUNDARY_SCAN_RE.finditer(text)})
 
 
 def detect_minor(text: str) -> bool:

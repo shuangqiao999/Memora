@@ -54,13 +54,21 @@ class SessionService:
         return s
 
     def set_memory_disabled(self, session_id: str, disabled: bool) -> bool:
-        """切换无痕会话（不读不写长期记忆）。返回会话是否存在。"""
+        """切换无痕会话（不读不写长期记忆）。返回会话是否存在。
+
+        v0.4.1 承诺闭环：切换时无条件把抽取位点推进到当前最后一条
+        消息——无痕期间的消息被标记为「不可抽取」，切回普通模式后
+        不会补抽（含切换前已入队的待处理抽取任务）。
+        """
         if not self._store.get_session(session_id):
             return False
         self._store.set_memory_disabled(session_id, disabled)
+        rowid = self._store.last_message_rowid(session_id)
+        self._store.set_extract_upto(session_id, rowid)
         self._audit.add("session.memory_toggled", object_type="session",
                         object_id=session_id,
-                        detail={"memory_disabled": bool(disabled)})
+                        detail={"memory_disabled": bool(disabled),
+                                "extract_upto_locked": rowid})
         return True
 
     def delete(self, session_id: str) -> bool:
