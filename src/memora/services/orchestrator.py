@@ -125,15 +125,18 @@ class Orchestrator:
                                 "message": "这是无痕会话：本轮不读取、也不写入长期记忆。"}}
             else:
                 try:
+                    # explain=True（v0.6.0 检索解释）：每条附召回路径说明，
+                    # 随 memories 事件下发供前端「检索解释面板」展示
                     injected = await svc.memory_service.search_hybrid(
-                        message, session_id=session_id)
+                        message, session_id=session_id, explain=True)
                 except Exception:
                     logger.exception("记忆检索失败（本轮跳过记忆注入）")
         if injected:
             yield {"event": "memories",
                    "data": {"count": len(injected),
                             "items": [{"id": m["id"], "type": m["type"],
-                                       "content": m["content"]}
+                                       "content": m["content"],
+                                       "reason": m.get("_retrieval") or {}}
                                       for m in injected]}}
 
         # ── 5/6. 人格编译 + Prompt 组装（设计书 §7.4 顺序）──

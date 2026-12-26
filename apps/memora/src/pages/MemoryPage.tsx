@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { MemoryItem, MemoryStats, MemoryType, PrivacySettings } from "../types";
 import { Badge, EmptyState, SectionTitle, Toggle, formatTime } from "../components";
@@ -38,6 +38,20 @@ function daysUntil(expiresAt?: string): number | null {
   return Math.ceil((t - Date.now()) / 86400000);
 }
 
+// 临期优先排序（v0.6.0 候选分层运营）：带有效期的候选按到期时间升序
+// （越临近过期越靠前），其余按创建时间倒序沉底
+function byExpiring(a: MemoryItem, b: MemoryItem): number {
+  const ac = a.status === "candidate" && !!a.expires_at;
+  const bc = b.status === "candidate" && !!b.expires_at;
+  if (ac && bc) {
+    return a.expires_at! < b.expires_at! ? -1
+      : a.expires_at! > b.expires_at! ? 1 : 0;
+  }
+  if (ac) return -1;
+  if (bc) return 1;
+  return (b.created_at || "").localeCompare(a.created_at || "");
+}
+
 export default function MemoryPage({
   settings, onSettingsChange, onMemoryChange, showToast,
 }: Props) {
@@ -50,6 +64,10 @@ export default function MemoryPage({
   const [editingId, setEditingId] = useState<string>("");
   const [editText, setEditText] = useState("");
   const [loading, setLoading] = useState(true);
+  // 候选分层运营（v0.6.0）：临期优先排序 + 批量管理
+  const [sortMode, setSortMode] = useState<"recent" | "expiring">("recent");
+  const [bulkMode, setBulkMode] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
   // 冲突裁决对话框（v0.5.0）：当前裁决的记忆 + 合并文本
   const [conflictFor, setConflictFor] = useState<MemoryItem | null>(null);
   const [mergeText, setMergeText] = useState("");
@@ -102,6 +120,34 @@ export default function MemoryPage({
     } catch (e) {
       showToast("err", (e as Error).message);
     }
+  };
+
+  // ── 候选分层运营（v0.6.0）：临期排序视图 + 批量确认/删除 ──
+
+  const visible = useMemo(() => {
+    if (sortMode !== "expiring") return memories;
+    return [...memories].sort(byExpiring);
+  }, [memories, sortMode]);
+
+  const toggleSelect = (id: string) =>
+    setSelected((prev) => prev.includes(id)
+      ? prev.filter((x) => x !== id) : [...prev, id]);
+
+  const bulkAct = async (action: "confirm" | "delete") => {
+    if (!selected.length) return;
+    const ids = [...selected];
+    const results = await Promise.allSettled(ids.map((id) =>
+      action === "confirm" ? api.confirmMemory(id) : api.deleteMemory(id)));
+    const ok = results.filter((r) => r.status === "fulfilled").length;
+    const fail = ids.length - ok;
+    const label = action === "confirm" ? "确认" : "删除";
+    showToast(fail ? "err" : "ok",
+      fail ? `批量${label}：成功 ${ok} 条，失败 ${fail} 条`
+        : `已${label} ${ok} 条记忆`);
+    setSelected([]);
+    setBulkMode(false);
+    load();
+    onMemoryChange();
   };
 
   const startEdit = (m: MemoryItem) => {
@@ -161,6 +207,17 @@ export default function MemoryPage({
             <Badge color="slate">已禁用 {stats.by_status?.disabled ?? 0}</Badge>
             <Badge color="rose">已过期 {stats.by_status?.expired ?? 0}</Badge>
           </div>
+          {/* 作用域/来源统计（v0.6.0）：治理视图——多少记忆跨会话生效、
+              多少是规则路自动记住的（未删除记忆口径） */}
+          <div className="flex flex-wrap items-center gap-2 text-xs mt-2">
+            <span className="text-slate-500">作用域</span>
+            <Badge color="slate">全局 {stats.by_scope?.global ?? 0}</Badge>
+            <Badge color="violet">仅本会话 {stats.by_scope?.session ?? 0}</Badge>
+            <span className="text-slate-700">·</span>
+            <span className="text-slate-500">来源</span>
+            <Badge color="sky">规则 {stats.by_source?.rule ?? 0}</Badge>
+            <Badge color="emerald">模型 {stats.by_source?.llm ?? 0}</Badge>
+          </div>
           {!memoryEnabled && (
             <div className="mt-3 text-xs text-amber-400/80 bg-amber-950/30 border border-amber-900/50 rounded-lg px-3 py-2">
               不记忆模式已开启：新对话不会抽取记忆，已有记忆也不会参与对话。
@@ -174,7 +231,7 @@ export default function MemoryPage({
             {FILTERS.map((f) => (
               <button
                 key={f.key}
-                onClick={() => setFilter(f.key)}
+                onClick={() => { setFilter(f.key); setSelected([]); }}
                 className={`px-3 py-1 rounded-md text-xs cursor-pointer transition-colors ${
                   filter === f.key
                     ? "bg-amber-900/40 text-amber-300"
@@ -201,6 +258,20 @@ export default function MemoryPage({
             placeholder="🔍 搜索记忆内容或原话…"
             className="input !w-52 !py-1 text-xs"
           />
+          <button
+            onClick={() => setSortMode((s) => (s === "expiring" ? "recent" : "expiring"))}
+            className={`btn-ghost !py-1 text-xs ${sortMode === "expiring" ? "!text-amber-300" : ""}`}
+            title="按候选有效期排序：越临近过期越靠前（分层运营）"
+          >
+            {sortMode === "expiring" ? "⏰ 临期优先" : "临期优先"}
+          </button>
+          <button
+            onClick={() => { setBulkMode((v) => !v); setSelected([]); }}
+            className={`btn-ghost !py-1 text-xs ${bulkMode ? "!text-amber-300" : ""}`}
+            title="批量确认/删除候选记忆"
+          >
+            {bulkMode ? "退出批量" : "批量管理"}
+          </button>
           <button onClick={load} className="btn-ghost !py-1 text-xs ml-auto">
             刷新
           </button>
@@ -225,9 +296,18 @@ export default function MemoryPage({
           />
         ) : (
           <div className="space-y-2.5">
-            {memories.map((m) => (
+            {visible.map((m) => (
               <div key={m.id} className="card !p-3.5">
                 <div className="flex items-start gap-2">
+                  {bulkMode && (
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(m.id)}
+                      onChange={() => toggleSelect(m.id)}
+                      className="mt-0.5 accent-amber-500 cursor-pointer shrink-0"
+                      aria-label="选择此条记忆"
+                    />
+                  )}
                   <Badge color={TYPE_COLOR[m.type] || "slate"}>
                     {TYPE_LABEL[m.type] || m.type}
                   </Badge>
@@ -243,6 +323,19 @@ export default function MemoryPage({
                   {m.status === "confirmed" && m.source === "rule" && (
                     <span title="这条记忆由 AI 按规则自动记住，未经你逐条确认；不想要可直接点「删除」撤销">
                       <Badge color="sky">自动记住</Badge>
+                    </span>
+                  )}
+                  {/* 候选分层（v0.6.0）：临期红标 + 高置信推荐标 */}
+                  {m.status === "candidate" && (() => {
+                    const d = daysUntil(m.expires_at);
+                    return d !== null && d <= 3
+                      ? <Badge color="rose">即将过期</Badge> : null;
+                  })()}
+                  {m.status === "candidate" && (m.confidence ?? 0) >= 0.85
+                    && m.sensitivity !== "sensitive"
+                    && !(m.conflict_with?.length) && (
+                    <span title="高置信候选：AI 较有把握，建议采纳">
+                      <Badge color="emerald">建议采纳</Badge>
                     </span>
                   )}
                   {m.status !== "confirmed" && (
@@ -424,12 +517,39 @@ export default function MemoryPage({
           敏感内容（健康、财务、身份等）与边界规则始终需要你逐条确认。
           与已有记忆矛盾的新记忆会标为「冲突待裁决」，由你选择 合并/覆盖/并存。
           带「自动记住」标记的是 AI 按规则自动记下的，未经你逐条确认，可随时删除撤销。
+          分层运营：「临期优先」排序把快到期的候选排在最前，「批量管理」可勾选后
+          批量确认或删除；「建议采纳」表示 AI 较有把握的高置信候选。
           14 天未确认的候选会自动转入「已过期」——在「已过期」视图可恢复（重新计 14 天）
           或彻底删除，不会静默消失。
           作用域：「全局」记忆在所有会话中都可被参考；「仅本会话」记忆只在抽取它的会话里使用，
           不会出现在其他会话（含 QQ 群聊/私聊）中。
         </div>
       </div>
+
+      {/* 批量管理浮动栏（v0.6.0 候选分层运营） */}
+      {bulkMode && selected.length > 0 && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 card !py-2 !px-4 flex items-center gap-2 shadow-2xl">
+          <span className="text-xs text-slate-300">已选 {selected.length} 条</span>
+          <button
+            className="btn-primary !py-1 text-xs"
+            onClick={() => bulkAct("confirm")}
+          >
+            批量确认
+          </button>
+          <button
+            className="btn-danger !py-1 text-xs"
+            onClick={() => bulkAct("delete")}
+          >
+            批量删除
+          </button>
+          <button
+            className="btn-ghost !py-1 text-xs"
+            onClick={() => { setBulkMode(false); setSelected([]); }}
+          >
+            取消
+          </button>
+        </div>
+      )}
 
       {/* 冲突裁决对话框（v0.5.0） */}
       {conflictFor && (

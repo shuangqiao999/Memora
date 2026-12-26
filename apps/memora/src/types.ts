@@ -211,6 +211,22 @@ export interface SafetyResources {
 export interface MemoryStats {
   total: number;
   by_status: Record<string, number>;
+  // 作用域/来源分布（v0.6.0，未删除记忆口径）：global/session 与 rule/llm/legacy
+  by_scope?: Record<string, number>;
+  by_source?: Record<string, number>;
+}
+
+// 聊天轮引用的记忆（v0.6.0 检索解释面板）：reason 附召回路径说明
+export interface ChatMemoryRef {
+  id: string;
+  type: string;
+  content: string;
+  reason?: {
+    path?: "literal" | "semantic" | "both";
+    literal_rank?: number | null;
+    semantic_rank?: number | null;
+    rrf?: number | null;
+  };
 }
 
 // ── 记忆图谱（参照 openakita：节点=记忆卡片，边=相似度/LLM 关系双轨）──
@@ -259,8 +275,21 @@ export interface Stats {
   memories: MemoryStats;
   audit_count: number;
   jobs_pending: number;
+  jobs_dead: number;
   llm_configured: boolean;
   settings: PrivacySettings;
+}
+
+// 后台任务死信（v0.6.0）：重试超限挂起的 outbox 任务
+export interface DeadJob {
+  id: string;
+  kind: string;
+  status: string;
+  error: string;
+  attempts: number;
+  created_at: string;
+  updated_at: string;
+  payload?: Record<string, unknown>;
 }
 
 // 自动亲密度（LLM 按最近聊天内容评估，-100~+100；只读，不可手动修改）

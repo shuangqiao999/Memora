@@ -2,6 +2,10 @@
 
 记忆抽取、会话摘要、人格评估均为异步任务，避免阻塞聊天主流程；
 进程重启后未完成任务可恢复（status=pending/running 重新入队）。
+
+死信机制（v0.6.0）：任务失败不再直接终态——fail() 计数重试，
+未超限回到 pending 等待下轮调度（LLM 超时等瞬时故障自愈）；
+超限转 dead（死信）挂起，经 API 人工重试或丢弃，错误文本脱敏后落库。
 """
 from __future__ import annotations
 
@@ -9,6 +13,8 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime
+
+from ..core.logmask import mask
 
 
 def _now() -> str:
@@ -64,11 +70,60 @@ class JobStore:
                 "UPDATE jobs SET status = 'done', updated_at = ? WHERE id = ?",
                 (_now(), job_id))
 
-    def mark_failed(self, job_id: str, error: str) -> None:
+    def fail(self, job_id: str, error: str, max_attempts: int = 3) -> str:
+        """标记失败并计数（v0.6.0 有界重试 + 死信）。
+
+        重试未超限 → 状态回 pending 等待下轮调度（瞬时故障自愈）；
+        超限 → 转 dead（死信）挂起待人工处理。返回新状态
+        （'pending' / 'dead'）。错误文本经 logmask 脱敏后落库
+        （异常串可能回显请求内容，与日志脱敏同一原则）。
+        """
         with self._conn as conn:
+            row = conn.execute(
+                "SELECT attempts FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            attempts = (int(row["attempts"]) if row else 0) + 1
+            status = "dead" if attempts >= max_attempts else "pending"
             conn.execute(
-                "UPDATE jobs SET status = 'failed', error = ?, updated_at = ? "
-                "WHERE id = ?", (error[:300], _now(), job_id))
+                "UPDATE jobs SET status = ?, attempts = ?, error = ?, "
+                "updated_at = ? WHERE id = ?",
+                (status, attempts, mask(error[:300]), _now(), job_id))
+        return status
+
+    def dead_letters(self, limit: int = 50) -> list[dict]:
+        """死信任务列表（最近优先），payload 已解析。"""
+        rows = self._conn.execute(
+            "SELECT * FROM jobs WHERE status = 'dead' "
+            "ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["payload"] = json.loads(d.pop("payload_json") or "{}")
+            except Exception:
+                d["payload"] = {}
+            out.append(d)
+        return out
+
+    def dead_count(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM jobs WHERE status = 'dead'").fetchone()
+        return int(row["c"]) if row else 0
+
+    def retry_dead(self, job_id: str) -> bool:
+        """人工重试死信：重置为 pending 并清零计数。仅对 dead 状态生效。"""
+        with self._conn as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'pending', attempts = 0, "
+                "updated_at = ? WHERE id = ? AND status = 'dead'",
+                (_now(), job_id))
+            return cur.rowcount > 0
+
+    def discard_dead(self, job_id: str) -> bool:
+        """丢弃死信（物理删行）。仅对 dead 状态生效。"""
+        with self._conn as conn:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE id = ? AND status = 'dead'", (job_id,))
+            return cur.rowcount > 0
 
     def pending_count(self) -> int:
         row = self._conn.execute(

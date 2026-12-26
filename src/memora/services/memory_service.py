@@ -326,11 +326,17 @@ class MemoryService:
         return [m for _, m in scored[:k]]
 
     async def search_hybrid(self, query: str, limit: int | None = None,
-                            session_id: str = "") -> list[dict]:
+                            session_id: str = "",
+                            explain: bool = False) -> list[dict]:
         """混合检索：字面排名 + 语义 KNN 经 RRF 融合。
 
         自动降级（退回纯字面 search 结果）的场景：未配置 Embedding、
         sqlite-vec 不可用、查询向量化失败、KNN 无命中。
+
+        explain=True（v0.6.0 检索解释）：每条结果附 `_retrieval` 说明
+        （path = literal/semantic/both、两路排名、RRF 融合分），供
+        聊天页「检索解释面板」展示记忆被召回的原因；字段仅本机展示，
+        不参与提示词编译。
         """
         if not self._settings.get("memory_enabled", True):
             return []
@@ -338,20 +344,30 @@ class MemoryService:
         if not query:
             return []
         k = limit or config.memory_top_k
+
+        def _literal_only(items: list[dict]) -> list[dict]:
+            """降级路径（纯字面）结果附字面路解释。"""
+            if explain:
+                for rank, m in enumerate(items):
+                    m["_retrieval"] = {"path": "literal",
+                                       "literal_rank": rank + 1,
+                                       "semantic_rank": None, "rrf": None}
+            return items
+
         # 字面路取更宽的候选池参与融合（语义命中可补入字面未进榜的记忆）；
         # 两路都按 session_id 做作用域过滤（「仅本会话」记忆不跨会话）
         literal = self._ranked(query, max(k, config.memory_top_k * 2),
                                session_id)
         if not self._embeddings_ready():
-            return literal[:k]
+            return _literal_only(literal[:k])
         client = self._embeddings()
         if client is None:
-            return literal[:k]
+            return _literal_only(literal[:k])
         try:
             vec = (await client.embed([query]))[0]
         except Exception as e:  # noqa: BLE001 — 网络/服务故障一律降级
             logger.warning("查询向量化失败，本轮退回字面检索：%s", e)
-            return literal[:k]
+            return _literal_only(literal[:k])
         # 索引维度陈旧检测（如同名模型维度变化尚未回填）：
         # 记录警告并自动入队回填自愈，本轮降级字面检索
         idx_dim = self._vectors.dim()
@@ -360,7 +376,7 @@ class MemoryService:
                 f"索引维度（{idx_dim}）与当前 Embedding 模型"
                 f"（{len(vec)}）不一致，正在自动重建索引")
             self._enqueue_backfill()
-            return literal[:k]
+            return _literal_only(literal[:k])
         # 自适应过采样（审查意见 #7 + v0.4.1）：KNN 是全局索引，直接取
         # top_k 会被其他会话的「仅本会话」记忆挤占名额。先取 3×top_k，
         # 按距离阈值与当前可见性（状态/作用域/过期）过滤；可见结果不足
@@ -381,7 +397,7 @@ class MemoryService:
             if len(knn) >= config.vector_top_k:
                 break
         if not knn:
-            return literal[:k]
+            return _literal_only(literal[:k])
         # 融合前对齐两路基数：字面路非空且 KNN 路更宽时，把 KNN 截到
         # 字面路长度，避免单凭候选数量优势主导 RRF 融合权重
         # （字面路为空时不对齐——语义路单独召回正是混合检索的价值）
@@ -400,7 +416,20 @@ class MemoryService:
                 by_id[mid] = m
             rrf[mid] = rrf.get(mid, 0.0) + 1.0 / (config.rrf_k + rank + 1)
         ordered = sorted(rrf.items(), key=lambda x: -x[1])
-        return [by_id[mid] for mid, _ in ordered[:k]]
+        result = [by_id[mid] for mid, _ in ordered[:k]]
+        if explain:
+            # 检索解释（v0.6.0）：两路排名 → 召回路径标签 + RRF 融合分
+            lit_rank = {m["id"]: i + 1 for i, m in enumerate(literal)}
+            sem_rank = {m["id"]: i + 1 for i, m in enumerate(knn)}
+            for m in result:
+                mid = m["id"]
+                lr, sr = lit_rank.get(mid), sem_rank.get(mid)
+                m["_retrieval"] = {
+                    "path": ("both" if (lr and sr)
+                             else ("literal" if lr else "semantic")),
+                    "literal_rank": lr, "semantic_rank": sr,
+                    "rrf": round(rrf.get(mid, 0.0), 4)}
+        return result
 
     def _embeddings_ready(self) -> bool:
         return (self._vectors is not None and self._vectors.available

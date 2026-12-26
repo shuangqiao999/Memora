@@ -1,6 +1,7 @@
 // ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
 import type {
-  AuditEvent, ChatDoneEvent, ChatMetaEvent, EmbeddingConfig, IntimacyState,
+  AuditEvent, ChatDoneEvent, ChatMemoryRef, ChatMetaEvent, DeadJob,
+  EmbeddingConfig, IntimacyState,
   LLMConfig, MemoryItem, MemoryGraph, MemoryStats, PersonaProfile,
   PersonaSuggestion, PersonaVersion, PrivacySettings, ProviderDef, QQConfig,
   SafetyResources, SessionItem, MessageItem, Stats,
@@ -104,6 +105,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ action, merged_content: mergedContent }),
     }),
+
+  // 后台任务死信（v0.6.0）：重试超限的 outbox 任务人工处置
+  listDeadJobs: () =>
+    req<{ dead_letters: DeadJob[]; count: number }>("/jobs/dead"),
+  retryDeadJob: (id: string) =>
+    req<{ ok: boolean }>(`/jobs/${id}/retry`, { method: "POST" }),
+  discardDeadJob: (id: string) =>
+    req<{ ok: boolean }>(`/jobs/${id}`, { method: "DELETE" }),
 
   // 人格
   getPersona: () => req<PersonaProfile>("/persona"),
@@ -241,7 +250,7 @@ export const api = {
 export interface ChatStreamHandlers {
   onMeta?: (e: ChatMetaEvent) => void;
   onDelta?: (text: string) => void;
-  onMemories?: (e: { count: number }) => void;
+  onMemories?: (e: { count: number; items?: ChatMemoryRef[] }) => void;
   onSafety?: (e: { level: string; stage?: string; resources?: SafetyResources }) => void;
   onNotice?: (e: { code?: string; message: string }) => void;
   onReplace?: (e: { text: string }) => void;
@@ -281,7 +290,8 @@ export async function streamChat(
         handlers.onDelta?.(String(data.text ?? ""));
         break;
       case "memories":
-        handlers.onMemories?.(data as unknown as { count: number });
+        handlers.onMemories?.(
+          data as unknown as { count: number; items?: ChatMemoryRef[] });
         break;
       case "safety":
         handlers.onSafety?.(data as unknown as { level: string; resources?: SafetyResources });

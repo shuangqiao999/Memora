@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, streamChat } from "../api";
 import type {
-  IntimacyState, MessageItem, PersonaProfile, PrivacySettings,
+  ChatMemoryRef, IntimacyState, MessageItem, PersonaProfile, PrivacySettings,
   SafetyResources, SessionItem,
 } from "../types";
 import { EmptyState, formatTime } from "../components";
@@ -31,6 +31,20 @@ const TONE_OPTIONS = [
   { value: "concise", label: "简洁直接" },
 ];
 
+// 检索路径标签（v0.6.0 检索解释面板）：把召回原因翻成用户语言
+function retrievalPathLabel(reason?: ChatMemoryRef["reason"]): string {
+  if (!reason?.path) return "记忆命中";
+  if (reason.path === "both") return "双路融合（字面 + 语义）";
+  if (reason.path === "semantic") {
+    return reason.semantic_rank
+      ? `语义召回（第 ${reason.semantic_rank} 位，换种说法也能匹配）`
+      : "语义召回（换种说法也能匹配）";
+  }
+  return reason.literal_rank
+    ? `字面命中（相关度第 ${reason.literal_rank} 位）`
+    : "字面命中";
+}
+
 export default function ChatPage({
   settings, persona, navCollapsed, onPersonaChange, onSettingsChange, onMemoryChange, showToast,
 }: Props) {
@@ -41,6 +55,9 @@ export default function ChatPage({
   const [streaming, setStreaming] = useState(false);
   const [draft, setDraft] = useState("");
   const [memoryCount, setMemoryCount] = useState<number | null>(null);
+  // 检索解释面板（v0.6.0）：本轮参考的记忆明细 + 展开状态
+  const [memoryRefs, setMemoryRefs] = useState<ChatMemoryRef[]>([]);
+  const [showMemoryPanel, setShowMemoryPanel] = useState(false);
   const [crisis, setCrisis] = useState<SafetyResources | null>(null);
   const [notice, setNotice] = useState<string>("");
   const [intimacy, setIntimacy] = useState<IntimacyState | null>(null);
@@ -94,6 +111,8 @@ export default function ChatPage({
     setSessionId(id);
     setDraft("");
     setMemoryCount(null);
+    setMemoryRefs([]);
+    setShowMemoryPanel(false);
     setNotice("");
     try {
       const data = await api.getSession(id);
@@ -115,6 +134,8 @@ export default function ChatPage({
     setMessages([]);
     setDraft("");
     setMemoryCount(null);
+    setMemoryRefs([]);
+    setShowMemoryPanel(false);
     setNotice("");
     setCrisis(null);
     textareaRef.current?.focus();
@@ -161,6 +182,8 @@ export default function ChatPage({
     setStreaming(true);
     setDraft("");
     setMemoryCount(null);
+    setMemoryRefs([]);
+    setShowMemoryPanel(false);
     setNotice("");
     const now = new Date().toISOString();
     setMessages((prev) => [
@@ -175,7 +198,11 @@ export default function ChatPage({
             if (e.new_session || !sessionId) setSessionId(e.session_id);
           },
           onDelta: (t) => setDraft((d) => d + t),
-          onMemories: (e) => setMemoryCount(e.count),
+          onMemories: (e) => {
+            setMemoryCount(e.count);
+            setMemoryRefs(e.items ?? []);
+            setShowMemoryPanel(false);
+          },
           onSafety: (e) => {
             if (e.resources) setCrisis(e.resources);
           },
@@ -436,12 +463,33 @@ export default function ChatPage({
                   </div>
                 </div>
               )}
-              {/* 上一轮引用的记忆数量 */}
+              {/* 上一轮引用的记忆（v0.6.0：点击展开检索解释面板） */}
               {idx === messages.length - 1 && memoryCount !== null && memoryCount > 0 && m.role === "assistant" && (
-                <div className="flex justify-start ml-10 mt-1">
-                  <span className="text-[10px] text-slate-600">
+                <div className="ml-10 mt-1 space-y-1">
+                  <button
+                    className="text-[10px] text-slate-600 hover:text-slate-400 cursor-pointer transition-colors"
+                    title={memoryRefs.length ? "点击查看每条记忆的召回原因" : undefined}
+                    onClick={() =>
+                      memoryRefs.length && setShowMemoryPanel((v) => !v)}
+                  >
                     🧠 本轮参考了 {memoryCount} 条记忆
-                  </span>
+                    {memoryRefs.length > 0 && (showMemoryPanel ? " ▾" : " ▸")}
+                  </button>
+                  {showMemoryPanel && memoryRefs.length > 0 && (
+                    <div className="max-w-[75%] bg-slate-900/70 border border-slate-800 rounded-lg px-3 py-2 space-y-1.5">
+                      <div className="text-[10px] text-slate-500">
+                        检索解释：以下记忆被本轮参考的原因（仅本机展示）
+                      </div>
+                      {memoryRefs.map((r) => (
+                        <div key={r.id} className="text-[11px] leading-relaxed">
+                          <span className="text-amber-500/80">
+                            {retrievalPathLabel(r.reason)}
+                          </span>
+                          <span className="text-slate-400"> · {r.content}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

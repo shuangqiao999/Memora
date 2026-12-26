@@ -738,3 +738,29 @@ def test_export_contains_plaintext_notice(svc):
     """v0.5.0：导出数据开头携带明文警示声明（privacy_notice）。"""
     data = svc.export_all()
     assert "明文" in data.get("privacy_notice", "")
+
+
+def test_stats_include_scope_and_source(svc):
+    """v0.6.0 作用域/来源统计：未删除记忆的分布（治理视图口径），
+    已删除记忆不计入。"""
+    svc.memories.insert({"id": "g1", "type": "fact", "content": "用户喜欢喝奶茶",
+                         "confidence": 0.9, "status": "confirmed",
+                         "scope": "global", "source": "rule"})
+    svc.memories.insert({"id": "s1", "type": "fact", "content": "用户住在杭州",
+                         "confidence": 0.9, "status": "candidate",
+                         "requires_confirmation": True,
+                         "scope": "session", "source": "llm"})
+    svc.memories.insert({"id": "d1", "type": "fact", "content": "用户喜欢喝咖啡",
+                         "confidence": 0.9, "status": "confirmed",
+                         "scope": "global", "source": "rule"})
+    svc.memories.delete("d1")  # 软删除 → 不计入作用域/来源统计
+    st = svc.memory_service.stats()
+    assert st["by_scope"]["global"] == 1
+    assert st["by_scope"]["session"] == 1
+    assert st["by_source"]["rule"] == 1
+    assert st["by_source"]["llm"] == 1
+    # 历史数据（无 source）归入 legacy 口径
+    svc.memories.insert({"id": "l1", "type": "fact", "content": "用户养猫",
+                         "confidence": 0.9, "status": "confirmed"})
+    st2 = svc.memory_service.stats()
+    assert st2["by_source"]["legacy"] == 1

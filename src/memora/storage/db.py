@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     payload_json TEXT NOT NULL DEFAULT '{}',
     status       TEXT NOT NULL DEFAULT 'pending',
     error        TEXT NOT NULL DEFAULT '',
+    attempts     INTEGER NOT NULL DEFAULT 0,
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
@@ -202,6 +203,7 @@ class Database:
         - memories.conflict_with：冲突记忆 ID 列表（JSON 数组，待用户裁决）
         - sessions.memory_disabled：无痕会话标记（不读不写长期记忆）
         - sessions.extract_upto：记忆增量抽取位点（已抽取到的消息 rowid）
+        - jobs.attempts：任务失败重试计数（v0.6.0 死信：超限转 dead）
         """
         def _cols(table: str) -> set[str]:
             return {r["name"] for r in
@@ -227,6 +229,10 @@ class Database:
             conn.execute("ALTER TABLE sessions ADD COLUMN "
                          "extract_upto INTEGER NOT NULL DEFAULT 0")
             logger.info("数据库迁移：sessions 新增 extract_upto 列")
+        if "attempts" not in _cols("jobs"):
+            conn.execute("ALTER TABLE jobs ADD COLUMN "
+                         "attempts INTEGER NOT NULL DEFAULT 0")
+            logger.info("数据库迁移：jobs 新增 attempts 列")
 
     def close(self) -> None:
         if self._conn:

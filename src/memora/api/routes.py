@@ -137,9 +137,38 @@ async def stats(request: Request):
         "memories": svc.memory_service.stats(),
         "audit_count": svc.audit.count(),
         "jobs_pending": svc.jobs.pending_count(),
+        "jobs_dead": svc.jobs.dead_count(),
         "llm_configured": svc.llm_configured(),
         "settings": {k: svc.settings.get(k) for k in _SETTINGS_KEYS},
     }
+
+
+# ── 后台任务死信（v0.6.0）：重试超限的 outbox 任务人工处置 ──
+
+@router.get("/jobs/dead")
+async def list_dead_jobs(request: Request):
+    """死信任务列表：失败超过重试上限的后台任务（挂起不阻塞队列）。"""
+    svc = _svc(request)
+    return {"dead_letters": svc.jobs.dead_letters(),
+            "count": svc.jobs.dead_count()}
+
+
+@router.post("/jobs/{job_id}/retry")
+async def retry_dead_job(job_id: str, request: Request):
+    """人工重试死信任务：重置为 pending 并清零重试计数。"""
+    svc = _svc(request)
+    if not svc.jobs.retry_dead(job_id):
+        raise HTTPException(404, "死信任务不存在")
+    return {"ok": True}
+
+
+@router.delete("/jobs/{job_id}")
+async def discard_dead_job(job_id: str, request: Request):
+    """丢弃死信任务（物理删行）。"""
+    svc = _svc(request)
+    if not svc.jobs.discard_dead(job_id):
+        raise HTTPException(404, "死信任务不存在")
+    return {"ok": True}
 
 
 # ── 会话（设计书 §5.2）──

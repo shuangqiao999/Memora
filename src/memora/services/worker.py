@@ -42,7 +42,10 @@ async def worker_loop(svc, stop_event: asyncio.Event) -> None:
         except Exception as e:
             logger.exception("任务 %s（%s）执行失败", job["id"], job.get("kind"))
             try:
-                svc.jobs.mark_failed(job["id"], str(e))
+                status = svc.jobs.fail(job["id"], str(e))
+                if status == "dead":
+                    logger.warning("任务 %s（%s）重试超限，已转入死信待人工处理",
+                                   job["id"], job.get("kind"))
             except Exception:
                 pass
     logger.info("后台任务 worker 已停止")

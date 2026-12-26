@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
-import type { AuditEvent, PrivacySettings } from "../types";
+import type { AuditEvent, DeadJob, PrivacySettings } from "../types";
 import { Badge, SectionTitle, Toggle, formatTime } from "../components";
 
 interface Props {
@@ -8,6 +8,13 @@ interface Props {
   onSettingsChange: () => void;
   showToast: (kind: "ok" | "err", text: string) => void;
 }
+
+// 后台任务类型 → 中文标签（死信区展示用，v0.6.0）
+const JOB_LABEL: Record<string, string> = {
+  extract: "记忆抽取", summarize: "会话摘要", persona_eval: "人格评估",
+  embed_memory: "记忆向量化", embed_backfill: "向量回填",
+  graph_extract: "图谱关系抽取", intimacy_eval: "亲密度评估",
+};
 
 export default function PrivacyPage({
   settings, onSettingsChange, showToast,
@@ -34,9 +41,41 @@ export default function PrivacyPage({
     }
   }, []);
 
+  // 死信任务（v0.6.0）：重试超限挂起的后台任务，人工重试或丢弃
+  const [deadJobs, setDeadJobs] = useState<DeadJob[]>([]);
+  const loadDead = useCallback(async () => {
+    try {
+      const data = await api.listDeadJobs();
+      setDeadJobs(data.dead_letters);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
   useEffect(() => {
     loadAudit();
-  }, [loadAudit]);
+    loadDead();
+  }, [loadAudit, loadDead]);
+
+  const retryDead = async (id: string) => {
+    try {
+      await api.retryDeadJob(id);
+      showToast("ok", "死信任务已重新排队执行");
+      loadDead();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const discardDead = async (id: string) => {
+    try {
+      await api.discardDeadJob(id);
+      showToast("ok", "死信任务已丢弃");
+      loadDead();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
 
   const patch = async (partial: Partial<PrivacySettings>, okMsg: string) => {
     if (!form) return;
@@ -319,6 +358,51 @@ export default function PrivacyPage({
             ))}
           </div>
         </div>
+
+        {/* 后台任务死信（v0.6.0）：重试超限挂起，人工处置 */}
+        {deadJobs.length > 0 && (
+          <div className="card">
+            <SectionTitle
+              title="后台任务异常（死信）"
+              desc={`有 ${deadJobs.length} 个后台任务多次失败、超过重试上限已挂起（不影响聊天）；可重试或丢弃。`}
+              right={
+                <button className="btn-ghost text-xs" onClick={loadDead}>
+                  刷新
+                </button>
+              }
+            />
+            <div className="space-y-1.5">
+              {deadJobs.map((j) => (
+                <div
+                  key={j.id}
+                  className="flex items-start gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-800/40 text-xs"
+                >
+                  <span className="text-slate-600 font-mono shrink-0 mt-px">
+                    {formatTime(j.updated_at)}
+                  </span>
+                  <Badge color="rose">
+                    {JOB_LABEL[j.kind] || j.kind}
+                  </Badge>
+                  <span className="text-slate-500 flex-1 break-all">
+                    {j.error || "无错误详情"}（已重试 {j.attempts} 次）
+                  </span>
+                  <button
+                    className="btn-ghost !py-0.5 text-xs shrink-0"
+                    onClick={() => retryDead(j.id)}
+                  >
+                    重试
+                  </button>
+                  <button
+                    className="btn-danger !py-0.5 text-xs shrink-0"
+                    onClick={() => discardDead(j.id)}
+                  >
+                    丢弃
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 删除确认弹窗 */}

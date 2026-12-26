@@ -331,3 +331,51 @@ def test_reindex_requires_embedding_config(client):
     assert r.status_code == 200
     assert r.json()["ok"] is True
     assert s.jobs.has_pending("embed_backfill")
+
+
+# ── v0.6.0 检索解释：explain=True 附召回路径说明 ──
+
+async def test_hybrid_explain_literal_only_path(svc):
+    """未配置 Embedding（降级路径）：每条结果附 path=literal 的字面解释。"""
+    _confirmed(svc, "cat", CAT)
+    _confirmed(svc, "city", CITY)
+    r = await svc.memory_service.search_hybrid("用户养猫", explain=True)
+    assert r and r[0]["id"] == "cat"
+    reason = r[0]["_retrieval"]
+    assert reason["path"] == "literal"
+    assert reason["literal_rank"] == 1
+    assert reason["semantic_rank"] is None
+    assert reason["rrf"] is None
+    # 不带 explain → 不附字段（默认行为不变）
+    r2 = await svc.memory_service.search_hybrid("用户养猫")
+    assert "_retrieval" not in r2[0]
+
+
+async def test_hybrid_explain_fusion_and_semantic_paths(svc):
+    """配置 Embedding 后：双路命中 path=both（带两路排名与 RRF 分）、
+    仅语义召回 path=semantic（字面路无重叠）。"""
+    _confirmed(svc, "cat", CAT)
+    _confirmed(svc, "city", CITY)
+    fake = FakeEmbedder()
+    # 给双路测试查询显式映射：贴近 CAT 向量（语义命中）且与 CAT 有
+    # 字面重叠（literal 命中）→ 才能构造 path=both 场景
+    fake.vectors["用户养猫"] = [0.96, 0.04, 0.0, 0.0, 0.0]
+    _attach(svc, fake)
+    await svc.memory_service.embed_backfill()
+
+    # 「用户养猫」与 CAT 有字面重叠、且 CAT 向量贴近查询 → 双路融合
+    r = await svc.memory_service.search_hybrid("用户养猫", explain=True)
+    cat = next(m for m in r if m["id"] == "cat")
+    reason = cat["_retrieval"]
+    assert reason["path"] == "both"
+    assert reason["literal_rank"] == 1
+    assert reason["semantic_rank"] == 1
+    assert reason["rrf"] is not None and reason["rrf"] > 0
+
+    # QUERY 与 CAT 无字面重叠 → 纯语义召回
+    r2 = await svc.memory_service.search_hybrid(QUERY, explain=True)
+    cat2 = next(m for m in r2 if m["id"] == "cat")
+    reason2 = cat2["_retrieval"]
+    assert reason2["path"] == "semantic"
+    assert reason2["literal_rank"] is None
+    assert reason2["semantic_rank"] == 1

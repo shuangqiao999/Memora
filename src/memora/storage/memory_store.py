@@ -223,7 +223,19 @@ class MemoryStore:
             "SELECT status, COUNT(*) AS c FROM memories GROUP BY status").fetchall()
         out = {r["status"]: r["c"] for r in rows}
         total = sum(out.values())
-        return {"total": total, "by_status": out}
+        # 作用域/来源统计（v0.6.0）：未删除记忆的分布，供记忆页治理视图——
+        # 作用域分布回答「多少记忆跨会话生效」，来源分布回答「多少是
+        # 规则自动记住的」（「自动记住」徽标的总量口径）
+        scope_rows = self._conn.execute(
+            "SELECT scope, COUNT(*) AS c FROM memories "
+            "WHERE status != 'deleted' GROUP BY scope").fetchall()
+        by_scope = {(r["scope"] or "global"): r["c"] for r in scope_rows}
+        src_rows = self._conn.execute(
+            "SELECT source, COUNT(*) AS c FROM memories "
+            "WHERE status != 'deleted' GROUP BY source").fetchall()
+        by_source = {(r["source"] or "legacy"): r["c"] for r in src_rows}
+        return {"total": total, "by_status": out,
+                "by_scope": by_scope, "by_source": by_source}
 
     def all_for_export(self) -> list[dict]:
         rows = self._conn.execute(
