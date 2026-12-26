@@ -48,6 +48,12 @@ export interface MemoryItem {
   created_at: string;
   updated_at: string;
   expires_at?: string;
+  // 抽取来源（v0.5.0）：rule = 规则路 / llm = 模型路 / 空 = 历史数据
+  source?: string;
+  // 冲突记忆 ID 列表（v0.5.0）：非空时待用户裁决 合并/覆盖/并存
+  conflict_with?: string[];
+  // 冲突记忆详情（列表接口附带，裁决对话框并排展示用）
+  conflicts?: { id: string; content: string; type: MemoryType; status: string }[];
 }
 
 export interface Persona {

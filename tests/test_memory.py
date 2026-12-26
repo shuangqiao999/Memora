@@ -536,3 +536,205 @@ def test_q_search_and_dedup_scale_1000(svc):
     assert similar and similar[0]["id"] == "bulk0000"
     assert similar[0]["content"].startswith("测试记忆条目第0号")
     assert not similar[0]["content"].startswith("enc:")
+
+
+# ── v0.5.0：冲突检测与裁决 / 摘要重算 / 自动记住标记 / 审计脱敏 / 导出声明 ──
+
+
+def test_negation_mismatch_heuristic():
+    """否定不一致启发式：恰一侧含否定标记才算冲突信号；
+    「特别」等非否定词不误报。"""
+    from memora.services.memory_service import _negation_mismatch
+
+    assert _negation_mismatch("用户喜欢喝奶茶", "用户不喜欢喝奶茶")
+    assert _negation_mismatch("用户喜欢喝咖啡", "用户没怎么喝咖啡")
+    assert not _negation_mismatch("用户喜欢喝奶茶", "用户喜欢喝珍珠奶茶")
+    # 语义级换说法冲突不在规则面内（已知局限，文档明示）
+    assert not _negation_mismatch("用户住在杭州", "用户搬到上海了")
+    assert not _negation_mismatch("特别喜欢喝奶茶", "喜欢喝奶茶")
+
+
+async def test_conflict_candidate_inserted_with_negation_flip(svc):
+    """v0.5.0 冲突检测：新记忆与已有记忆高度相似但否定不一致 →
+    带 conflict_with 入库为候选；「自动确认」开着也必须经裁决
+    （conf 0.95 + 模型路本会被自动确认，candidate 状态证明硬门槛）。"""
+    svc.memories.insert({"id": "old1", "type": "preference",
+                         "content": "用户喜欢喝奶茶", "confidence": 0.9,
+                         "status": "confirmed"})
+    svc.settings.set("memory_auto_confirm", True)
+    svc.memory_service._llm = lambda: _FakeExtractLLM([
+        {"type": "preference", "content": "用户不喜欢喝奶茶",
+         "confidence": 0.95, "sensitivity": "normal"},
+    ])
+    # transcript 用中性文本：避开「我不喜欢…」等规则句式（规则路会
+    # 额外抽取，干扰「恰好一条冲突候选」的断言）
+    inserted = await svc.memory_service.extract(
+        "s1", [{"role": "user", "content": "其实我改主意了"}], ["m1"])
+    assert len(inserted) == 1
+    m = inserted[0]
+    assert m["status"] == "candidate"
+    assert m["conflict_with"] == ["old1"]
+    # list_all 附带冲突记忆详情（前端裁决对话框并排展示用）
+    listed = {x["id"]: x for x in svc.memory_service.list_all()}
+    assert listed[m["id"]]["conflicts"][0]["id"] == "old1"
+
+
+async def test_duplicate_and_similar_still_skipped(svc):
+    """去重语义回归：包含关系（真重复）与相似但无冲突信号的候选
+    都静默跳过，不产生语义重复膨胀。"""
+    svc.memories.insert({"id": "old1", "type": "preference",
+                         "content": "用户喜欢喝奶茶", "confidence": 0.9,
+                         "status": "confirmed"})
+    svc.memory_service._llm = lambda: _FakeExtractLLM([
+        {"type": "preference", "content": "用户喜欢喝奶茶",
+         "confidence": 0.95, "sensitivity": "normal"},    # 包含 → 真重复
+        {"type": "preference", "content": "用户喜欢喝珍珠奶茶",
+         "confidence": 0.95, "sensitivity": "normal"},    # 相似无冲突信号
+    ])
+    inserted = await svc.memory_service.extract(
+        "s1", [{"role": "user", "content": "闲聊"}], ["m1"])
+    assert inserted == []
+
+
+def test_resolve_conflict_three_actions(svc):
+    """裁决三动作：merge（合并文本生效+旧删）/ overwrite（新生效+旧删）
+    / coexist（双留）；非法动作、非冲突记忆、缺合并文本返回 None。"""
+    def _mk(mid: str, content: str, old_id: str) -> None:
+        svc.memories.insert({"id": mid, "type": "preference",
+                             "content": content, "confidence": 0.6,
+                             "status": "candidate",
+                             "requires_confirmation": True,
+                             "conflict_with": [old_id]})
+
+    # merge：合并文本生效，冲突旧记忆软删除
+    svc.memories.insert({"id": "old1", "type": "preference",
+                         "content": "用户喜欢喝奶茶", "confidence": 0.9,
+                         "status": "confirmed"})
+    _mk("c1", "用户不喜欢喝奶茶", "old1")
+    r = svc.memory_service.resolve_conflict(
+        "c1", "merge", "用户以前喜欢喝奶茶，现在不喜欢了")
+    assert r["status"] == "confirmed"
+    assert r["content"] == "用户以前喜欢喝奶茶，现在不喜欢了"
+    assert r["conflict_with"] == []
+    assert svc.memories.get("old1")["status"] == "deleted"
+
+    # overwrite：新记忆直接生效，旧记忆软删除
+    svc.memories.insert({"id": "old2", "type": "fact",
+                         "content": "用户住在杭州", "confidence": 0.9,
+                         "status": "confirmed"})
+    _mk("c2", "用户没住在杭州", "old2")
+    r = svc.memory_service.resolve_conflict("c2", "overwrite")
+    assert r["status"] == "confirmed" and r["conflict_with"] == []
+    assert svc.memories.get("old2")["status"] == "deleted"
+
+    # coexist：两条都保留
+    svc.memories.insert({"id": "old3", "type": "emotion",
+                         "content": "用户最近有点焦虑", "confidence": 0.9,
+                         "status": "confirmed"})
+    _mk("c3", "用户没有焦虑", "old3")
+    assert svc.memory_service.resolve_conflict("c3", "bogus") is None
+    r = svc.memory_service.resolve_conflict("c3", "coexist")
+    assert r["status"] == "confirmed"
+    assert svc.memories.get("old3")["status"] == "confirmed"
+
+    # 非法输入：非冲突记忆 / merge 缺合并文本 / 已裁决记忆
+    assert svc.memory_service.resolve_conflict("old1", "merge", "x") is None
+    _mk("c4", "测试缺合并文本", "old3")
+    assert svc.memory_service.resolve_conflict("c4", "merge", "") is None
+    assert svc.memory_service.resolve_conflict("c3", "overwrite") is None
+
+
+def test_resolve_conflict_api(tmp_path):
+    """API：POST /memories/{id}/resolve-conflict；已裁决与非冲突记忆 404。"""
+    from fastapi.testclient import TestClient
+
+    from memora.api import create_app
+
+    s = Services(data_dir=tmp_path, db_path=tmp_path / "conflict.db")
+    try:
+        s.memories.insert({"id": "o1", "type": "preference",
+                           "content": "用户喜欢喝奶茶", "confidence": 0.9,
+                           "status": "confirmed"})
+        s.memories.insert({"id": "n1", "type": "preference",
+                           "content": "用户不喜欢喝奶茶", "confidence": 0.6,
+                           "status": "candidate",
+                           "requires_confirmation": True,
+                           "conflict_with": ["o1"]})
+        app = create_app(s)
+        with TestClient(app) as c:
+            r = c.post("/api/v1/memories/n1/resolve-conflict",
+                       json={"action": "coexist"})
+            assert r.status_code == 200
+            assert r.json()["memory"]["status"] == "confirmed"
+            # 已裁决（conflict_with 已清）→ 404
+            assert c.post("/api/v1/memories/n1/resolve-conflict",
+                          json={"action": "coexist"}).status_code == 404
+            # 非冲突记忆 → 404
+            r = c.post("/api/v1/memories/o1/resolve-conflict",
+                       json={"action": "merge", "merged_content": "x"})
+            assert r.status_code == 404
+    finally:
+        s.close()
+
+
+def test_memory_change_refreshes_persona_summary(svc):
+    """v0.5.0：确认/删除记忆后人格 memory_summary 自动重算（钩子接线），
+    摘要不残留已失效的记忆。"""
+    svc.memories.insert({"id": "c1", "type": "fact",
+                         "content": "用户喜欢喝奶茶", "confidence": 0.6,
+                         "status": "candidate", "requires_confirmation": True})
+    summary = (svc.persona_service.get_or_create()["persona"]
+               .get("memory_summary") or {})
+    assert "用户喜欢喝奶茶" not in summary.get("key_facts", [])
+    svc.memory_service.confirm("c1")
+    summary = (svc.persona_service.get_or_create()["persona"]
+               .get("memory_summary") or {})
+    assert "用户喜欢喝奶茶" in summary.get("key_facts", [])
+    svc.memory_service.delete("c1")
+    summary = (svc.persona_service.get_or_create()["persona"]
+               .get("memory_summary") or {})
+    assert "用户喜欢喝奶茶" not in summary.get("key_facts", [])
+
+
+async def test_rule_memory_marked_auto_remembered(svc):
+    """v0.5.0：规则路记忆携带 source=rule 并自动确认生效——
+    前端据此显示「自动记住」标记（可一键删除撤销）。"""
+    inserted = await svc.memory_service.extract(
+        "s1", [{"role": "user", "content": "我的生日是3月8日"}], ["m1"])
+    assert inserted
+    m = inserted[0]
+    assert m["source"] == "rule"
+    assert m["status"] == "confirmed"  # 高置信非敏感 → 自动记住
+    listed = svc.memory_service.list_all()
+    assert listed[0]["source"] == "rule"
+
+
+async def test_audit_events_never_contain_memory_content(svc):
+    """v0.5.0 审计隐私加固：全生命周期（抽取/确认/编辑/禁用/删除）
+    审计事件都不写记忆正文。"""
+    import json
+
+    secret = "用户喜欢喝奶茶"
+    svc.memory_service._llm = lambda: _FakeExtractLLM([
+        {"type": "preference", "content": secret,
+         "confidence": 0.9, "sensitivity": "normal"},
+    ])
+    inserted = await svc.memory_service.extract(
+        "s1", [{"role": "user", "content": "闲聊"}], ["m1"])
+    assert inserted and inserted[0]["status"] == "candidate"
+    mid = inserted[0]["id"]
+    svc.memory_service.confirm(mid)
+    svc.memory_service.update_content(mid, secret + "第二版")
+    svc.memory_service.disable(mid)
+    svc.memory_service.delete(mid)
+    events = svc.audit.list_events(limit=200)
+    assert events
+    for ev in events:
+        blob = json.dumps(ev.get("detail") or {}, ensure_ascii=False)
+        assert secret not in blob
+
+
+def test_export_contains_plaintext_notice(svc):
+    """v0.5.0：导出数据开头携带明文警示声明（privacy_notice）。"""
+    data = svc.export_all()
+    assert "明文" in data.get("privacy_notice", "")

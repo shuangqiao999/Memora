@@ -95,6 +95,15 @@ export const api = {
     req<{ memory: MemoryItem }>(`/memories/${id}/restore`, { method: "POST" }),
   purgeMemory: (id: string) =>
     req<{ ok: boolean }>(`/memories/${id}/purge`, { method: "POST" }),
+  resolveConflict: (
+    id: string,
+    action: "merge" | "overwrite" | "coexist",
+    mergedContent = "",
+  ) =>
+    req<{ memory: MemoryItem }>(`/memories/${id}/resolve-conflict`, {
+      method: "POST",
+      body: JSON.stringify({ action, merged_content: mergedContent }),
+    }),
 
   // 人格
   getPersona: () => req<PersonaProfile>("/persona"),

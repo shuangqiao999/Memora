@@ -321,7 +321,9 @@ class QQBotRunner:
             return
         if not self._dedup(str(getattr(message, "id", "") or "")):
             return
-        logger.info("QQ 群消息（群 %s…）：%s", group_openid[:8], content[:50])
+        # 日志不写消息正文（v0.5.0 脱敏）：只留群标识与长度
+        logger.info("QQ 群消息到达（群 %s…，%d 字，正文不落日志）",
+                    group_openid[:8], len(content))
         await self._respond(
             message, content=content,
             session_id=session_id_for_group(group_openid),
@@ -336,7 +338,9 @@ class QQBotRunner:
             return
         if not self._dedup(str(getattr(message, "id", "") or "")):
             return
-        logger.info("QQ 私聊消息（用户 %s…）：%s", user_openid[:8], content[:50])
+        # 日志不写消息正文（v0.5.0 脱敏）：只留用户标识与长度
+        logger.info("QQ 私聊消息到达（用户 %s…，%d 字，正文不落日志）",
+                    user_openid[:8], len(content))
         await self._respond(
             message, content=content,
             session_id=session_id_for_user(user_openid),

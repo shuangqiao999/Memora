@@ -79,6 +79,12 @@ class SettingsPatchRequest(BaseModel):
     settings: dict[str, Any]
 
 
+class ResolveConflictRequest(BaseModel):
+    """冲突裁决（v0.5.0）：action = merge / overwrite / coexist。"""
+    action: str
+    merged_content: str = ""
+
+
 class LLMConfigRequest(BaseModel):
     provider: str = ""
     base_url: str = ""
@@ -318,6 +324,22 @@ async def purge_memory(memory_id: str, request: Request):
     if not svc.memory_service.purge(memory_id):
         raise HTTPException(404, "过期记忆不存在")
     return {"ok": True}
+
+
+@router.post("/memories/{memory_id}/resolve-conflict")
+async def resolve_conflict(memory_id: str, req: ResolveConflictRequest,
+                           request: Request):
+    """冲突裁决（v0.5.0）：冲突候选记忆选择 合并/覆盖/并存。
+
+    merge 需附 merged_content（合并后文本）；裁决后本记忆生效、
+    冲突标记清除，merge/overwrite 同时软删除冲突记忆。
+    """
+    svc = _svc(request)
+    m = svc.memory_service.resolve_conflict(
+        memory_id, req.action, req.merged_content)
+    if not m:
+        raise HTTPException(404, "冲突记忆不存在或裁决参数无效")
+    return {"memory": m}
 
 
 # ── 人格（设计书 §10.3）──

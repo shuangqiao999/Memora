@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS memories (
     requires_confirmation INTEGER NOT NULL DEFAULT 0,
     locked               INTEGER NOT NULL DEFAULT 0,
     scope                TEXT NOT NULL DEFAULT 'global',
+    source               TEXT NOT NULL DEFAULT '',
+    conflict_with        TEXT NOT NULL DEFAULT '[]',
     created_at           TEXT NOT NULL,
     updated_at           TEXT NOT NULL,
     expires_at           TEXT NOT NULL DEFAULT ''
@@ -196,6 +198,8 @@ class Database:
         """旧库轻量列迁移（幂等）：新增列用 ALTER TABLE 补齐，默认值兜底。
 
         - memories.scope：记忆作用域（global = 所有会话可用 / session = 仅来源会话）
+        - memories.source：抽取来源（rule = 规则路 / llm = 模型路 / 空 = 历史数据）
+        - memories.conflict_with：冲突记忆 ID 列表（JSON 数组，待用户裁决）
         - sessions.memory_disabled：无痕会话标记（不读不写长期记忆）
         - sessions.extract_upto：记忆增量抽取位点（已抽取到的消息 rowid）
         """
@@ -207,6 +211,14 @@ class Database:
             conn.execute("ALTER TABLE memories ADD COLUMN "
                          "scope TEXT NOT NULL DEFAULT 'global'")
             logger.info("数据库迁移：memories 新增 scope 列")
+        if "source" not in _cols("memories"):
+            conn.execute("ALTER TABLE memories ADD COLUMN "
+                         "source TEXT NOT NULL DEFAULT ''")
+            logger.info("数据库迁移：memories 新增 source 列")
+        if "conflict_with" not in _cols("memories"):
+            conn.execute("ALTER TABLE memories ADD COLUMN "
+                         "conflict_with TEXT NOT NULL DEFAULT '[]'")
+            logger.info("数据库迁移：memories 新增 conflict_with 列")
         if "memory_disabled" not in _cols("sessions"):
             conn.execute("ALTER TABLE sessions ADD COLUMN "
                          "memory_disabled INTEGER NOT NULL DEFAULT 0")

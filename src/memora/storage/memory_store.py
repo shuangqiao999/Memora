@@ -44,9 +44,10 @@ class MemoryStore:
             conn.execute(
                 "INSERT OR REPLACE INTO memories (id, user_id, session_id, type, "
                 "content, detail, source_message_ids, confidence, sensitivity, "
-                "status, requires_confirmation, locked, scope, created_at, "
-                "updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?, ?, ?, ?)",
+                "status, requires_confirmation, locked, scope, source, "
+                "conflict_with, created_at, updated_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     mid,
                     item.get("user_id", "local"),
@@ -62,6 +63,9 @@ class MemoryStore:
                     int(item.get("requires_confirmation", 0)),
                     int(item.get("locked", 0)),
                     scope,
+                    item.get("source", "") or "",
+                    json.dumps(item.get("conflict_with", []),
+                               ensure_ascii=False),
                     item.get("created_at", now),
                     now,
                     item.get("expires_at", ""),
@@ -133,12 +137,13 @@ class MemoryStore:
     def update(self, memory_id: str, **fields) -> bool:
         allowed = {"content", "detail", "type", "confidence", "sensitivity",
                    "status", "requires_confirmation", "locked", "expires_at",
-                   "source_message_ids", "scope"}
+                   "source_message_ids", "scope", "source", "conflict_with"}
         sets, params = [], []
         for k, v in fields.items():
             if k not in allowed:
                 continue
-            if k == "source_message_ids" and isinstance(v, list):
+            if k in ("source_message_ids", "conflict_with") \
+                    and isinstance(v, list):
                 v = json.dumps(v, ensure_ascii=False)
             if k in ("content", "detail"):
                 v = crypto.encrypt(str(v))
@@ -264,6 +269,10 @@ class MemoryStore:
             d["source_message_ids"] = json.loads(d.get("source_message_ids") or "[]")
         except Exception:
             d["source_message_ids"] = []
+        try:
+            d["conflict_with"] = json.loads(d.get("conflict_with") or "[]")
+        except Exception:
+            d["conflict_with"] = []
         d["requires_confirmation"] = bool(d.get("requires_confirmation"))
         d["locked"] = bool(d.get("locked"))
         return d

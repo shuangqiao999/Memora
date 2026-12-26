@@ -172,7 +172,9 @@ class Orchestrator:
                 pieces.append(piece)
                 yield {"event": "delta", "data": {"text": piece}}
         except LLMError as e:
-            logger.error("模型调用失败：%s", e)
+            # 日志截断（v0.5.0 脱敏）：服务商错误文本可能回显请求内容，
+            # 只记前 200 字；用户侧提示保留完整信息（本就是用户自己的数据）
+            logger.error("模型调用失败：%s", str(e)[:200])
             yield {"event": "error",
                    "data": {"message": f"模型调用失败：{e}",
                             "trace_id": trace_id}}

@@ -10,16 +10,16 @@ Memora 是一款以**长期记忆**与**动态人格**为核心的情感陪伴�
 
 | 特性 | 说明 |
 |------|------|
-| 🧠 长期记忆 | 规则 + 模型双路抽取记忆卡片（事实/偏好/事件/情绪/关系/边界六类），带来源、置信度、敏感级别与原话引用；**AI 提议、用户确认**后才参与对话（可选「自动确认」免逐条点击；**敏感与边界类永远需人工确认**，且入库前对候选文本做规则二次兜底重扫——模型误标类型也不豁免）；候选 14 天未确认转入「已过期」视图，可恢复（重计 14 天）或彻底删除；边界记忆永不衰减、永不过期；记忆页支持关键词搜索记忆内容与原话 |
+| 🧠 长期记忆 | 规则 + 模型双路抽取记忆卡片（事实/偏好/事件/情绪/关系/边界六类），带来源、置信度、敏感级别与原话引用；**AI 提议、用户确认**后才参与对话（可选「自动确认」免逐条点击；**敏感、边界与冲突类永远需人工确认**，且入库前对候选文本做规则二次兜底重扫——模型误标类型也不豁免）；与已有记忆矛盾的新记忆标为「冲突待裁决」，由你选择 **合并/覆盖/并存**；规则路自动记下的记忆显示「自动记住」徽标、可随时删除撤销；候选 14 天未确认转入「已过期」视图，可恢复（重计 14 天）或彻底删除；边界记忆永不衰减、永不过期；记忆页支持关键词搜索记忆内容与原话 |
 | 🌐 记忆作用域 | 每条记忆可标记「全局」（所有会话可参考）或「仅本会话」（只在来源会话生效，不跨会话串扰）；记忆页一键切换 |
 | 🕶️ 无痕会话 | 会话可标记无痕：**不读、也不写**长期记忆（聊天记录仍按留存策略保存）；切换无痕时锁定抽取位点——**无痕期间的消息切回后也不补抽**（全局「不记忆模式」关闭期间同理）；删除会话时可选级联清理其名下「仅本会话」记忆 |
 | 🕸️ 记忆图谱 | 3D 力导向可视化（react-force-graph-3d）：节点 = 已确认记忆（按类型着色、连接数定大小）；边分双轨——相似度边（Embedding 余弦 KNN，零成本）+ LLM 关系边（可选、持久化） |
 | 🔍 混合检索 | 字面打分 + sqlite-vec 向量索引，RRF 融合；KNN 自适应过采样（可见结果不足时倍增、10× 封顶）保证极端作用域占比下全局记忆仍被召回；向量化后台异步进行，未配置 Embedding 或服务不可用时**自动降级为纯字面检索** |
 | 🎭 人格文件 | 结构化关系配置（非模型参数）：稳定特质、用户偏好、边界、风格规则；**可编辑、可锁定、可版本化、可一键回滚**；AI 提议变更、用户采纳 |
-| 💞 自动亲密度 | 每轮聊天后由 LLM 审查最近聊天内容打分（-100 ~ +100，**只看内容、与消息条数无关**），数值与关系状态文字存入数据库并**编译进系统提示词**（AI 语气随关系自然调整）；人格页顶部与聊天页顶部同步展示；**只读、不可手动修改**；无痕会话与不记忆模式不评估 |
-| 🔒 用户可控 | 不记忆模式、无痕会话、留存期限、不记忆话题、逐条查看/编辑/禁用/删除记忆、整体导出、一键彻底删除、审计日志 |
+| 💞 自动亲密度 | 每轮聊天后由 LLM 审查最近聊天内容打分（-100 ~ +100，**只看内容、与消息条数无关**），数值与关系状态文字存入数据库并**编译进系统提示词**（AI 语气随关系自然调整）；单次评估相对当前值最多变动 ±10、显示值取最近 3 次评估移动平均——关系渐进呈现、不随单轮跳变；人格页顶部与聊天页顶部同步展示；**只读、不可手动修改**；无痕会话与不记忆模式不评估 |
+| 🔒 用户可控 | 不记忆模式、无痕会话、留存期限、不记忆话题、逐条查看/编辑/禁用/删除记忆、整体导出（导出前明示明文警示）、一键彻底删除、审计日志（不记录记忆正文） |
 | 🛡 安全兜底 | 中文危机关键词识别（高/中两档）、模板优先回复、心理援助热线转介（12356 等）、未成年人保护、依赖风险标记；可选 **LLM 语义安检**（识别换说法表达的危机信号，只升级不降级，失败自动回退关键词安检） |
-| 🔐 本地加密 | 消息内容与记忆正文/原话均 AES-256-GCM 字段级加密存储于本机 SQLite（WAL），密钥本地生成；记忆页搜索为解密后内存过滤（1000 条 P95 < 300ms，实测基准测试覆盖） |
+| 🔐 本地加密 | 消息内容与记忆正文/原话均 AES-256-GCM 字段级加密存储于本机 SQLite（WAL），密钥本地生成；运行日志统一对手机号/身份证号/银行卡号/邮箱等 PII 打码、QQ 消息正文不落日志；记忆页搜索为解密后内存过滤（1000 条 P95 < 300ms，实测基准测试覆盖） |
 | 💬 多入口共用 | 桌面原生窗口 + QQ 官方机器人（群聊 @ / 私聊），人格、记忆、作用域与安全策略两端完全共用 |
 | 🔌 模型可替换 | OpenAI 兼容适配层：DeepSeek / Kimi / 智谱 / 阿里云百炼 / 硅基流动 / 火山 / 千帆 / 混元 / OpenAI / Ollama / LM Studio / 自定义 |
 
@@ -38,7 +38,7 @@ Python FastAPI 后端（模块化单体，绑定 127.0.0.1）
         ├── bot/          QQ 机器人（qq-botpy WebSocket 长连接，独立线程 + 事件循环）
         ├── services/     业务层
         │     ├── orchestrator     回复编排（设计书 §9 全流程）
-        │     ├── memory_service   记忆抽取/混合检索（字面+向量 RRF）/确认流/衰减/作用域
+        │     ├── memory_service   记忆抽取/混合检索（字面+向量 RRF）/确认流/冲突裁决/衰减/作用域
         │     ├── graph_service    记忆图谱（相似度 + LLM 关系双轨边）
         │     ├── persona_service  人格编译/版本/回滚/锁定/AI 提议
         │     ├── session_service  会话/上下文/滚动摘要/留存清理/无痕会话
@@ -47,7 +47,7 @@ Python FastAPI 后端（模块化单体，绑定 127.0.0.1）
         │     └── container        服务容器（单一装配点）
         ├── storage/      SQLite 存储层（字段级加密透明化）+ sqlite-vec 向量索引
         │                 （sessions/messages/memories/persona/关系边/任务/审计/设置）
-        └── core/         providers（模型适配）/ llm_client / embeddings / crypto / rules / prompts
+        └── core/         providers（模型适配）/ llm_client / embeddings / crypto / rules / prompts / logmask（日志脱敏）
 ```
 
 聊天主流程（设计书 §9）：
@@ -157,7 +157,7 @@ Rename-Item apps\memora\src-tauri\resources\memora-backend\Memora.exe memora-bac
 
 # 5. 构建桌面安装程序（NSIS）
 cd apps\memora; npm run tauri -- build
-# 产物：src-tauri\target\release\bundle\nsis\Memora_0.4.1_x64-setup.exe
+# 产物：src-tauri\target\release\bundle\nsis\Memora_0.5.0_x64-setup.exe
 ```
 
 便携版（免安装）：把 `src-tauri\target\release\memora.exe`、`packaging\使用说明.txt` 与 `memora-backend\` 目录（第 4 步产物）放在同一目录压缩为 zip 即可。
@@ -174,7 +174,7 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 171 项：安全/语义安检/规则/记忆/作用域与无痕/人格/亲密度/编排/图谱/混合检索/QQ 机器人/API
+pytest                 # 184 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格/亲密度（含平滑限幅）/编排/图谱/混合检索/QQ 机器人/日志脱敏/API
 ```
 
 ## API 一览（/api/v1）
@@ -183,7 +183,7 @@ pytest                 # 171 项：安全/语义安检/规则/记忆/作用域�
 |------|------|
 | 会话 | `GET/POST /sessions` · `GET/DELETE /sessions/{id}`（DELETE 支持 `?delete_memories=true` 级联）· `DELETE /sessions/{id}/messages/{mid}` · `PATCH /sessions/{id}/memory`（无痕开关） |
 | 聊天 | `POST /chat/stream`（SSE：meta/memory/delta/notice/done 事件） |
-| 记忆 | `GET /memories`（「仅本会话」记忆附来源会话标题）· `PATCH /memories/{id}`（内容/作用域）· `POST /memories/{id}/confirm` · `POST /memories/{id}/disable` · `DELETE /memories/{id}` · `POST /memory/reindex` |
+| 记忆 | `GET /memories`（「仅本会话」记忆附来源会话标题）· `PATCH /memories/{id}`（内容/作用域）· `POST /memories/{id}/confirm` · `POST /memories/{id}/disable` · `DELETE /memories/{id}` · `POST /memories/{id}/restore` · `POST /memories/{id}/purge` · `POST /memories/{id}/resolve-conflict`（merge/overwrite/coexist）· `POST /memory/reindex` |
 | 图谱 | `GET /graph` · `POST /graph/rebuild-relations` |
 | 人格 | `GET/PATCH /persona` · `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` |
 | 亲密度 | `GET /intimacy`（当前值，只读）· `GET /intimacy/history`（评估历史）——LLM 按最近聊天内容自动评估，无写入接口 |
@@ -200,7 +200,7 @@ pytest                 # 171 项：安全/语义安检/规则/记忆/作用域�
 - 内容：`memora.db`（SQLite WAL；消息与记忆内容/原话均 AES-256-GCM 字段级加密）、`secret.key`（加密密钥，本地生成）、`memora_config.json`（模型与 QQ 机器人配置，含 API Key，仅本机可读）。
 - 数据流向披露（完整清单见下表）：每轮检索命中的记忆内容会注入系统提示词，发送给你配置的**聊天模型**；开启语义检索时，记忆正文还会发送到 **Embedding 服务**做向量化（向量与原文仅存本机）。
 - 「不记忆话题」指含相关话题的记忆卡片**不入库**；开启「模型辅助抽取」时对话原文仍会发送给模型做抽取，过滤发生在抽取结果入库前。
-- 导出文件为明文 JSON（请妥善保管）。
+- 导出文件为明文 JSON：文件开头附带 `privacy_notice` 明文警示声明，前端导出前弹确认框提醒（请妥善保管）。
 - 「隐私」页提供：留存期限设置、不记忆话题、审计日志、整体导出、一键彻底删除。
 - 卸载默认不删除数据；仅卸载向导勾选「删除应用数据」或手动删除数据目录才会清除。
 
@@ -237,13 +237,13 @@ Memora/
 ├── apps/memora/             React 前端（Vite + Tailwind，全中文）
 │   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理）
 ├── packaging/               打包脚本（PyInstaller spec、图标生成、使用说明）
-└── tests/                   pytest 测试（140 项）
+└── tests/                   pytest 测试（184 项）
 ```
 
 ## 路线图（设计书 §15）
 
 - **阶段 1（当前 MVP）**：聊天、记忆卡片、人格文件、隐私控制、危机识别 ✅
-- **阶段 2 信任增强**：混合检索（语义检索）✅ · 记忆图谱 ✅ · 记忆作用域与无痕会话 ✅ · QQ 机器人 ✅；记忆冲突处理、人格版本 diff 可视化、导出删除自动化（规划中）
+- **阶段 2 信任增强**：混合检索（语义检索）✅ · 记忆图谱 ✅ · 记忆作用域与无痕会话 ✅ · QQ 机器人 ✅ · 记忆冲突处理（合并/覆盖/并存裁决）✅；人格版本 diff 可视化、导出删除自动化（规划中）
 - **阶段 3 体验增强**：关系节奏、情绪基线、主动关怀（可控）、多模型路由
 - **阶段 4 规模化**：多租户与合规审计（Tauri 桌面壳已完成 ✅；向量检索已并入阶段 2 完成 ✅）
 

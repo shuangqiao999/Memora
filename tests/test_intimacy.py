@@ -230,3 +230,47 @@ def test_export_and_wipe_include_intimacy(svc):
     svc.wipe_user_data()
     assert svc.intimacies.count() == 0
     assert svc.intimacy_service.current()["score"] is None
+
+
+# ── v0.5.0 平滑限幅：±10 步进上限 + 移动平均显示 ──────────
+
+class SeqLLM:
+    """按序返回评分的替身模型（平滑限幅测试用）。"""
+
+    def __init__(self, scores: list[int]):
+        self._scores = scores
+        self._i = 0
+
+    async def chat_json(self, messages, temperature=0.1, max_tokens=256):
+        score = self._scores[min(self._i, len(self._scores) - 1)]
+        self._i += 1
+        return {"score": score, "reason": "测试理由"}
+
+
+async def test_intimacy_step_limit_and_moving_average(svc):
+    """单次评估相对当前有效亲密度最多变动 ±10（首评不限幅）；
+    显示值 = 最近 3 次评估的移动平均（平滑单轮跳变）。"""
+    sid = svc.session_service.create(title="平滑测试")["id"]
+    _add_dialog(svc, sid, turns=2)
+    # 实例提到 lambda 外：每次 evaluate 都新建实例会重置序号、永远返回首个分
+    seq = SeqLLM([80, -100, 100])
+    svc.get_llm = lambda: seq  # type: ignore[method-assign]
+
+    # 第 1 评：无历史 → 不限幅，生效 80；显示 avg([80]) = 80
+    row = await svc.intimacy_service.evaluate(sid)
+    assert row["score"] == 80
+    assert svc.intimacy_service.current()["score"] == 80
+
+    # 第 2 评：原始 -100 → 限幅到 80-10=70；显示 avg(80,70) = 75
+    row = await svc.intimacy_service.evaluate(sid)
+    assert row["score"] == 70
+    assert svc.intimacy_service.current()["score"] == 75
+
+    # 第 3 评：原始 100 → 以 avg(80,70)=75 为基准限幅到 85；
+    # 显示 avg(80,70,85) = 78（round(78.33)）
+    row = await svc.intimacy_service.evaluate(sid)
+    assert row["score"] == 85
+    assert svc.intimacy_service.current()["score"] == 78
+    # 历史保留全部三轮原始限幅后的值（趋势可查）
+    assert [r["score"] for r in
+            reversed(svc.intimacies.list_recent(10))] == [80, 70, 85]

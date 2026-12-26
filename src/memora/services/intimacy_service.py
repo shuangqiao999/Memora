@@ -6,7 +6,8 @@
 - 不可手动修改：只提供只读查询，无写入 API，也不进人格文件
   （编译系统提示词时由 PersonaService 读取最新评估注入关系语气，
   取代原手动维护的 relationship_state）；
-- 结果追加写入 intimacy_evals 表，当前亲密度 = 最新一条；
+- 结果追加写入 intimacy_evals 表；显示值 = 最近 3 次评估的移动平均，
+  单次评估相对当前值最多变动 ±10（v0.5.0 平滑限幅，防单轮跳变）；
 - 未配置模型 → 静默跳过；调用失败只记日志，绝不影响聊天主流程。
 """
 from __future__ import annotations
@@ -33,6 +34,8 @@ INTIMACY_LEVELS: tuple[tuple[int, str], ...] = (
 _WINDOW_MESSAGES = 24        # 取最近 24 条（约 12 个来回）
 _MAX_TRANSCRIPT_CHARS = 3000  # 转录字符上限（控制 token 成本）
 _MIN_MESSAGES = 2            # 至少一个完整来回才评估
+_MAX_STEP = 10               # 单次评估最大变动（±10 限幅，v0.5.0）
+_SMOOTH_WINDOW = 3           # 显示值 = 最近 N 次评估的移动平均（平滑抖动）
 
 
 def level_for(score: int) -> str:
@@ -96,10 +99,26 @@ class IntimacyService:
         reason = ""
         if isinstance(result, dict):
             reason = str(result.get("reason", ""))[:200]
+        # 平滑限幅（v0.5.0）：单次评估相对当前有效亲密度最多变动 ±10，
+        # 杜绝模型偶发高分/低分把关系数值打穿；首评（无历史）不限幅。
+        prev = self._smoothed_score()
+        raw_score = score
+        if prev is not None:
+            score = max(prev - _MAX_STEP, min(prev + _MAX_STEP, score))
         row = self._store.add(score, level_for(score), reason, session_id)
-        logger.info("亲密度评估：%d 分（%s）会话=%s",
-                    score, row["level"], session_id)
+        logger.info("亲密度评估：原始 %d → 生效 %d（%s）会话=%s",
+                    raw_score, score, row["level"], session_id)
         return row
+
+    def _smoothed_score(self) -> int | None:
+        """当前有效亲密度：最近 _SMOOTH_WINDOW 次评估的移动平均。
+
+        从未评估时返回 None（首评不做限幅基准）。
+        """
+        rows = self._store.list_recent(_SMOOTH_WINDOW)
+        if not rows:
+            return None
+        return round(sum(int(r["score"]) for r in rows) / len(rows))
 
     @staticmethod
     def _parse_score(result) -> int | None:
@@ -113,12 +132,18 @@ class IntimacyService:
         return max(-100, min(100, score))
 
     def current(self) -> dict:
-        """当前亲密度（只读）。从未评估时返回占位结构。"""
-        row = self._store.latest()
-        if not row:
+        """当前亲密度（只读）。从未评估时返回占位结构。
+
+        显示值 = 最近 _SMOOTH_WINDOW 次评估的移动平均（v0.5.0 平滑），
+        与写入时的 ±10 限幅配合：关系改善/恶化渐进呈现，不随单轮
+        评估跳变。
+        """
+        score = self._smoothed_score()
+        if score is None:
             return {"score": None, "level": "尚未评估", "reason": "",
                     "updated_at": None, "eval_count": 0}
-        return {"score": row["score"], "level": row["level"],
-                "reason": row.get("reason", ""),
-                "updated_at": row.get("created_at"),
+        row = self._store.latest()
+        return {"score": score, "level": level_for(score),
+                "reason": (row or {}).get("reason", ""),
+                "updated_at": (row or {}).get("created_at"),
                 "eval_count": self._store.count()}

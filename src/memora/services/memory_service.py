@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -53,6 +54,18 @@ def _bigrams(s: str) -> set[str]:
     return {s[i:i + 2] for i in range(max(0, len(s) - 1))}
 
 
+# 否定词表（v0.5.0 冲突检测）：高度相似文本两侧否定标记有无不一致
+# （一侧肯定、一侧否定）即判为疑似冲突（「喜欢喝奶茶」↔「不喜欢喝
+# 奶茶」）。规则判定、零成本、可测试；语义级换说法冲突（「住在杭州」
+# ↔「搬到上海」）不在本版规则面内，宁缺毋滥。
+_NEGATION_RE = re.compile(r"不|没|无|非|未|戒|改为|换成|取消|不再")
+
+
+def _negation_mismatch(a: str, b: str) -> bool:
+    """两段文本否定标记有无不一致（恰一侧含否定词）→ 疑似冲突。"""
+    return bool(_NEGATION_RE.search(a or "")) != bool(_NEGATION_RE.search(b or ""))
+
+
 class MemoryService:
 
     def __init__(
@@ -74,6 +87,21 @@ class MemoryService:
         self._vectors = vector_store
         self._embeddings = embedding_factory
         self._relations = relation_store
+        # 记忆变更钩子（v0.5.0）：确认/编辑/禁用/删除/过期等使用户记忆
+        # 集合变化时回调（容器接线到人格 memory_summary 重算）
+        self._on_changed: Callable[[], None] | None = None
+
+    def set_on_changed(self, hook: Callable[[], None]) -> None:
+        """设置记忆变更钩子（幂等覆盖；钩子异常只记日志、不影响主流程）。"""
+        self._on_changed = hook
+
+    def _notify_changed(self) -> None:
+        if self._on_changed is None:
+            return
+        try:
+            self._on_changed()
+        except Exception:
+            logger.exception("记忆变更钩子执行失败（不影响主流程）")
 
     # ── 抽取（设计书 §8.1）──
 
@@ -116,8 +144,25 @@ class MemoryService:
                    for t in no_memory_topics):
                 continue
             seen.add(content)
-            # 去重：与已有记忆高度相似则跳过（MVP 保守策略）
-            if self._store.find_similar(content):
+            # 去重与冲突检测（v0.5.0）：相似记忆分级处理——
+            # 包含关系（一方为另一段子串）视为真重复，静默跳过；
+            # 高重叠但不包含、且否定标记有无不一致（一侧肯定一侧否定）
+            # 判为疑似冲突：带 conflict_with 入库为候选，等用户在记忆页
+            # 裁决「合并/覆盖/并存」（自动确认开关不豁免）。
+            similar = self._store.find_similar(content)
+            is_dup = False
+            conflicts: list[str] = []
+            for s in similar:
+                sc = s.get("content", "")
+                if content in sc or sc in content:
+                    is_dup = True
+                    break
+                if s.get("id") and s["id"] not in conflicts \
+                        and _negation_mismatch(content, sc):
+                    conflicts.append(s["id"])
+            # 真重复（包含关系）或相似但无冲突信号：维持保守去重（跳过，
+            # 防语义重复膨胀）；仅否定不一致的相似对作为冲突候选入库。
+            if is_dup or (similar and not conflicts):
                 continue
 
             conf = max(0.0, min(1.0, float(c.get("confidence", 0.5))))
@@ -135,13 +180,14 @@ class MemoryService:
                 sensitive = True
 
             # 生效判定（设计书 §5.3-3/5 + 审查意见 #1）：
-            # 硬门槛——敏感内容（含重扫命中）、边界类**永远**需人工确认
-            # （「自动确认」开关不豁免），防止健康/财务/身份等敏感信息
-            # 被静默写入；软门槛——低置信度、模型抽取的记忆默认进候选，
-            # 开启「自动确认新记忆」时直接生效（用户自担抽取误差）。
+            # 硬门槛——敏感内容（含重扫命中）、边界类、冲突候选**永远**
+            # 需人工确认（「自动确认」开关不豁免），防止健康/财务/身份
+            # 等敏感信息被静默写入、矛盾记忆未经裁决直接生效；
+            # 软门槛——低置信度、模型抽取的记忆默认进候选，开启
+            # 「自动确认新记忆」时直接生效（用户自担抽取误差）。
             auto_confirm = bool(self._settings.get("memory_auto_confirm", False))
             hard_gate = (sensitive or mtype == "boundary"
-                         or bool(bnd_rescan))
+                         or bool(bnd_rescan) or bool(conflicts))
             soft_gate = conf < 0.85 or c.get("source") == "llm"
             requires_confirmation = hard_gate or (soft_gate and not auto_confirm)
             status = "candidate" if requires_confirmation else "confirmed"
@@ -167,16 +213,23 @@ class MemoryService:
                 "status": status,
                 "requires_confirmation": requires_confirmation,
                 "expires_at": expires_at,
+                # 抽取来源（v0.5.0）：rule = 规则路 / llm = 模型路；
+                # 「自动记住」标记据此展示（规则路且已确认 = 未经用户确认）
+                "source": c.get("source", "") or "",
+                # 冲突记忆 ID 列表（v0.5.0）：非空时前端弹出裁决对话框
+                "conflict_with": conflicts[:3],
             }
             saved = self._store.insert(record)
             if saved:
                 inserted.append(saved)
+                # 审计不写记忆正文（v0.5.0 隐私加固）：只留类型/置信度/来源
                 self._audit.add(
                     "memory.confirmed" if status == "confirmed"
                     else "memory.candidate_created",
                     object_type="memory", object_id=saved["id"],
-                    detail={"type": mtype, "content": content[:80],
-                            "confidence": conf, "source": c.get("source", "")},
+                    detail={"type": mtype, "confidence": conf,
+                            "source": c.get("source", ""),
+                            "conflict": bool(conflicts)},
                     actor="system")
 
         if inserted:
@@ -421,11 +474,13 @@ class MemoryService:
             expires = ""
         self._store.update(memory_id, status="confirmed",
                            requires_confirmation=False, expires_at=expires)
+        # 审计不写记忆正文（v0.5.0 隐私加固）：只留类型便于追溯
         self._audit.add("memory.confirmed", object_type="memory",
                         object_id=memory_id,
-                        detail={"content": m.get("content", "")[:80]})
+                        detail={"type": mtype})
         self._enqueue_embed([memory_id])
         self._enqueue_graph([memory_id])
+        self._notify_changed()
         return self._store.get(memory_id)
 
     def update_content(self, memory_id: str, content: str) -> dict | None:
@@ -433,14 +488,15 @@ class MemoryService:
         if not m or m["status"] == "deleted":
             return None
         self._store.update(memory_id, content=content[:200])
+        # 审计不写新旧正文（v0.5.0 隐私加固）
         self._audit.add("memory.updated", object_type="memory",
                         object_id=memory_id,
-                        detail={"old": m.get("content", "")[:80],
-                                "new": content[:80]})
+                        detail={"type": m.get("type", "")})
         # 内容已变：作废旧向量，重新入队向量化
         if self._vectors is not None:
             self._vectors.delete([memory_id])
         self._enqueue_embed([memory_id])
+        self._notify_changed()
         return self._store.get(memory_id)
 
     def set_scope(self, memory_id: str, scope: str) -> dict | None:
@@ -458,7 +514,7 @@ class MemoryService:
             self._audit.add("memory.scope_changed", object_type="memory",
                             object_id=memory_id,
                             detail={"scope": scope,
-                                    "content": m.get("content", "")[:80]})
+                                    "type": m.get("type", "")})
         return self._store.get(memory_id)
 
     def disable(self, memory_id: str) -> dict | None:
@@ -472,6 +528,7 @@ class MemoryService:
             self._vectors.delete([memory_id])
         if self._relations is not None:
             self._relations.delete_for(memory_id)
+        self._notify_changed()
         return self._store.get(memory_id)
 
     def delete(self, memory_id: str) -> bool:
@@ -481,13 +538,15 @@ class MemoryService:
             return False
         ok = self._store.delete(memory_id)
         if ok:
+            # 审计不写记忆正文（v0.5.0 隐私加固）
             self._audit.add("memory.deleted", object_type="memory",
                             object_id=memory_id,
-                            detail={"content": m.get("content", "")[:80]})
+                            detail={"type": m.get("type", "")})
             if self._vectors is not None:
                 self._vectors.delete([memory_id])
             if self._relations is not None:
                 self._relations.delete_for(memory_id)
+            self._notify_changed()
         return ok
 
     def restore_expired(self, memory_id: str) -> dict | None:
@@ -504,7 +563,8 @@ class MemoryService:
         self._store.update(memory_id, status="candidate", expires_at=expires)
         self._audit.add("memory.restored", object_type="memory",
                         object_id=memory_id,
-                        detail={"content": m.get("content", "")[:80]})
+                        detail={"type": m.get("type", "")})
+        self._notify_changed()
         return self._store.get(memory_id)
 
     def purge(self, memory_id: str) -> bool:
@@ -520,12 +580,59 @@ class MemoryService:
             return False
         self._audit.add("memory.purged", object_type="memory",
                         object_id=memory_id,
-                        detail={"content": m.get("content", "")[:80]})
+                        detail={"type": m.get("type", "")})
         if self._vectors is not None:
             self._vectors.delete([memory_id])
         if self._relations is not None:
             self._relations.delete_for(memory_id)
+        self._notify_changed()
         return True
+
+    def resolve_conflict(self, memory_id: str, action: str,
+                         merged_content: str = "") -> dict | None:
+        """冲突裁决（v0.5.0）：用户对冲突候选选择 合并/覆盖/并存。
+
+        - merge：本记忆内容改为合并后文本并生效，冲突记忆软删除；
+        - overwrite：本记忆直接生效，冲突记忆软删除；
+        - coexist：本记忆生效，冲突记忆保留不动。
+        裁决后清除冲突标记；生效复用 confirm 的按类型 TTL 与向量/图谱
+        入队。非法动作、非冲突记忆或缺合并文本返回 None。
+        """
+        if action not in ("merge", "overwrite", "coexist"):
+            return None
+        m = self._store.get(memory_id)
+        if not m or m["status"] == "deleted" or not m.get("conflict_with"):
+            return None
+        with_ids = [i for i in m["conflict_with"] if self._store.get(i)]
+        if action == "merge":
+            new_content = (merged_content or "").strip()
+            if not new_content:
+                return None
+            # 内容已变：先作废旧向量（confirm 会重新入队向量化）
+            self._store.update(memory_id, content=new_content[:200],
+                               conflict_with=[])
+            if self._vectors is not None:
+                self._vectors.delete([memory_id])
+        else:
+            self._store.update(memory_id, conflict_with=[])
+        result = self.confirm(memory_id)
+        if result is None:
+            return None
+        if action in ("merge", "overwrite"):
+            # 冲突记忆被新记忆取代后不再保留：软删除并清理索引
+            for cid in with_ids:
+                self._store.delete(cid)
+                if self._vectors is not None:
+                    self._vectors.delete([cid])
+                if self._relations is not None:
+                    self._relations.delete_for(cid)
+        # 审计不写记忆正文（v0.5.0 隐私加固）
+        self._audit.add("memory.conflict_resolved", object_type="memory",
+                        object_id=memory_id,
+                        detail={"action": action, "with": with_ids,
+                                "type": m.get("type", "")})
+        self._notify_changed()
+        return self._store.get(memory_id)
 
     def delete_session_scoped(self, session_id: str) -> list[dict]:
         """级联清理：软删除某会话名下全部「仅本会话」记忆（全局记忆保留）。
@@ -539,16 +646,17 @@ class MemoryService:
         for m in items:
             if self._store.delete(m["id"]):
                 deleted.append(m)
+                # 审计不写记忆正文（v0.5.0 隐私加固）：保留级联标记
                 self._audit.add("memory.deleted", object_type="memory",
                                 object_id=m["id"],
-                                detail={"content": m.get("content", "")[:80],
-                                        "cascade": "session_deleted"})
+                                detail={"cascade": "session_deleted"})
         if deleted:
             if self._vectors is not None:
                 self._vectors.delete([m["id"] for m in deleted])
             if self._relations is not None:
                 for m in deleted:
                     self._relations.delete_for(m["id"])
+            self._notify_changed()
             logger.info("会话删除级联：清理 %d 条「仅本会话」记忆（会话 %s）",
                         len(deleted), session_id)
         return deleted
@@ -556,13 +664,31 @@ class MemoryService:
     # ── 衰减与过期（设计书 §7.3）──
 
     def apply_decay(self) -> int:
-        return self._store.mark_expired()
+        n = self._store.mark_expired()
+        if n:
+            # 过期改变已确认活跃集 → 人格记忆摘要需重算（v0.5.0）
+            self._notify_changed()
+        return n
 
     def list_all(self, status: str | None = None, mtype: str | None = None,
                  limit: int = 200, offset: int = 0,
                  q: str | None = None) -> list[dict]:
-        return self._store.list_memories(status=status, mtype=mtype,
-                                         limit=limit, offset=offset, q=q)
+        items = self._store.list_memories(status=status, mtype=mtype,
+                                          limit=limit, offset=offset, q=q)
+        # 冲突候选附带冲突记忆详情（v0.5.0）：前端裁决对话框需要并排
+        # 展示旧记忆；已删除的冲突记忆不再返回。
+        for m in items:
+            if m.get("conflict_with"):
+                slim = []
+                for cid in m["conflict_with"]:
+                    other = self._store.get(cid)
+                    if other and other["status"] != "deleted":
+                        slim.append({"id": cid,
+                                     "content": other.get("content", ""),
+                                     "type": other.get("type", ""),
+                                     "status": other.get("status", "")})
+                m["conflicts"] = slim
+        return items
 
     def stats(self) -> dict:
         return self._store.stats()

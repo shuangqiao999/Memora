@@ -50,6 +50,9 @@ export default function MemoryPage({
   const [editingId, setEditingId] = useState<string>("");
   const [editText, setEditText] = useState("");
   const [loading, setLoading] = useState(true);
+  // 冲突裁决对话框（v0.5.0）：当前裁决的记忆 + 合并文本
+  const [conflictFor, setConflictFor] = useState<MemoryItem | null>(null);
+  const [mergeText, setMergeText] = useState("");
 
   // 搜索框防抖：停止输入 300ms 后再发请求
   useEffect(() => {
@@ -111,6 +114,31 @@ export default function MemoryPage({
       await api.patchMemory(id, editText.trim());
       setEditingId("");
     }, "记忆已更新");
+
+  // ── 冲突裁决（v0.5.0）：合并 / 覆盖 / 并存 ──
+
+  const openConflict = (m: MemoryItem) => {
+    setConflictFor(m);
+    setMergeText(m.content);
+  };
+
+  const resolveConflict = async (
+    action: "merge" | "overwrite" | "coexist",
+  ) => {
+    if (!conflictFor) return;
+    if (action === "merge" && !mergeText.trim()) {
+      showToast("err", "请先填写合并后的文本");
+      return;
+    }
+    const target = conflictFor;
+    await act(
+      () => api.resolveConflict(target.id, action, mergeText.trim()),
+      action === "merge" ? "已合并为一条记忆并生效"
+        : action === "overwrite" ? "新记忆已生效，冲突旧记忆已删除"
+          : "两条记忆都已保留",
+    );
+    setConflictFor(null);
+  };
 
   return (
     <div className="flex-1 overflow-y-auto">
@@ -209,6 +237,14 @@ export default function MemoryPage({
                   {m.sensitivity === "sensitive" && (
                     <Badge color="rose">敏感</Badge>
                   )}
+                  {(m.conflict_with?.length ?? 0) > 0 && (
+                    <Badge color="rose">冲突待裁决</Badge>
+                  )}
+                  {m.status === "confirmed" && m.source === "rule" && (
+                    <span title="这条记忆由 AI 按规则自动记住，未经你逐条确认；不想要可直接点「删除」撤销">
+                      <Badge color="sky">自动记住</Badge>
+                    </span>
+                  )}
                   {m.status !== "confirmed" && (
                     <Badge color={m.status === "disabled" ? "slate" : "amber"}>
                       {STATUS_LABEL[m.status] || m.status}
@@ -301,15 +337,32 @@ export default function MemoryPage({
                   ) : (
                     <>
                       {(m.status === "candidate" || m.status === "disabled") && (
-                        <button
-                          className="btn-primary !py-1 text-xs"
-                          onClick={() => act(() => api.confirmMemory(m.id), "记忆已确认")}
-                        >
-                          {m.status === "disabled" ? "恢复使用" : "确认采纳"}
-                        </button>
+                        (m.conflict_with?.length ?? 0) > 0 ? (
+                          <button
+                            className="btn-primary !py-1 text-xs"
+                            onClick={() => openConflict(m)}
+                          >
+                            裁决冲突
+                          </button>
+                        ) : (
+                          <button
+                            className="btn-primary !py-1 text-xs"
+                            onClick={() => act(() => api.confirmMemory(m.id), "记忆已确认")}
+                          >
+                            {m.status === "disabled" ? "恢复使用" : "确认采纳"}
+                          </button>
+                        )
                       )}
                       {m.status === "confirmed" && (
                         <>
+                          {(m.conflict_with?.length ?? 0) > 0 && (
+                            <button
+                              className="btn-primary !py-1 text-xs"
+                              onClick={() => openConflict(m)}
+                            >
+                              裁决冲突
+                            </button>
+                          )}
                           <button
                             className="btn-ghost !py-1 text-xs"
                             onClick={() => startEdit(m)}
@@ -369,12 +422,90 @@ export default function MemoryPage({
         <div className="text-[11px] text-slate-600 leading-relaxed px-1 pb-4">
           说明：「待确认」的记忆不会参与对话；只有你确认采纳后，AI 才会在聊天中参考它们。
           敏感内容（健康、财务、身份等）与边界规则始终需要你逐条确认。
+          与已有记忆矛盾的新记忆会标为「冲突待裁决」，由你选择 合并/覆盖/并存。
+          带「自动记住」标记的是 AI 按规则自动记下的，未经你逐条确认，可随时删除撤销。
           14 天未确认的候选会自动转入「已过期」——在「已过期」视图可恢复（重新计 14 天）
           或彻底删除，不会静默消失。
           作用域：「全局」记忆在所有会话中都可被参考；「仅本会话」记忆只在抽取它的会话里使用，
           不会出现在其他会话（含 QQ 群聊/私聊）中。
         </div>
       </div>
+
+      {/* 冲突裁决对话框（v0.5.0） */}
+      {conflictFor && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          onClick={() => setConflictFor(null)}
+        >
+          <div
+            className="card max-w-lg w-full !p-5 space-y-3 max-h-[85vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-sm font-medium text-slate-200">
+              ⚠️ 记忆冲突裁决
+            </div>
+            <div className="text-xs text-slate-400 leading-relaxed">
+              AI 抽到的新记忆与已有记忆相互矛盾，请选择处理方式：
+            </div>
+            <div>
+              <div className="text-xs text-slate-500 mb-1">新记忆（待裁决）</div>
+              <div className="text-sm text-slate-200 bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 leading-relaxed">
+                {conflictFor.content}
+              </div>
+            </div>
+            {(conflictFor.conflicts ?? []).map((c) => (
+              <div key={c.id}>
+                <div className="text-xs text-slate-500 mb-1">
+                  冲突的已有记忆（{TYPE_LABEL[c.type] || c.type}）
+                </div>
+                <div className="text-sm text-slate-300 bg-slate-900/60 border border-slate-800 rounded-lg px-3 py-2 leading-relaxed">
+                  {c.content}
+                </div>
+              </div>
+            ))}
+            <div>
+              <div className="text-xs text-slate-500 mb-1">
+                合并文本（选「合并」时生效，可手动编辑）
+              </div>
+              <textarea
+                value={mergeText}
+                onChange={(e) => setMergeText(e.target.value)}
+                rows={2}
+                className="input resize-none"
+              />
+            </div>
+            <div className="flex flex-wrap gap-2 justify-end pt-1">
+              <button
+                className="btn-ghost !py-1 text-xs"
+                onClick={() => setConflictFor(null)}
+              >
+                取消
+              </button>
+              <button
+                className="btn-ghost !py-1 text-xs"
+                title="两条记忆都保留，AI 自行斟酌"
+                onClick={() => resolveConflict("coexist")}
+              >
+                并存
+              </button>
+              <button
+                className="btn-ghost !py-1 text-xs"
+                title="新记忆生效，冲突的旧记忆删除"
+                onClick={() => resolveConflict("overwrite")}
+              >
+                覆盖
+              </button>
+              <button
+                className="btn-primary !py-1 text-xs"
+                title="按上面的合并文本生效一条新记忆，冲突的旧记忆删除"
+                onClick={() => resolveConflict("merge")}
+              >
+                合并
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

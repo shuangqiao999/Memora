@@ -73,6 +73,13 @@ export default function PrivacyPage({
   };
 
   const doExport = async () => {
+    // 明文导出明示（v0.5.0）：导出前弹窗提醒文件未加密
+    if (!window.confirm(
+      "导出文件为明文 JSON（含聊天记录、记忆内容与人格档案，未加密），"
+      + "请妥善保管。确定继续导出吗？",
+    )) {
+      return;
+    }
     try {
       await api.exportData();
       showToast("ok", "数据已导出为 JSON 文件");
@@ -266,7 +273,8 @@ export default function PrivacyPage({
             </button>
           </div>
           <div className="text-[11px] text-slate-600">
-            导出内容：会话、消息（解密后明文，请妥善保管）、记忆、人格文件、审计日志。
+            导出内容：会话、消息（解密后明文，请妥善保管）、记忆、人格文件、审计日志；
+            文件开头附带明文警示声明（privacy_notice）。
             删除操作不可恢复，仅保留一条删除审计记录。
           </div>
         </div>

@@ -76,6 +76,13 @@ class Services:
             self.intimacies, self.session_service, lambda: self.get_llm())
         self.orchestrator = Orchestrator(self)
 
+        # 记忆变更 → 人格 memory_summary 重算（v0.5.0）：确认/编辑/禁用/
+        # 删除/彻底删除/恢复/级联/过期后摘要同步刷新，避免摘要停留在
+        # 旧记忆集合；钩子内部异常只记日志，绝不影响用户操作主流程。
+        self.memory_service.set_on_changed(
+            lambda: self.persona_service.refresh_memory_summary(
+                self.memories.active_confirmed()))
+
         # 启动时执行一次留存清理与过期处理（设计书 §6.1）
         try:
             removed = self.session_service.cleanup_retention()
@@ -145,6 +152,10 @@ class Services:
         profile = self.personas.get_profile("local")
         return {
             "app": "Memora",
+            # 明文导出声明（v0.5.0）：导出文件未加密，随文件携带提醒
+            "privacy_notice": ("本文件为明文导出：包含你的聊天记录、记忆内容、"
+                               "人格档案与亲密度历史，未经加密。请妥善保管，"
+                               "勿在公共或他人设备上打开。"),
             "exported_at": datetime.now().isoformat(timespec="seconds"),
             "settings": self.settings.get_all(),
             "sessions": self.sessions.all_sessions_for_export(),

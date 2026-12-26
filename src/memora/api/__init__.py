@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from .. import __version__
 from ..bot.qq_bot import QQBotRunner
 from ..config import config
+from ..core.logmask import install_mask_filter
 from ..services.container import Services
 from ..services.worker import worker_loop
 from . import routes
@@ -22,9 +23,13 @@ logger = logging.getLogger(__name__)
 
 def create_app(services: Services | None = None) -> FastAPI:
     svc = services or Services()
+    # 日志脱敏（v0.5.0）：模块导入期先装一次；lifespan 启动时再装
+    # 一次（幂等），覆盖 uvicorn.run 之后才创建的处理器。
+    install_mask_filter()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        install_mask_filter()
         stop = asyncio.Event()
         task = asyncio.create_task(worker_loop(svc, stop))
         # QQ 机器人：按持久化配置自动启动（独立守护线程，不阻塞）
