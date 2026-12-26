@@ -91,6 +91,39 @@ async def test_semantic_recall_without_bigram_overlap(svc):
     assert "city" not in ids   # 无关记忆被余弦距离阈值过滤
 
 
+async def test_knn_oversamples_before_scope_filter(svc, monkeypatch):
+    """审查意见 #7：全局 KNN 索引被其他会话的「仅本会话」记忆挤占时，
+    过采样 3×top_k 再按可见性过滤，本会话可见的全局记忆仍被召回。"""
+    from memora.config import config
+    monkeypatch.setattr(config, "vector_top_k", 2)
+
+    fake = FakeEmbedder()
+    b1, b2, b3 = "B会话的猫私密事一", "B会话的猫私密事二", "B会话的猫话题三"
+    a1 = "A会话的全局猫记忆"
+    # B 会话三条记忆向量最贴近查询（占据最近邻），A 的全局记忆排第四；
+    # top_k=2 时直接取最近邻会全是 B 的会话记忆 → 全局记忆被挤掉
+    fake.vectors.update({
+        b1: [0.999, 0.014, 0.0, 0.0, 0.0],
+        b2: [0.998, 0.028, 0.0, 0.0, 0.0],
+        b3: [0.997, 0.042, 0.0, 0.0, 0.0],
+        a1: [0.990, 0.050, 0.0, 0.0, 0.0],
+    })
+    for mid, content, scope, sid in [
+            ("b1", b1, "session", "B"), ("b2", b2, "session", "B"),
+            ("b3", b3, "session", "B"), ("a1", a1, "global", "A")]:
+        svc.memories.insert({"id": mid, "type": "fact", "content": content,
+                             "confidence": 0.9, "status": "confirmed",
+                             "scope": scope, "session_id": sid})
+    _attach(svc, fake)
+    await svc.memory_service.embed_backfill()
+    assert svc.vectors.count() == 4
+
+    res = await svc.memory_service.search_hybrid(QUERY, session_id="A")
+    ids = [m["id"] for m in res]
+    assert "a1" in ids                            # 全局记忆未被挤掉
+    assert not any(i.startswith("b") for i in ids)  # B 的会话记忆不串扰
+
+
 async def test_backfill_idempotent_and_orphan_pruned(svc):
     _confirmed(svc, "cat", CAT)
     _confirmed(svc, "city", CITY)

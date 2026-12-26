@@ -1,4 +1,9 @@
-"""记忆存储 — memories CRUD（设计书 §3.2 记忆卡片模型）。"""
+"""记忆存储 — memories CRUD（设计书 §3.2 记忆卡片模型）。
+
+content/detail 字段级 AES-256-GCM 加密存储（审查意见 #6：敏感记忆的
+静态保护不应弱于消息内容）；crypto.decrypt 兼容明文直通，历史数据
+在启动迁移（encrypt_plaintext_legacy）前照常可读。
+"""
 from __future__ import annotations
 
 import json
@@ -6,6 +11,8 @@ import sqlite3
 import uuid
 from datetime import datetime
 from typing import Any
+
+from ..core import crypto
 
 MEMORY_TYPES = ("fact", "preference", "event", "emotion", "relationship", "boundary")
 MEMORY_STATUS = ("candidate", "confirmed", "disabled", "deleted", "expired")
@@ -45,8 +52,8 @@ class MemoryStore:
                     item.get("user_id", "local"),
                     item.get("session_id", ""),
                     item["type"] if item.get("type") in MEMORY_TYPES else "fact",
-                    item.get("content", "")[:200],
-                    item.get("detail", "")[:500],
+                    crypto.encrypt(item.get("content", "")[:200]),
+                    crypto.encrypt(item.get("detail", "")[:500]),
                     json.dumps(item.get("source_message_ids", []),
                                ensure_ascii=False),
                     float(item.get("confidence", 0.5)),
@@ -85,10 +92,17 @@ class MemoryStore:
             sql += " AND type = ?"
             params.append(mtype)
         if q and q.strip():
-            # 关键词搜索：记忆内容 + 原话引用（detail）一起匹配
-            sql += " AND (content LIKE ? OR detail LIKE ?)"
-            like = f"%{q.strip()}%"
-            params.extend([like, like])
+            # 关键词搜索：记忆内容 + 原话引用（detail）一起匹配。
+            # 内容加密落库后 SQL LIKE 无法作用于密文 → 取回解密后
+            # 在 Python 侧过滤（个人库规模，成本可忽略）。
+            sql += " ORDER BY updated_at DESC"
+            rows = self._conn.execute(sql, params).fetchall()
+            needle = q.strip().casefold()
+            hits = [self._row_to_dict(r) for r in rows]
+            hits = [m for m in hits
+                    if needle in (m.get("content") or "").casefold()
+                    or needle in (m.get("detail") or "").casefold()]
+            return hits[offset:offset + limit]
         sql += " ORDER BY updated_at DESC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
         rows = self._conn.execute(sql, params).fetchall()
@@ -126,6 +140,8 @@ class MemoryStore:
                 continue
             if k == "source_message_ids" and isinstance(v, list):
                 v = json.dumps(v, ensure_ascii=False)
+            if k in ("content", "detail"):
+                v = crypto.encrypt(str(v))
             if k == "requires_confirmation" or k == "locked":
                 v = int(bool(v))
             sets.append(f"{k} = ?")
@@ -206,9 +222,37 @@ class MemoryStore:
         with self._conn as conn:
             conn.execute("DELETE FROM memories")
 
+    def encrypt_plaintext_legacy(self) -> int:
+        """一次性迁移：把历史明文记忆的 content/detail 加密（幂等）。
+
+        启动维护时调用；crypto.encrypt 对空串与已加密值直通，
+        密钥不可用时降级不动数据。返回实际加密的行数。
+        """
+        rows = self._conn.execute(
+            "SELECT id, content, detail FROM memories").fetchall()
+        n = 0
+        with self._conn as conn:
+            for r in rows:
+                content = r["content"] or ""
+                detail = r["detail"] or ""
+                # 已加密值直通（encrypt 不识别前缀，重复加密会破坏数据）
+                new_content = (content if crypto.is_encrypted(content)
+                               else crypto.encrypt(content))
+                new_detail = (detail if crypto.is_encrypted(detail)
+                              else crypto.encrypt(detail))
+                if (new_content, new_detail) != (content, detail):
+                    conn.execute(
+                        "UPDATE memories SET content = ?, detail = ? "
+                        "WHERE id = ?", (new_content, new_detail, r["id"]))
+                    n += 1
+        return n
+
     @staticmethod
     def _row_to_dict(row) -> dict:
         d = dict(row)
+        # 字段级解密（明文直通，兼容未迁移的历史数据）
+        d["content"] = crypto.decrypt(d.get("content") or "")
+        d["detail"] = crypto.decrypt(d.get("detail") or "")
         try:
             d["source_message_ids"] = json.loads(d.get("source_message_ids") or "[]")
         except Exception:

@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     emotion       TEXT NOT NULL DEFAULT '',
     relation_stage TEXT NOT NULL DEFAULT 'acquaintance',
     intimacy      INTEGER NOT NULL DEFAULT 0,
-    memory_disabled INTEGER NOT NULL DEFAULT 0
+    memory_disabled INTEGER NOT NULL DEFAULT 0,
+    extract_upto  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -196,6 +197,7 @@ class Database:
 
         - memories.scope：记忆作用域（global = 所有会话可用 / session = 仅来源会话）
         - sessions.memory_disabled：无痕会话标记（不读不写长期记忆）
+        - sessions.extract_upto：记忆增量抽取位点（已抽取到的消息 rowid）
         """
         def _cols(table: str) -> set[str]:
             return {r["name"] for r in
@@ -209,6 +211,10 @@ class Database:
             conn.execute("ALTER TABLE sessions ADD COLUMN "
                          "memory_disabled INTEGER NOT NULL DEFAULT 0")
             logger.info("数据库迁移：sessions 新增 memory_disabled 列")
+        if "extract_upto" not in _cols("sessions"):
+            conn.execute("ALTER TABLE sessions ADD COLUMN "
+                         "extract_upto INTEGER NOT NULL DEFAULT 0")
+            logger.info("数据库迁移：sessions 新增 extract_upto 列")
 
     def close(self) -> None:
         if self._conn:

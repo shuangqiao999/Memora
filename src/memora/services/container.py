@@ -80,9 +80,10 @@ class Services:
         try:
             removed = self.session_service.cleanup_retention()
             expired = self.memory_service.apply_decay()
-            if removed or expired:
-                logger.info("启动维护：清理消息 %d 条，过期记忆 %d 条",
-                            removed, expired)
+            encrypted = self.memories.encrypt_plaintext_legacy()
+            if removed or expired or encrypted:
+                logger.info("启动维护：清理消息 %d 条，过期记忆 %d 条，"
+                            "加密历史明文记忆 %d 条", removed, expired, encrypted)
         except Exception:
             logger.exception("启动维护任务失败")
 

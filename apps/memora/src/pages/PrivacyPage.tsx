@@ -132,8 +132,10 @@ export default function PrivacyPage({
           <SettingRow
             label="自动确认新记忆"
             desc={
-              "开启后，新抽取的记忆直接生效、不再逐条手动确认（省去点击）。" +
-              "代价：抽错的内容也可能直接进入对话参考；你仍可随时到「记忆」页禁用或删除。"
+              "开启后，新抽取的非敏感记忆直接生效、不再逐条手动确认（省去点击）。" +
+              "敏感内容（健康、财务、身份等）与边界规则（你要求不再提及的话题）" +
+              "始终需要人工确认，此开关不能豁免。" +
+              "抽错的内容仍可随时到「记忆」页禁用或删除。"
             }
           >
             <Toggle
@@ -203,7 +205,7 @@ export default function PrivacyPage({
             />
           </SettingRow>
           <div>
-            <label className="label">不记忆的话题（这些话题永远不会被抽取为记忆）</label>
+            <label className="label">不记忆的话题（含这些话题的记忆卡片不会入库）</label>
             <div className="flex flex-wrap gap-1.5 mb-2">
               {form.no_memory_topics.map((t) => (
                 <span
@@ -235,6 +237,11 @@ export default function PrivacyPage({
                 添加
               </button>
             </div>
+            <p className="text-[11px] text-slate-600 mt-1.5">
+              说明：过滤发生在抽取结果入库前——「不落库」不等于「不发送」。
+              开启「模型辅助抽取」时，对话原文仍会发送给所选模型用于抽取，
+              只是命中话题的记忆不会保存。
+            </p>
           </div>
         </div>
 

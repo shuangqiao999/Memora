@@ -79,9 +79,10 @@ def extract_rules(text: str) -> list[dict]:
                 add("fact", f"希望被称为「{name}」", 0.9, "normal", "name")
                 add("preference", f"喜欢的称呼：{name}", 0.85, "normal", "address")
 
-    # 生日
+    # 生日（审查意见 #3：生日是稳定事实而非事件——fact 型不挂 TTL、
+    # 衰减极慢，避免半年后生日记忆自动过期/掉出检索排名）
     for m in _BIRTHDAY_RE.finditer(text):
-        add("event", f"生日是 {m.group(1)}", 0.9, "normal", "birthday")
+        add("fact", f"生日是 {m.group(1)}", 0.9, "normal", "birthday")
 
     # 喜好
     for m in _LIKE_RE.finditer(text):

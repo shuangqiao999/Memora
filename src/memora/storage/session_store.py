@@ -95,6 +95,13 @@ class SessionStore:
                 "updated_at = ? WHERE id = ?",
                 (crypto.encrypt(summary), upto_message_id, _now(), session_id))
 
+    def set_extract_upto(self, session_id: str, rowid: int) -> None:
+        """推进记忆增量抽取位点（已抽取到的消息 rowid；审查意见 #2）。"""
+        with self._conn as conn:
+            conn.execute(
+                "UPDATE sessions SET extract_upto = ? WHERE id = ?",
+                (int(rowid), session_id))
+
     def get_summary(self, session_id: str) -> str:
         row = self._conn.execute(
             "SELECT summary_enc, summary_upto FROM sessions WHERE id = ?",

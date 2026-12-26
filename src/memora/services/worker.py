@@ -73,12 +73,22 @@ async def _handle_extract(svc, payload: dict) -> None:
     session_id = payload.get("session_id", "")
     if not session_id:
         return
+    # 增量抽取（审查意见 #2）：只取会话上次抽取位点之后的新消息，
+    # 杜绝滑动窗口对同一批对话的重复抽取与语义重复膨胀。
+    # 抽取失败时位点不推进（任务标记失败），下轮任务自动补上。
+    session = svc.sessions.get_session(session_id) or {}
+    after = int(session.get("extract_upto") or 0)
     messages = svc.sessions.get_messages(
-        session_id, limit=config.extraction_transcript_limit * 2)
+        session_id, limit=config.extraction_transcript_limit * 2,
+        after_id=after)
+    if not messages:
+        return
     transcript = [{"role": m["role"], "content": m["content"]}
                   for m in messages if m.get("content")]
     inserted = await svc.memory_service.extract(
-        session_id, transcript, payload.get("message_ids") or [])
+        session_id, transcript, [m["message_id"] for m in messages])
+    svc.sessions.set_extract_upto(
+        session_id, max(int(m["id"]) for m in messages))
     if not inserted:
         return
     confirmed = [m for m in inserted if m.get("status") == "confirmed"]

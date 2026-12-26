@@ -27,6 +27,16 @@ _TTL_DAYS = {
     "event": 180,
 }
 
+# 待确认候选的有效期（审查意见 #4）：超时未确认自动过期，
+# 防止候选积压导致记忆系统实质休眠；用户确认时按类型重新计时。
+_CANDIDATE_TTL_DAYS = 14
+
+# 时间衰减半衰期（天，审查意见 #3）：情绪/事件正常衰减；
+# 事实/偏好/边界/关系属长期稳定记忆，极慢衰减（365 天），
+# 避免生日、称呼、边界规则等随时间掉出检索排名。
+_HALFLIFE_DAYS = {"emotion": 30.0, "event": 30.0}
+_HALFLIFE_DEFAULT = 365.0
+
 # 回填前的维度探测文本（一次轻量调用，用于发现同名模型的维度变化）
 _PROBE_TEXT = "memora 向量索引维度探测"
 
@@ -114,20 +124,25 @@ class MemoryService:
             sensitive = c.get("sensitivity") == "sensitive"
             mtype = c.get("type") if c.get("type") in MEMORY_TYPES else "fact"
 
-            # 生效判定（设计书 §5.3-3/5）：低置信度、敏感、边界类 → 候选待确认；
-            # 规则路高置信非敏感 → 自动生效（用户仍可在记忆中心撤销）。
-            # 「自动确认新记忆」开启时跳过待确认门槛（用户自担抽取误差）。
+            # 生效判定（设计书 §5.3-3/5 + 审查意见 #1）：
+            # 硬门槛——敏感内容、边界类**永远**需人工确认（「自动确认」
+            # 开关不豁免），防止健康/财务/身份等敏感信息被静默写入；
+            # 软门槛——低置信度、模型抽取的记忆默认进候选，开启
+            # 「自动确认新记忆」时直接生效（用户自担抽取误差）。
             auto_confirm = bool(self._settings.get("memory_auto_confirm", False))
-            requires_confirmation = (
-                not auto_confirm
-                and (sensitive or mtype == "boundary" or conf < 0.85
-                     or c.get("source") == "llm")
-            )
+            hard_gate = sensitive or mtype == "boundary"
+            soft_gate = conf < 0.85 or c.get("source") == "llm"
+            requires_confirmation = hard_gate or (soft_gate and not auto_confirm)
             status = "candidate" if requires_confirmation else "confirmed"
 
-            expires_at = ""
-            if mtype in _TTL_DAYS:
+            # 有效期：候选 14 天未确认自动过期（防积压）；
+            # 已确认的按类型 TTL（情绪 30 天、事件 180 天，设计书 §7.3）。
+            if requires_confirmation:
+                expires_at = _iso(_now() + timedelta(days=_CANDIDATE_TTL_DAYS))
+            elif mtype in _TTL_DAYS:
                 expires_at = _iso(_now() + timedelta(days=_TTL_DAYS[mtype]))
+            else:
+                expires_at = ""
 
             record = {
                 "id": uuid.uuid4().hex[:16],
@@ -282,9 +297,19 @@ class MemoryService:
                 f"（{len(vec)}）不一致，正在自动重建索引")
             self._enqueue_backfill()
             return literal[:k]
-        knn = [(mid, d) for mid, d in
-               self._vectors.knn(vec, config.vector_top_k)
-               if d <= config.vector_max_distance]
+        # 过采样再过滤（审查意见 #7）：KNN 是全局索引，直接取 top_k 会被
+        # 其他会话的「仅本会话」记忆挤占名额；改取 3×top_k，先按距离阈值
+        # 与当前可见性（状态/作用域/过期）过滤，再截取 top_k 参与融合
+        knn: list[dict] = []
+        for mid, d in self._vectors.knn(vec, config.vector_top_k * 3):
+            if d > config.vector_max_distance:
+                continue
+            m = self._store.get(mid)
+            if not self._visible_in(m, session_id):
+                continue
+            knn.append(m)
+            if len(knn) >= config.vector_top_k:
+                break
         if not knn:
             return literal[:k]
 
@@ -294,12 +319,9 @@ class MemoryService:
         for rank, m in enumerate(literal):
             rrf[m["id"]] = rrf.get(m["id"], 0.0) + 1.0 / (config.rrf_k + rank + 1)
             by_id[m["id"]] = m
-        for rank, (mid, _d) in enumerate(knn):
+        for rank, m in enumerate(knn):
+            mid = m["id"]
             if mid not in by_id:
-                m = self._store.get(mid)
-                # KNN 不感知删除/禁用/过期/作用域——按当前状态与来源会话复核
-                if not self._visible_in(m, session_id):
-                    continue
                 by_id[mid] = m
             rrf[mid] = rrf.get(mid, 0.0) + 1.0 / (config.rrf_k + rank + 1)
         ordered = sorted(rrf.items(), key=lambda x: -x[1])
@@ -344,14 +366,17 @@ class MemoryService:
         # 前缀包含加成（用户消息开头往往是关键词）
         if len(query) >= 4 and query[:4] in text:
             overlap += 0.3
-        # 时间衰减：30 天半衰
+        # 时间衰减：按类型取半衰期（审查意见 #3）——情绪/事件 30 天正常
+        # 衰减，事实/偏好/边界/关系 365 天极慢衰减（稳定事实不掉排名）
         created = memory.get("created_at", "")
         recency = 1.0
         if created:
             try:
                 days = (datetime.now()
                         - datetime.fromisoformat(created)).days
-                recency = math.exp(-days / 30.0)
+                halflife = _HALFLIFE_DAYS.get(
+                    memory.get("type", ""), _HALFLIFE_DEFAULT)
+                recency = math.exp(-days / halflife)
             except ValueError:
                 pass
         conf_w = 0.5 + 0.5 * memory.get("confidence", 0.5)
@@ -363,8 +388,16 @@ class MemoryService:
         m = self._store.get(memory_id)
         if not m or m["status"] == "deleted":
             return None
+        # 确认时按类型重新计算有效期（审查意见 #4 配套）：候选不再受
+        # 14 天待确认时限约束；情绪/事件类获得全新的类型 TTL。
+        # 否则已过期候选被确认后会成为永不注入的「僵尸记忆」。
+        mtype = m.get("type", "fact")
+        if mtype in _TTL_DAYS:
+            expires = _iso(_now() + timedelta(days=_TTL_DAYS[mtype]))
+        else:
+            expires = ""
         self._store.update(memory_id, status="confirmed",
-                           requires_confirmation=False)
+                           requires_confirmation=False, expires_at=expires)
         self._audit.add("memory.confirmed", object_type="memory",
                         object_id=memory_id,
                         detail={"content": m.get("content", "")[:80]})
