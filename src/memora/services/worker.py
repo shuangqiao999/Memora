@@ -8,6 +8,7 @@
 - embed_backfill：向量索引全量回填 / 孤儿修剪（幂等）
 - graph_extract：图谱 LLM 关系边抽取（可选双轨，幂等）
 - intimacy_eval：亲密度自动评估（LLM 按最近聊天内容打分 -100~+100）
+- profile_generate：用户画像聚合生成（v0.7.0，生成 pending 候选待确认）
 """
 from __future__ import annotations
 
@@ -68,6 +69,10 @@ async def _dispatch(svc, job: dict) -> None:
         await svc.graph_service.extract_relations(payload.get("memory_ids") or [])
     elif kind == "intimacy_eval":
         await svc.intimacy_service.evaluate(payload.get("session_id", ""))
+    elif kind == "profile_generate":
+        # 用户画像生成（v0.7.0）：失败有界重试（fail 死信机制已就位），
+        # 任何失败路径都不触碰已有 active 画像
+        await svc.profile_service.run_generate()
     else:
         logger.warning("未知任务类型：%s", kind)
 

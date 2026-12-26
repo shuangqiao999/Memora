@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { IntimacyState, PersonaProfile, PersonaVersion } from "../types";
 import { Badge, EmptyState, SectionTitle, formatTime } from "../components";
+import UserProfileCard from "./UserProfileCard";
 
 interface Props {
   profile: PersonaProfile | null;
@@ -296,6 +297,9 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
             </div>
           )}
         </div>
+
+        {/* 用户画像块（v0.7.0：聚合已确认记忆，确认后注入） */}
+        <UserProfileCard showToast={showToast} />
 
         {/* 头部 */}
         <div className="card">

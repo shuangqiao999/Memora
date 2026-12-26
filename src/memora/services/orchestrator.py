@@ -139,11 +139,20 @@ class Orchestrator:
                                        "reason": m.get("_retrieval") or {}}
                                       for m in injected]}}
 
+        # ── 4b. 用户画像注入（v0.7.0：仅 active 未失效；无痕会话与
+        #     不记忆模式不读画像；危机高危已在上方模板快路短路，天然优先）──
+        profile_text = ""
+        if svc.settings.get("memory_enabled", True) and not memory_off:
+            try:
+                profile_text = svc.profile_service.injection_text()
+            except Exception:
+                logger.exception("用户画像读取失败（本轮跳过画像注入）")
+
         # ── 5/6. 人格编译 + Prompt 组装（设计书 §7.4 顺序）──
         profile = svc.persona_service.get_or_create()
         system_prompt = svc.persona_service.compile_system_prompt(
             profile["persona"], memories=injected, session_summary=summary,
-            safety=safety, emotion=emotion)
+            safety=safety, emotion=emotion, user_profile=profile_text)
 
         llm_messages = [{"role": "system", "content": system_prompt}]
         for m in context[:-1]:  # 最后一条即刚入库的用户消息

@@ -125,6 +125,7 @@ class PersonaService:
         session_summary: str = "",
         safety=None,
         emotion: str = "",
+        user_profile: str = "",
     ) -> str:
         st = persona.get("stable_traits", {}) or {}
         up = persona.get("user_preferences", {}) or {}
@@ -195,6 +196,12 @@ class PersonaService:
                 lines.append(
                     f"- [{tcn}{sens}｜置信度 {conf:.1f}] {m.get('content', '')}")
             parts.append("\n".join(lines))
+
+        # 5b. 用户画像（v0.7.0：用户确认的画像，仅校准沟通方式；
+        #     位于安全策略/危机护栏之后——危机模板优先；当前消息优先于画像）
+        if user_profile and user_profile.strip():
+            parts.append("\n".join(
+                [prompts.PROFILE_INJECTION_NOTE, user_profile.strip()]))
 
         # 6. 当前关系状态（来自自动亲密度评估，取代原手动 relationship_state）
         parts.append(self._intimacy_line())

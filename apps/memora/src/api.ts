@@ -3,7 +3,8 @@ import type {
   AuditEvent, ChatDoneEvent, ChatMemoryRef, ChatMetaEvent, DeadJob,
   EmbeddingConfig, IntimacyState,
   LLMConfig, MemoryItem, MemoryGraph, MemoryStats, PersonaProfile,
-  PersonaSuggestion, PersonaVersion, PrivacySettings, ProviderDef, QQConfig,
+  PersonaSuggestion, PersonaVersion, PrivacySettings,
+  UserProfileRow, UserProfileView, ProviderDef, QQConfig,
   SafetyResources, SessionItem, MessageItem, Stats,
 } from "./types";
 
@@ -144,6 +145,30 @@ export const api = {
 
   // 亲密度（只读：LLM 按最近聊天内容自动评估，不可手动修改）
   getIntimacy: () => req<IntimacyState>("/intimacy"),
+
+  // 用户画像（v0.7.0：聚合已确认记忆生成候选 → 用户确认 → 注入）
+  getProfile: () => req<UserProfileView>("/profile"),
+  generateProfile: () =>
+    req<{ ok: boolean; job_id?: string; dedup?: boolean; message?: string }>(
+      "/profile/generate",
+      { method: "POST" },
+    ),
+  confirmProfile: () => req<UserProfileView>("/profile/confirm", {
+    method: "POST",
+  }),
+  patchProfile: (p: {
+    summary?: string;
+    item_edits?: { id: string; text: string }[];
+    remove_ids?: string[];
+  }) =>
+    req<UserProfileView>("/profile", {
+      method: "PATCH",
+      body: JSON.stringify(p),
+    }),
+  disableProfile: () =>
+    req<{ profile: UserProfileRow }>("/profile/disable", { method: "POST" }),
+  deleteProfile: () =>
+    req<{ ok: boolean }>("/profile", { method: "DELETE" }),
 
   // 隐私
   getSettings: () =>

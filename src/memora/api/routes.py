@@ -85,6 +85,13 @@ class ResolveConflictRequest(BaseModel):
     merged_content: str = ""
 
 
+class ProfilePatchRequest(BaseModel):
+    """用户画像编辑（v0.7.0）：summary 与分项文本均可改，可删除分项。"""
+    summary: str | None = None
+    item_edits: list[dict[str, Any]] | None = None  # [{id, text}]
+    remove_ids: list[str] | None = None
+
+
 class LLMConfigRequest(BaseModel):
     provider: str = ""
     base_url: str = ""
@@ -442,6 +449,71 @@ async def reject_suggestion(suggestion_id: str, request: Request):
     svc = _svc(request)
     if not svc.persona_service.reject_suggestion(suggestion_id):
         raise HTTPException(404, "提议不存在")
+    return {"ok": True}
+
+
+# ── 用户画像（v0.7.0：聚合已确认记忆生成候选，用户确认后注入）──
+
+@router.get("/profile")
+async def get_user_profile(request: Request):
+    """画像视图：主行状态 + 分项（含来源追溯快照）+ 可生成性。"""
+    svc = _svc(request)
+    return svc.profile_service.view()
+
+
+@router.post("/profile/generate")
+async def generate_user_profile(request: Request):
+    """手动生成画像候选（异步任务；记忆不足/未配置模型/未成年/不记忆模式拒绝）。"""
+    svc = _svc(request)
+    result = await svc.profile_service.generate()
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("message", "无法生成画像"))
+    return result
+
+
+@router.post("/profile/confirm")
+async def confirm_user_profile(request: Request):
+    """确认候选画像 → 生效注入（版本 +1，旧版归档；无候选返回 404）。"""
+    svc = _svc(request)
+    p = svc.profile_service.confirm()
+    if p is None:
+        raise HTTPException(404, "没有待确认的画像候选")
+    return {"profile": p, **{k: v for k, v in svc.profile_service.view().items()
+                             if k != "profile"}}
+
+
+@router.patch("/profile")
+async def patch_user_profile(req: ProfilePatchRequest, request: Request):
+    """编辑画像（摘要 ≤120 字、分项 ≤60 字；可删除分项；标记已编辑）。"""
+    svc = _svc(request)
+    if svc.profiles.get() is None:
+        raise HTTPException(404, "画像不存在")
+    p = svc.profile_service.update_profile(
+        summary=req.summary, item_edits=req.item_edits,
+        remove_ids=req.remove_ids)
+    if p is None:
+        raise HTTPException(400, "没有可更新的合法内容"
+                                 "（摘要 ≤120 字、分项 ≤60 字）")
+    return {"profile": p, **{k: v for k, v in svc.profile_service.view().items()
+                             if k != "profile"}}
+
+
+@router.post("/profile/disable")
+async def disable_user_profile(request: Request):
+    """关闭画像：停止注入（数据保留，可重新生成/确认）。"""
+    svc = _svc(request)
+    p = svc.profile_service.disable()
+    if p is None:
+        raise HTTPException(404, "画像不存在")
+    return {"profile": p}
+
+
+@router.delete("/profile")
+async def delete_user_profile(request: Request):
+    """删除画像：物理清空画像、分项与版本历史（不可恢复）。"""
+    svc = _svc(request)
+    if not svc.profile_service.delete():
+        raise HTTPException(404, "画像不存在")
     return {"ok": True}
 
 

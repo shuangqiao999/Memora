@@ -3,7 +3,9 @@
 表清单：users / sessions / messages / memories / persona_profiles /
 persona_versions / audit_events / settings / jobs（异步任务 outbox）/
 vec_meta（向量索引元信息：模型、维度、最近错误）/
-intimacy_evals（亲密度自动评估历史，LLM 按聊天内容打分 -100~+100）。
+intimacy_evals（亲密度自动评估历史，LLM 按聊天内容打分 -100~+100）/
+user_profiles / profile_items / profile_versions（用户画像块，v0.7.0：
+独立于人格文件的「用户确认画像」——聚合已确认记忆生成候选，确认后注入）。
 """
 from __future__ import annotations
 
@@ -147,6 +149,46 @@ CREATE TABLE IF NOT EXISTS intimacy_evals (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_intimacy_time ON intimacy_evals(id DESC);
+
+CREATE TABLE IF NOT EXISTS user_profiles (
+    id              TEXT PRIMARY KEY,
+    status          TEXT NOT NULL DEFAULT 'off',
+    summary         TEXT NOT NULL DEFAULT '',
+    pending_summary TEXT NOT NULL DEFAULT '',
+    version         INTEGER NOT NULL DEFAULT 0,
+    auto_enabled    INTEGER NOT NULL DEFAULT 0,
+    edited_by_user  INTEGER NOT NULL DEFAULT 0,
+    generated_at    TEXT NOT NULL DEFAULT '',
+    confirmed_at    TEXT NOT NULL DEFAULT '',
+    stale_at        TEXT NOT NULL DEFAULT '',
+    disabled_at     TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS profile_items (
+    id                     TEXT PRIMARY KEY,
+    profile_id             TEXT NOT NULL,
+    category               TEXT NOT NULL,
+    text                   TEXT NOT NULL,
+    source_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+    confidence             REAL NOT NULL DEFAULT 0.5,
+    status                 TEXT NOT NULL DEFAULT 'candidate',
+    created_at             TEXT NOT NULL,
+    updated_at             TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_profile_items ON profile_items(profile_id, status);
+
+CREATE TABLE IF NOT EXISTS profile_versions (
+    id           TEXT PRIMARY KEY,
+    profile_id   TEXT NOT NULL,
+    version      INTEGER NOT NULL,
+    summary      TEXT NOT NULL DEFAULT '',
+    content_json TEXT NOT NULL DEFAULT '[]',
+    operator     TEXT NOT NULL DEFAULT 'user',
+    reason       TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_profile_versions ON profile_versions(profile_id, version);
 """
 
 # 默认隐私设置（设计书 §5.7）
@@ -204,6 +246,8 @@ class Database:
         - sessions.memory_disabled：无痕会话标记（不读不写长期记忆）
         - sessions.extract_upto：记忆增量抽取位点（已抽取到的消息 rowid）
         - jobs.attempts：任务失败重试计数（v0.6.0 死信：超限转 dead）
+        - user_profiles.pending_summary：候选区摘要（v0.7.0：active 存在时
+          重新生成只写候选区，不覆盖生效版摘要）
         """
         def _cols(table: str) -> set[str]:
             return {r["name"] for r in
@@ -233,6 +277,16 @@ class Database:
             conn.execute("ALTER TABLE jobs ADD COLUMN "
                          "attempts INTEGER NOT NULL DEFAULT 0")
             logger.info("数据库迁移：jobs 新增 attempts 列")
+        # user_profiles 为 v0.7.0 新表；pending_summary 为开发期补列
+        # （CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，幂等兜底）
+        if "user_profiles" in {r["name"] for r in
+                               conn.execute(
+                                   "SELECT name FROM sqlite_master "
+                                   "WHERE type='table'")} \
+                and "pending_summary" not in _cols("user_profiles"):
+            conn.execute("ALTER TABLE user_profiles ADD COLUMN "
+                         "pending_summary TEXT NOT NULL DEFAULT ''")
+            logger.info("数据库迁移：user_profiles 新增 pending_summary 列")
 
     def close(self) -> None:
         if self._conn:

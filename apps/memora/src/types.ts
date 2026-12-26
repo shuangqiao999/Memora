@@ -301,6 +301,58 @@ export interface IntimacyState {
   eval_count: number;     // 累计评估次数
 }
 
+// ── 用户画像（v0.7.0：聚合已确认记忆生成候选，用户确认后注入）──
+
+export type ProfileCategory =
+  | "communication_preference" | "frequent_topic" | "relationship_pace"
+  | "boundary" | "dislike";
+export type ProfileStatus =
+  | "off" | "insufficient" | "pending" | "active" | "stale";
+
+// 画像分项的来源记忆快照（GET /profile 附带，来源追溯用）
+export interface ProfileSourceRef {
+  id: string;
+  content: string;
+  status: string; // confirmed / disabled / deleted / expired …
+}
+
+export interface ProfileItem {
+  id: string;
+  profile_id: string;
+  category: ProfileCategory;
+  text: string;
+  source_memory_ids: string[];
+  confidence: number;
+  status: "candidate" | "active" | "rejected";
+  created_at: string;
+  updated_at: string;
+  sources?: ProfileSourceRef[];
+}
+
+export interface UserProfileRow {
+  id: string;
+  status: ProfileStatus;
+  summary: string;          // 生效版摘要
+  pending_summary: string;  // 候选区摘要（active 在场时重新生成只写这里）
+  version: number;
+  auto_enabled: boolean;
+  edited_by_user: boolean;
+  generated_at: string;
+  confirmed_at: string;
+  stale_at: string;
+  disabled_at: string;
+  updated_at: string;
+}
+
+export interface UserProfileView {
+  profile: UserProfileRow | null;
+  items: ProfileItem[];
+  source_count: number;      // 当前可参与生成的全局已确认非敏感记忆数
+  min_sources: number;
+  can_generate: boolean;
+  block_reason: string;      // memory_off / minor / insufficient / ""
+}
+
 // SSE 事件负载
 export interface ChatMetaEvent {
   session_id: string;

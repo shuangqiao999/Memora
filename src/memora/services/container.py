@@ -19,6 +19,7 @@ from ..storage.intimacy_store import IntimacyStore
 from ..storage.job_store import JobStore
 from ..storage.memory_store import MemoryStore
 from ..storage.persona_store import PersonaStore
+from ..storage.profile_store import ProfileStore
 from ..storage.session_store import SessionStore
 from ..storage.settings_store import SettingsStore
 from ..storage.vector_store import VectorStore
@@ -27,6 +28,7 @@ from .intimacy_service import IntimacyService
 from .memory_service import MemoryService
 from .orchestrator import Orchestrator
 from .persona_service import PersonaService
+from .profile_service import ProfileService
 from .safety import SafetyService
 from .session_service import SessionService
 
@@ -54,6 +56,7 @@ class Services:
         self.vectors = VectorStore(self.db)
         self.relations = RelationStore(self.db)
         self.intimacies = IntimacyStore(self.db)
+        self.profiles = ProfileStore(self.db)
 
         # 服务层
         # llm_provider 用懒引用（与 intimacy_service 一致）：调用时才解析当前
@@ -74,14 +77,23 @@ class Services:
             self.get_llm)
         self.intimacy_service = IntimacyService(
             self.intimacies, self.session_service, lambda: self.get_llm())
+        self.profile_service = ProfileService(
+            self.profiles, self.memories, self.audit, self.get_llm,
+            settings_store=self.settings, job_store=self.jobs,
+            persona_provider=lambda: self.personas.get_profile("local"),
+            llm_configured=self.llm_configured)
         self.orchestrator = Orchestrator(self)
 
-        # 记忆变更 → 人格 memory_summary 重算（v0.5.0）：确认/编辑/禁用/
-        # 删除/彻底删除/恢复/级联/过期后摘要同步刷新，避免摘要停留在
-        # 旧记忆集合；钩子内部异常只记日志，绝不影响用户操作主流程。
-        self.memory_service.set_on_changed(
-            lambda: self.persona_service.refresh_memory_summary(
-                self.memories.active_confirmed()))
+        # 记忆变更 → 人格 memory_summary 重算（v0.5.0）+ 用户画像失效检查
+        # （v0.7.0）：确认/编辑/禁用/删除/彻底删除/恢复/级联/过期后，
+        # 摘要同步刷新；active 画像的来源记忆变化时标 stale 停注入。
+        # 钩子内部异常只记日志，绝不影响用户操作主流程。
+        def _on_memory_changed() -> None:
+            self.persona_service.refresh_memory_summary(
+                self.memories.active_confirmed())
+            self.profile_service.on_memory_changed()
+
+        self.memory_service.set_on_changed(_on_memory_changed)
 
         # 启动时执行一次留存清理与过期处理（设计书 §6.1）
         try:
@@ -154,8 +166,8 @@ class Services:
             "app": "Memora",
             # 明文导出声明（v0.5.0）：导出文件未加密，随文件携带提醒
             "privacy_notice": ("本文件为明文导出：包含你的聊天记录、记忆内容、"
-                               "人格档案与亲密度历史，未经加密。请妥善保管，"
-                               "勿在公共或他人设备上打开。"),
+                               "人格档案、用户画像与亲密度历史，未经加密。"
+                               "请妥善保管，勿在公共或他人设备上打开。"),
             "exported_at": datetime.now().isoformat(timespec="seconds"),
             "settings": self.settings.get_all(),
             "sessions": self.sessions.all_sessions_for_export(),
@@ -167,19 +179,23 @@ class Services:
                 for ver in self.personas.list_versions("local", limit=200)
             ],
             "intimacy_evals": self.intimacies.list_recent(limit=500),
+            "user_profile": self.profiles.all_for_export(),
             "audit_events": self.audit.list_events(limit=2000),
         }
 
     def wipe_user_data(self) -> dict:
-        """删除全部聊天数据、记忆、人格文件与亲密度历史（保留审计与隐私设置）。"""
+        """删除全部聊天数据、记忆、人格文件、用户画像与亲密度历史
+        （保留审计与隐私设置）。"""
         counts = {
             "sessions": len(self.sessions.list_sessions(limit=10000)),
             "memories": self.memories.stats().get("total", 0),
             "intimacy_evals": self.intimacies.count(),
+            "user_profiles": self.profiles.count(),
         }
         self.sessions.wipe_all()
         self.memories.wipe_all()
         self.personas.wipe_all()
+        self.profiles.wipe_all()  # 用户画像（含分项与版本）随用户数据清空
         self.intimacies.clear_all()  # 亲密度历史随用户数据一并清空
         self.vectors.clear()  # 向量索引随用户数据一并清空（隐私一致性）
         self.relations.clear()  # 图谱关系边随记忆一并清空

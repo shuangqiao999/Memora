@@ -1,6 +1,6 @@
 [project]
 name = "memora"
-version = "0.6.0"
+version = "0.7.0"
 description = "Memora — 聊天陪伴式 AI 工具：长期记忆 + 动态人格 + 用户可控"
 readme = "README.md"
 requires-python = ">=3.11"

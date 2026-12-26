@@ -544,6 +544,8 @@ class MemoryService:
                             object_id=memory_id,
                             detail={"scope": scope,
                                     "type": m.get("type", "")})
+            # 作用域变化改变「全局记忆」集合 → 触发摘要刷新与画像失效检查
+            self._notify_changed()
         return self._store.get(memory_id)
 
     def disable(self, memory_id: str) -> dict | None:
