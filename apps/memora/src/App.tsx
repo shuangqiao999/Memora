@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import type { PrivacySettings, PersonaProfile } from "./types";
 import ChatPage from "./pages/ChatPage";
 import MemoryPage from "./pages/MemoryPage";
-import GraphPage from "./pages/GraphPage";
 import PersonaPage from "./pages/PersonaPage";
 import PrivacyPage from "./pages/PrivacyPage";
 import SettingsPage from "./pages/SettingsPage";
+
+// 图谱页懒加载（v0.8.0）：three.js + react-force-graph-3d 约 1.9MB，
+// 仅用户打开「图谱」页时才下载解析，主包体积大幅下降、启动更快
+const GraphPage = lazy(() => import("./pages/GraphPage"));
 
 type PageKey = "chat" | "memory" | "graph" | "persona" | "privacy" | "settings";
 
@@ -211,11 +214,19 @@ export default function App() {
           />
         )}
         {page === "graph" && (
-          <GraphPage
-            settings={settings}
-            onSettingsChange={refreshSettings}
-            showToast={showToast}
-          />
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-slate-500 text-sm">
+                图谱加载中…
+              </div>
+            }
+          >
+            <GraphPage
+              settings={settings}
+              onSettingsChange={refreshSettings}
+              showToast={showToast}
+            />
+          </Suspense>
         )}
         {page === "persona" && (
           <PersonaPage
