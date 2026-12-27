@@ -229,9 +229,42 @@ async def verify_credentials(app_id: str, app_secret: str) -> tuple[bool, str]:
     return False, f"QQ 开放平台返回异常：{json.dumps(data, ensure_ascii=False)[:150]}"
 
 
+def _patch_botpy_voice_fields() -> None:
+    """扩展 botpy SDK 附件模型缺失的语音字段（幂等；botpy 未装则跳过）。
+
+    botpy 的 _Attachments 解析附件时只取 content_type/filename/size/url
+    等字段，官方文档中的 ``asr_refer_text``（平台转写）与 ``voice_wav_url``
+    （SILK 转好的 WAV 链接）在 SDK 层被丢弃——导致本地识别与平台转写
+    两条路都拿不到数据。这里给消息/私聊/群聊三类附件类补装这两个字段
+    （直接读网关原始 JSON），extract_attachments 即可正常取值。
+    """
+    try:
+        from botpy import message as _bm
+    except ImportError:
+        return
+    for owner in vars(_bm).values():
+        if not isinstance(owner, type):
+            continue
+        cls = getattr(owner, "_Attachments", None)
+        if cls is None or getattr(cls, "_memora_patched", False):
+            continue
+        _orig = cls.__init__
+
+        def _init(self, data, _orig=_orig):  # noqa: ANN001
+            _orig(self, data)
+            d = data if isinstance(data, dict) else {}
+            self.asr_refer_text = str(d.get("asr_refer_text") or "")
+            self.voice_wav_url = str(d.get("voice_wav_url") or "")
+
+        cls.__init__ = _init
+        cls._memora_patched = True
+
+
 def _make_client(runner: QQBotRunner):
     """构造 botpy Client 子类实例（延迟导入 botpy；依赖缺失抛 ImportError）。"""
     import botpy
+
+    _patch_botpy_voice_fields()  # 补语音字段（SDK 解析时丢弃，见函数注释）
 
     class MemoraBot(botpy.Client):
         def __init__(self) -> None:

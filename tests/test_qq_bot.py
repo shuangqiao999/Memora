@@ -822,6 +822,73 @@ async def test_handle_group_message_text_plus_image(tmp_path, monkeypatch):
         s.close()
 
 
+# ── v0.11.0：botpy 附件模型缺失语音字段的补丁 ──
+
+def test_patch_botpy_voice_fields(monkeypatch):
+    """botpy SDK 解析附件时丢弃 asr_refer_text/voice_wav_url → 补丁补装。
+
+    用假 botpy.message 模块注入（CI 不装 botpy 也能跑）：模拟 SDK 只取
+    content_type/url 的 _Attachments 类，验证补丁后语音字段可读且幂等。
+    """
+    import sys
+    import types
+
+    class _Attachments:
+        def __init__(self, data):
+            # 模拟真实 SDK：只取部分字段，语音字段被丢弃
+            self.content_type = data.get("content_type")
+            self.url = data.get("url")
+
+    class BaseMessage:
+        pass
+
+    BaseMessage._Attachments = _Attachments  # class 体取不到函数局部名
+
+    fake_botpy = types.ModuleType("botpy")
+    fake_message = types.ModuleType("botpy.message")
+    fake_message.BaseMessage = BaseMessage
+    fake_botpy.message = fake_message
+    monkeypatch.setitem(sys.modules, "botpy", fake_botpy)
+    monkeypatch.setitem(sys.modules, "botpy.message", fake_message)
+
+    qq_bot._patch_botpy_voice_fields()
+    att = _Attachments({"content_type": "voice", "url": "u",
+                        "asr_refer_text": "你好呀",
+                        "voice_wav_url": "//cdn.qq.com/v.wav"})
+    assert att.asr_refer_text == "你好呀"
+    assert att.voice_wav_url == "//cdn.qq.com/v.wav"
+    # 幂等：重复补丁不报错、不叠加包装
+    qq_bot._patch_botpy_voice_fields()
+    att2 = _Attachments({"voice_wav_url": "v"})
+    assert att2.voice_wav_url == "v"
+    assert att2.asr_refer_text == ""  # 缺失字段给空串
+
+
+def test_patch_botpy_voice_fields_no_botpy(monkeypatch):
+    """botpy 未安装（CI 场景）→ 静默跳过，不抛异常。"""
+    import sys
+    monkeypatch.setitem(sys.modules, "botpy", None)  # import botpy → ImportError
+    qq_bot._patch_botpy_voice_fields()  # 不应抛异常
+
+
+def test_extract_attachments_reads_patched_fields(monkeypatch):
+    """补丁 + 提取联动：对象形态附件的语音字段进入归一化 dict。"""
+    class _PatchedAtt:
+        content_type = "voice"
+        url = "https://multimedia.nt.qq.com.cn/x"
+        size = 2048
+        filename = "v.silk"
+        asr_refer_text = "平台转写"
+        voice_wav_url = "//cdn.qq.com/w.wav"
+
+    class _Msg:
+        attachments = [_PatchedAtt()]
+
+    atts = qq_bot.extract_attachments(_Msg())
+    assert atts[0]["asr_refer_text"] == "平台转写"
+    assert atts[0]["voice_wav_url"] == "https://cdn.qq.com/w.wav"  # 补 https
+
+
 # ── v0.11.0：主动推送目标存储与 QQBotRunner.push_message ──
 
 def test_push_targets_roundtrip(tmp_path):
