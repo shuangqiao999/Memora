@@ -380,6 +380,45 @@ fn kill_backend() {
     }
 }
 
+/// v0.8.1：后端就绪后把主窗口导航到后端承载的页面（携带 token 注入）。
+///
+/// 为什么必须导航：生产构建 Tauri 加载 frontendDist 内嵌资产
+/// （tauri.localhost 协议），不经过后端 "/" 路由的 index.html token 注入，
+/// 前端永远拿不到 window.__MEMORA_TOKEN__，桌面版所有 /api/v1/* 请求
+/// 都会 401「未授权的本地请求」（v0.8.0 回归，v0.8.1 修复）。
+/// 后端 "/" 路由返回注入 token 的 index.html，静态资源同源服务；
+/// 导航后前端与 API 完全同源（不再依赖 CORS）。8700 端口若为复用的
+/// 既有后端（非本壳启动），导航同样能从其注入拿到正确 token。
+#[cfg(not(debug_assertions))]
+fn spawn_backend_page_navigator(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        // 轮询最多约 60s（PyInstaller 后端冷启动典型 1~4s；复用路径首轮即中）
+        for attempt in 0..120u32 {
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(h) = probe_backend_health() else { continue };
+            if h.app != "Memora" {
+                continue; // 端口被非 Memora 服务占用：不导航，保持内嵌页
+            }
+            let Some(window) = handle.get_webview_window("main") else {
+                launcher_log("警告: 未找到主窗口，跳过导航到后端页面");
+                return;
+            };
+            match format!("http://{}/", BACKEND_ADDR).parse::<tauri::Url>() {
+                Ok(url) => match window.navigate(url) {
+                    Ok(()) => launcher_log(&format!(
+                        "主窗口已导航到后端承载页面（含 token 注入）: http://{}/（第 {} 次探测）",
+                        BACKEND_ADDR, attempt + 1)),
+                    Err(e) => launcher_log(&format!(
+                        "警告: 导航到后端页面失败（继续使用内嵌页，API 将返回 401）: {}", e)),
+                },
+                Err(e) => launcher_log(&format!("警告: 后端 URL 解析失败: {}", e)),
+            }
+            return;
+        }
+        launcher_log("警告: 60s 内后端未就绪，停留在内嵌页面（API 可能返回 401）");
+    });
+}
+
 fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -465,6 +504,10 @@ fn main() {
             if let Err(e) = setup_tray(app) {
                 launcher_log(&format!("警告: 托盘初始化失败（不影响主功能）: {}", e));
             }
+            // v0.8.1：后端就绪后导航主窗口到后端页面（修复桌面版全部 401）。
+            // 开发构建走 vite devUrl（localhost:5173），跳过导航。
+            #[cfg(not(debug_assertions))]
+            spawn_backend_page_navigator(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())

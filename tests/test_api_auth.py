@@ -153,3 +153,29 @@ def test_no_dist_no_index_route(svc, tmp_path, monkeypatch):
     c = _client(app)
     assert c.get("/").status_code == 404
     assert c.get("/api/v1/health").status_code == 200
+
+
+# ── v0.8.1 桌面导航修复回归锚点 ──────────────────────────────
+# 桌面壳在后端就绪后把主窗口导航到 http://127.0.0.1:8700/（main.rs
+# spawn_backend_page_navigator）：内嵌 tauri.localhost 资产不经过
+# "/" 注入路由，导航是桌面版拿到 token 的唯一路径。以下两钉住投递面。
+
+def test_desktop_root_serves_injected_index(svc, fake_dist, monkeypatch):
+    # 桌面模式（强制鉴权）下 "/" 仍返回注入 token 的页面
+    # （鉴权中间件只挡 /api/v1/*，不挡前端页面投递）
+    monkeypatch.setenv("MEMORA_DESKTOP", "1")
+    app = create_app(svc)
+    c = _client(app)
+    r = c.get("/")
+    assert r.status_code == 200
+    assert f'window.__MEMORA_TOKEN__="{app.state.auth_token}"' in r.text
+
+
+def test_index_html_direct_access_is_raw(svc, fake_dist):
+    # 静态 mount 对 /index.html 原样服务（无注入）——说明桌面壳
+    # 必须导航到 "/"（注入路由）而非 /index.html，否则前端拿不到 token
+    app = create_app(svc)
+    c = _client(app)
+    r = c.get("/index.html")
+    assert r.status_code == 200
+    assert "__MEMORA_TOKEN__" not in r.text
