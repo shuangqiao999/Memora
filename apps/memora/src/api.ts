@@ -12,10 +12,25 @@ const API_BASE = import.meta.env.DEV
   ? "/api/v1"
   : "http://127.0.0.1:8700/api/v1";
 
+// 本地 API token（v0.8.0）：桌面模式下由后端注入 index.html
+// （window.__MEMORA_TOKEN__）；开发模式无注入 → 不带该头（后端豁免）。
+declare global {
+  interface Window { __MEMORA_TOKEN__?: string }
+}
+
+function authHeaders(): Record<string, string> {
+  const t = window.__MEMORA_TOKEN__;
+  return t ? { "X-Memora-Token": t } : {};
+}
+
 async function req<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json" },
     ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders(),
+      ...(options?.headers as Record<string, string> | undefined),
+    },
   });
   if (!res.ok) {
     let msg = `请求失败（HTTP ${res.status}）`;
@@ -183,7 +198,10 @@ export const api = {
       body: JSON.stringify({ settings }),
     }),
   exportData: async () => {
-    const res = await fetch(`${API_BASE}/data/export`, { method: "POST" });
+    const res = await fetch(`${API_BASE}/data/export`, {
+      method: "POST",
+      headers: { ...authHeaders() },
+    });
     if (!res.ok) throw new Error("导出失败");
     const blob = await res.blob();
     const disposition = res.headers.get("Content-Disposition") || "";
@@ -293,7 +311,7 @@ export async function streamChat(
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/chat/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders() },
     body: JSON.stringify(body),
   });
   if (!res.ok || !res.body) {

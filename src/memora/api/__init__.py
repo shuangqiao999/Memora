@@ -1,13 +1,18 @@
-"""FastAPI 应用装配 — 路由、CORS、后台 worker、静态前端挂载。"""
+"""FastAPI 应用装配 — 路由、CORS、本地 token 鉴权、后台 worker、静态前端。"""
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import re
+import secrets
+import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
@@ -19,6 +24,52 @@ from ..services.worker import worker_loop
 from . import routes
 
 logger = logging.getLogger(__name__)
+
+
+def _auth_required() -> bool:
+    """是否强制本地 token 鉴权（动态读取，便于测试 monkeypatch）。
+
+    桌面模式：Rust 壳启动后端时设 MEMORA_DESKTOP=1；
+    冻结模式：PyInstaller 打包的 memora-backend.exe（sys.frozen）。
+    其余（开发：uvicorn + vite 代理 / 命令行直跑）豁免。
+    """
+    return (os.environ.get("MEMORA_DESKTOP") == "1"
+            or getattr(sys, "frozen", False))
+
+
+class _AuthMiddleware:
+    """纯 ASGI 本地 token 鉴权中间件（v0.8.0）。
+
+    不用 BaseHTTPMiddleware：避免包装 StreamingResponse 影响 SSE 聊天流。
+    """
+
+    def __init__(self, app, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if (path.startswith("/api/v1/")
+                    and not path.startswith("/api/v1/health")
+                    and _auth_required()):
+                headers = {k.lower(): v
+                           for k, v in (scope.get("headers") or [])}
+                sent = headers.get(b"x-memora-token", b"").decode("latin-1")
+                if sent != self.token:
+                    body = ('{"detail":"未授权的本地请求"}').encode()
+                    await send({
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type",
+                             b"application/json; charset=utf-8"),
+                            (b"content-length", str(len(body)).encode()),
+                        ],
+                    })
+                    await send({"type": "http.response.body", "body": body})
+                    return
+        await self.app(scope, receive, send)
 
 
 def create_app(services: Services | None = None) -> FastAPI:
@@ -55,6 +106,14 @@ def create_app(services: Services | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
         lifespan=lifespan,
     )
+
+    # ── 本地 API token 鉴权（v0.8.0，成熟度审查 P2.7）──
+    # 桌面模式（Rust 壳设 MEMORA_DESKTOP=1）或 PyInstaller 冻结运行时，
+    # /api/v1/* 强制 X-Memora-Token 头；开发模式（uvicorn + vite 代理）
+    # 豁免。token 启动时随机生成、不落盘；前端由注入的 index.html 携带。
+    app.state.auth_token = secrets.token_urlsafe(32)
+    # 先加鉴权、后加 CORS：CORS 成为最外层，OPTIONS 预检由其直接应答
+    app.add_middleware(_AuthMiddleware, token=app.state.auth_token)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -70,16 +129,32 @@ def create_app(services: Services | None = None) -> FastAPI:
 
     # 静态前端（apps/memora 构建后自动挂载，实现单端口部署）
     # 打包（PyInstaller）后前端位于 _MEIPASS/memora_web 或 exe 同级目录
-    import sys as _sys
     candidates: list = []
-    if getattr(_sys, "frozen", False):
-        meipass = getattr(_sys, "_MEIPASS", "")
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
         if meipass:
             candidates.append(Path(meipass) / "memora_web")
-        candidates.append(Path(_sys.executable).parent / "memora_web")
+        candidates.append(Path(sys.executable).parent / "memora_web")
     candidates.append(config.project_root / "apps" / "memora" / "dist")
     dist = next((c for c in candidates if (c / "index.html").exists()), None)
     if dist:
+        # 根路径自定义路由：注入本地 token 后返回 index.html
+        # （必须在 StaticFiles mount 之前注册，否则被 mount 遮蔽）。
+        # 其余静态资源（assets/* 等）仍走 mount 原样服务。
+        index_html = (dist / "index.html").read_bytes().decode("utf-8")
+        inject = (f'<script>window.__MEMORA_TOKEN__='
+                  f'"{app.state.auth_token}";</script>')
+        head_m = re.search(r"<head[^>]*>", index_html)
+        if head_m:
+            index_html = (index_html[:head_m.end()] + inject
+                          + index_html[head_m.end():])
+        else:
+            index_html = inject + index_html
+
+        @app.get("/")
+        async def index() -> HTMLResponse:
+            return HTMLResponse(index_html)
+
         app.mount("/", StaticFiles(directory=str(dist), html=True),
                   name="static")
     return app
