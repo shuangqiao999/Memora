@@ -32,6 +32,14 @@ def _clear_voice_cache():
     tts._cache["at"] = 0.0
 
 
+@pytest.fixture(autouse=True)
+def _simulate_windows(monkeypatch):
+    """CI 在 Linux runner 上运行，而 TTS 是 Windows 专属功能：
+    统一模拟 Windows 平台，使命令构造/注入防护/降级逻辑的验收
+    不依赖宿主平台（真实合成仍由 _run_ps 替身拦截，不发声）。"""
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+
+
 def _voice_listing(monkeypatch, stdout: bytes = b"Huihui|zh-CN|Female\n"):
     """让音色列表命令返回固定结果，并记录后续朗读命令。"""
     calls: list[str] = []
