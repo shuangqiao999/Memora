@@ -287,10 +287,22 @@ class LLMClient:
         temperature: float = 0.1,
         max_tokens: int = 2048,
     ) -> Any:
-        """要求模型输出 JSON 并解析；解析失败重试一次。"""
+        """要求模型输出 JSON 并解析；解析失败重试一次。
+
+        空输出特例（v0.11.1）：思考型模型会把 token 预算耗在内部推理上，
+        预算紧张时可见输出为 0 字符——此时纠正提示词重试无济于事，先按
+        3 倍预算（上限 6144）原样重试一次；仍无结果再走纠正重试。
+        （实测教训：画像生成 800 预算下 26 条记忆 → 空输出 → 静默失败）
+        """
         text = await self.chat(messages, temperature=temperature,
                                max_tokens=max_tokens)
         result = parse_json_block(text)
+        if result is None and not (text or "").strip():
+            big = min(max_tokens * 3, 6144)
+            if big > max_tokens:
+                text = await self.chat(messages, temperature=temperature,
+                                       max_tokens=big)
+                result = parse_json_block(text)
         if result is None:
             retry_msgs = messages + [
                 {"role": "assistant", "content": text[:500]},

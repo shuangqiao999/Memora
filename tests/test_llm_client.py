@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -243,6 +244,44 @@ async def test_chat_json_both_garbage_returns_none(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _mock_client(handler))
     client = LLMClient("http://svc/v1", model="m")
     assert await client.chat_json([]) is None
+
+
+# ── chat_json 空输出扩预算重试（v0.11.1：思考型模型预算耗尽实测修复） ──
+
+async def test_chat_json_empty_output_retries_with_bigger_budget(monkeypatch):
+    """首次输出为空（思考模型把预算耗在内部推理）→ 3 倍预算重试救回。
+
+    实测场景：画像生成 800 预算 + 26 条来源记忆 → 模型 0 字符输出 →
+    旧逻辑纠正重试同样空转 → bad_output 静默失败。修复后第二轮预算
+    2400（3×）即可产出完整 JSON。
+    """
+    calls = {"n": 0, "tokens": []}
+
+    def handler(request):
+        calls["n"] += 1
+        body = json.loads(request.content)
+        calls["tokens"].append(body.get("max_tokens"))
+        return _ok("" if calls["n"] == 1 else '{"ok": 2}')
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client(handler))
+    client = LLMClient("http://svc/v1", model="m")
+    assert await client.chat_json([], max_tokens=800) == {"ok": 2}
+    assert calls["n"] == 2
+    assert calls["tokens"] == [800, 2400]  # 第二轮按 3 倍预算
+
+
+async def test_chat_json_empty_all_way_returns_none(monkeypatch):
+    """空输出贯穿全程（首轮 + 扩预算 + 纠正）→ 返回 None 不抛异常。"""
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return _ok("")
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client(handler))
+    client = LLMClient("http://svc/v1", model="m")
+    assert await client.chat_json([], max_tokens=512) is None
+    assert calls["n"] == 3
 
 
 # ── chat_stream 流式 ──────────────────────────────────────────

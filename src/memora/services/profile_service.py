@@ -181,13 +181,20 @@ class ProfileService:
                 [{"role": "user",
                   "content": prompts.PROFILE_GENERATE_PROMPT.format(
                       memories="\n".join(lines))}],
-                temperature=0.1, max_tokens=800)
+                # 2000 而非 800：思考型模型内部推理耗预算，实测 800 下
+                # 26 条记忆输出为空（bad_output 静默失败）；2000 实测产出完整
+                temperature=0.1, max_tokens=2000)
         except LLMError as e:
             # 交由任务系统记录失败并有界重试（瞬时故障自愈）
             raise RuntimeError(f"画像生成模型调用失败：{e}") from e
 
         # ── 解析 + 二次过滤 ──
         if not isinstance(result, dict):
+            # 静默失败必须留痕（此前无任何日志，用户只见「生成没反应」）
+            logger.warning("画像生成中止：模型输出不是 JSON 对象（type=%s，"
+                           "长度=%d）——请检查模型服务与 token 预算",
+                           type(result).__name__,
+                           len(str(result)) if result is not None else 0)
             return {"ok": False, "reason": "bad_output"}
         summary = str(result.get("summary") or "").strip()
         raw_items = result.get("items")
@@ -229,6 +236,10 @@ class ProfileService:
                          "confidence": max(0.0, min(1.0, conf))})
 
         if not kept:
+            # 静默失败必须留痕：候选全被二次过滤丢弃时给出数量线索
+            logger.warning("画像生成中止：模型给出 %d 条候选，全部被二次"
+                           "过滤丢弃（类别/长度/黑名单/来源校验）",
+                           len(raw_items))
             return {"ok": False, "reason": "no_valid_items"}
 
         # ── 存候选（覆盖上一轮未确认候选；active 存在时只写候选区，

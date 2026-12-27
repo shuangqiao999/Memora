@@ -36,14 +36,16 @@ def client(tmp_path):
 
 
 class ProfileLLM:
-    """画像生成替身模型：返回固定 JSON（记录调用）。"""
+    """画像生成替身模型：返回固定 JSON（记录调用与 token 预算）。"""
 
     def __init__(self, result):
         self.result = result
         self.calls: list[list[dict]] = []
+        self.max_tokens: list[int] = []
 
     async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
         self.calls.append(messages)
+        self.max_tokens.append(max_tokens)
         return self.result
 
 
@@ -310,6 +312,51 @@ async def test_delete_clears_everything(svc):
     assert svc.profile_service.injection_text() == ""
     # 重复删除 → False
     assert svc.profile_service.delete() is False
+
+
+async def test_regenerate_after_delete_end_to_end(svc):
+    """用户实测场景回归：生成 → 确认 → 删除 → 再点生成必须能重建候选。
+
+    删除物理清空三张表后，run_generate 需从零重建画像行并产出 pending
+    候选（此前因模型预算问题表现为「删除后再也生成不出来」）。
+    """
+    ids = seed(svc, 5)
+    fake = wire_llm(svc, good_output(ids))
+    await svc.profile_service.run_generate()
+    assert svc.profile_service.confirm() is not None
+    assert svc.profile_service.delete() is True
+    # 再点「生成画像」→ worker 派发 → 候选重建
+    svc.jobs.enqueue("profile_generate")
+    job = svc.jobs.claim_next()
+    assert job and job["kind"] == "profile_generate"
+    await worker._dispatch(svc, job)
+    p = svc.profiles.get()
+    assert p is not None and p["status"] == "pending"
+    candidates = [i for i in svc.profiles.list_items()
+                  if i["status"] == "candidate"]
+    assert len(candidates) == 2  # 与 good_output 一致
+    assert fake.max_tokens and fake.max_tokens[-1] >= 2000
+
+
+async def test_run_generate_requests_generous_token_budget(svc):
+    """预算回归（v0.11.1 实测教训）：思考型模型预算耗尽时输出为空 →
+    bad_output 静默失败。画像生成的 max_tokens 必须 ≥ 2000 留足推理余量。"""
+    ids = seed(svc, 5)
+    fake = wire_llm(svc, good_output(ids))
+    r = await svc.profile_service.run_generate()
+    assert r["ok"] is True
+    assert fake.max_tokens == [2000]
+
+
+async def test_run_generate_bad_output_leaves_no_trace(svc):
+    """模型输出非 JSON（chat_json 双重失败返回 None）→ 友好中止：
+    ok=False + reason=bad_output，不建画像行、不抛异常。"""
+    seed(svc, 5)
+    wire_llm(svc, None)  # 替身返回 None（模拟解析失败）
+    r = await svc.profile_service.run_generate()
+    assert r == {"ok": False, "reason": "bad_output"}
+    assert svc.profiles.get() is None
+    assert svc.profiles.list_items() == []
 
 
 # ── 来源记忆变化 → 自动失效（stale）──
