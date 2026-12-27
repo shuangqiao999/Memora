@@ -68,6 +68,14 @@ git push origin main --tags
 然后在 GitHub Releases 创建 `v0.8.0`，上传两个产物，
 Release 摘要从 CHANGELOG 对应小节复制。
 
+> **⚠️ 资产上传必须用 `uploads.github.com`（2026-12 平台变更）**：
+> 创建 release 的响应里有 `upload_url`（形如
+> `https://uploads.github.com/repos/{owner}/{repo}/releases/{id}/assets{?name,label}`），
+> 把 `{?name,label}` 替换为 `?name=<文件名>` 后 POST 原始二进制
+> （`Content-Type: application/octet-stream` + Bearer token）。
+> 直接 POST `api.github.com/repos/.../releases/{id}/assets` 现在会返回
+> 404（GitHub 已将该端点路由到 uploads 主机；删除/列表仍走 api 主机）。
+
 ## 二、代码签名（当前未签名 → 未来集成）
 
 ### 现状与原因
