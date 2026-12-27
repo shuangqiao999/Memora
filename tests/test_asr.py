@@ -411,3 +411,51 @@ def test_conftest_services_sanity(tmp_path):
         assert s.settings.get("asr_enabled", True) is True
     finally:
         s.close()
+
+
+# ── 内存释放回归（媒体内存处理的另一半契约：不落盘、用完即释） ──
+
+
+def test_transcribe_wav_frees_audio_memory(monkeypatch):
+    """内存回归：transcribe_wav 内部大对象（WAV 字节 / 解析中间量 /
+    样本列表 / 识别流）在函数返回后必须全部被引用计数即时释放。
+
+    连续 15 次调用后 tracemalloc current 应回到基线——若将来有人误把
+    音频字节或样本列表挂到模块级缓存 / 长命结构上，此测试会红。
+    """
+    import gc
+    import tracemalloc
+
+    class _Result:
+        text = "内存回归转写文本"
+
+    class _Stream:
+        def __init__(self):
+            self.result = _Result()
+            self._buf: list = []  # 模拟识别流内部持有样本副本
+
+        def accept_waveform(self, rate, samples):
+            self._buf = list(samples)
+
+    class _Rec:
+        def create_stream(self):
+            return _Stream()
+
+        def decode_stream(self, stream):
+            pass
+
+    monkeypatch.setattr(asr, "_recognizer", _Rec())
+    monkeypatch.setattr(asr, "_offline_mode", True)
+    wav = make_wav(1.0)  # 1.6 万样本，瞬时浮点列表 ~0.5MB
+    assert asr.transcribe_wav(wav)[0] is True  # 预热一次，排除一次性开销
+    gc.collect()
+    tracemalloc.start()
+    base = tracemalloc.get_traced_memory()[0]
+    try:
+        for _ in range(15):
+            assert asr.transcribe_wav(wav)[0] is True
+        gc.collect()
+        cur = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    assert cur - base < 256 * 1024, f"音频内存未释放：残留 {cur - base} 字节"

@@ -963,6 +963,48 @@ async def test_media_notes_no_disk_persistence(tmp_path, monkeypatch):
         s.close()
 
 
+async def test_voice_note_frees_audio_memory(tmp_path, monkeypatch):
+    """内存回归：_voice_note 处理完语音附件字节后不驻留任何引用。
+
+    模拟较大音频（512KB）与识别侧瞬时副本，连续 15 次后 tracemalloc
+    current 应回到基线（下载字节只活在方法内，注记仅保留文字）。
+    """
+    import gc
+    import tracemalloc
+
+    s = _svc(tmp_path, "memv")
+    try:
+        big = b"RIFF" + b"\x00" * (512 * 1024)
+
+        async def _dl(url, timeout=30.0):
+            return True, big, ""
+
+        def _tr(data):
+            _tmp = bytes(data)  # 模拟识别侧瞬时副本
+            return True, f"转写{len(_tmp)}字"
+
+        monkeypatch.setattr(qq_bot.asr, "available", lambda: True)
+        monkeypatch.setattr(qq_bot.asr, "download_audio", _dl)
+        monkeypatch.setattr(qq_bot.asr, "transcribe_wav", _tr)
+        r = qq_bot.QQBotRunner(s)
+        att = _att("voice", voice_wav_url="https://cdn.qq.com/v.wav")
+        note = await r._voice_note(att)  # 预热一次
+        assert note.startswith("[用户发送了一段语音]")
+        gc.collect()
+        tracemalloc.start()
+        base = tracemalloc.get_traced_memory()[0]
+        try:
+            for _ in range(15):
+                note = await r._voice_note(att)
+            gc.collect()
+            cur = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        assert cur - base < 64 * 1024, f"语音内存未释放：残留 {cur - base} 字节"
+    finally:
+        s.close()
+
+
 # ── v0.11.0：主动推送目标存储与 QQBotRunner.push_message ──
 
 def test_push_targets_roundtrip(tmp_path):
