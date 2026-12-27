@@ -26,7 +26,7 @@ jobs:
       - name: mypy 类型检查（storage / crypto / llm_client 严格模式）
         run: uv run mypy
 
-      - name: pytest（全离线，234+ 项）
+      - name: pytest（全离线，279+ 项）
         run: uv run pytest tests -q
 
       - name: 版本号一致性检查（6 处文件）
