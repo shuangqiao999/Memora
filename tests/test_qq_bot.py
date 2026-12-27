@@ -487,7 +487,8 @@ async def test_media_notes_image_disabled_setting(tmp_path, monkeypatch):
         r = qq_bot.QQBotRunner(s)
         dl_calls = _fake_vision(monkeypatch)
         notes = await r._media_notes([_att("image/png")])
-        assert "图片理解已关闭" in notes[0]
+        assert "图片理解" in notes[0] and "已关闭" in notes[0]
+        assert notes[0].startswith("[系统提示]")
         assert dl_calls == []  # 未触网
     finally:
         s.close()
@@ -560,11 +561,15 @@ async def test_media_notes_voice_with_asr(tmp_path):
 
 
 async def test_media_notes_voice_without_asr(tmp_path):
+    """平台偶发不给转写：注记为系统指令（引导 AI 自然请用户补文字），
+    不是用户原话口吻——避免模型跟着语无伦次（v0.10.0 实测反馈）。"""
     s = _svc(tmp_path, "mq8")
     try:
         r = qq_bot.QQBotRunner(s)
         notes = await r._media_notes([_att("voice")])
-        assert "未提供转写文本" in notes[0]
+        assert notes[0].startswith("[系统提示]")
+        assert "没有提供" in notes[0] and "文字转写" in notes[0]
+        assert "用文字" in notes[0]
     finally:
         s.close()
 
@@ -575,7 +580,9 @@ async def test_media_notes_video_and_file(tmp_path):
     try:
         r = qq_bot.QQBotRunner(s)
         notes = await r._media_notes([_att("video/mp4"), _att("file")])
+        assert notes[0].startswith("[系统提示]")
         assert "视频" in notes[0] and "看不了" in notes[0]
+        assert notes[1].startswith("[系统提示]")
         assert "附件" in notes[1] and "不支持" in notes[1]
     finally:
         s.close()

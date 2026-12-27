@@ -435,7 +435,10 @@ class QQBotRunner:
             ct = att.get("content_type", "")
             if _is_image(ct):
                 if not vision_on:
-                    notes.append("[用户发送了一张图片]（图片理解已关闭，未处理）")
+                    notes.append("[系统提示] 用户发来一张图片，但「图片理解」"
+                                 "功能已关闭，图片未被处理。请告知用户本次"
+                                 "图片被忽略，可在「隐私与设置」中开启图片"
+                                 "理解。")
                     continue
                 if images >= _MAX_IMAGES_PER_MSG:
                     notes.append(f"[还有更多图片未处理，本条只理解前 "
@@ -448,14 +451,22 @@ class QQBotRunner:
                 if text:
                     notes.append(f"[用户发送了一段语音] 平台转写：{text}")
                 else:
-                    notes.append("[用户发送了一段语音]（平台未提供转写文本，"
-                                 "麻烦用文字再告诉我一次好吗）")
+                    # 平台只转写「多数」语音（官方文档），偶发为空属正常。
+                    # 用系统指令引导 AI 自然请用户补文字——若注记写得像用户
+                    # 原话，模型会跟着语无伦次（v0.10.0 实测反馈）。
+                    logger.info("QQ 语音附件无平台转写（asr_refer_text 为空），"
+                                "降级为请用户用文字补充")
+                    notes.append("[系统提示] 用户发来一条语音，但平台没有提供"
+                                 "文字转写，你听不到内容。请自然地告诉用户：你"
+                                 "收不到这条语音的文字，麻烦用文字再发一次。")
             elif ct.startswith("video/"):
-                notes.append("[用户发送了一个视频，目前还看不了，"
-                             "麻烦用文字告诉我吧]")
+                notes.append("[系统提示] 用户发来一个视频，你目前无法观看视频。"
+                             "请告诉用户你暂时看不了视频，请用文字描述或打字"
+                             "交流。")
             elif ct:
-                notes.append("[用户发送了一个附件（文件等），"
-                             "目前还不支持处理]")
+                notes.append("[系统提示] 用户发来一个文件附件，你目前不支持"
+                             "处理文件。请告诉用户暂不支持处理文件，请用文字"
+                             "交流。")
         return notes
 
     async def _image_note(self, att: dict, client) -> str:
