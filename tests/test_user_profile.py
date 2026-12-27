@@ -340,12 +340,13 @@ async def test_regenerate_after_delete_end_to_end(svc):
 
 async def test_run_generate_requests_generous_token_budget(svc):
     """预算回归（v0.11.1 实测教训）：思考型模型预算耗尽时输出为空 →
-    bad_output 静默失败。画像生成的 max_tokens 必须 ≥ 2000 留足推理余量。"""
+    bad_output 静默失败；预算过紧时输出还可能被截断（半截 JSON 无法走
+    扩预算重试）。画像生成的 max_tokens 必须 ≥ 4000 留足推理+完整输出。"""
     ids = seed(svc, 5)
     fake = wire_llm(svc, good_output(ids))
     r = await svc.profile_service.run_generate()
     assert r["ok"] is True
-    assert fake.max_tokens == [2000]
+    assert fake.max_tokens == [4000]
 
 
 async def test_run_generate_bad_output_leaves_no_trace(svc):

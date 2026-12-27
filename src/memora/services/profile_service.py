@@ -205,9 +205,11 @@ class ProfileService:
                 [{"role": "user",
                   "content": prompts.PROFILE_GENERATE_PROMPT.format(
                       memories="\n".join(lines))}],
-                # 2000 而非 800：思考型模型内部推理耗预算，实测 800 下
+                # 4000 而非 800：思考型模型内部推理耗预算，实测 800 下
                 # 26 条记忆输出为空（bad_output 静默失败）；2000 实测产出完整
-                temperature=0.1, max_tokens=2000)
+                # 但留给「输出被截断」的余量偏紧（截断的 JSON 无法走扩预算
+                # 重试）；4000 上限、按用计费，给推理+完整输出都留足空间
+                temperature=0.1, max_tokens=4000)
         except LLMError as e:
             # 交由任务系统记录失败并有界重试（瞬时故障自愈）
             raise RuntimeError(f"画像生成模型调用失败：{e}") from e
