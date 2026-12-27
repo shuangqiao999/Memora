@@ -15,18 +15,30 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 
 from ..config import config
 
 logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL = 2.0  # 秒
+_PURGE_INTERVAL_S = 24 * 3600  # 已完成任务清理周期：一天一次（v0.8.0）
 
 
 async def worker_loop(svc, stop_event: asyncio.Event) -> None:
     """主循环：领取任务 → 分发 → 标记完成/失败。"""
     logger.info("后台任务 worker 已启动")
+    # 已完成任务定期清理（v0.8.0）：基准回退一个周期 → 首轮（启动后）立即执行
+    last_purge = time.monotonic() - _PURGE_INTERVAL_S
     while not stop_event.is_set():
+        if time.monotonic() - last_purge >= _PURGE_INTERVAL_S:
+            try:
+                n = svc.jobs.purge_finished()
+                if n:
+                    logger.info("已清理 %d 条已完成任务（done>30天 / dead>90天）", n)
+            except Exception:
+                logger.exception("已完成任务清理失败（不影响任务调度）")
+            last_purge = time.monotonic()
         job = None
         try:
             job = svc.jobs.claim_next()

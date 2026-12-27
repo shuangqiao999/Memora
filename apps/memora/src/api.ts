@@ -33,6 +33,10 @@ async function req<T>(path: string, options?: RequestInit): Promise<T> {
 export const api = {
   // 健康与统计
   stats: () => req<Stats>("/stats"),
+  // v0.8.0：健康检查携带存储加密状态（encrypted=false 时全局警示明文降级）
+  getHealth: () =>
+    req<{ status: string; app: string; version: string; time: string;
+          encrypted: boolean; encryption_note: string }>("/health"),
 
   // 会话
   listSessions: () =>

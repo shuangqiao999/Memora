@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ..core.logmask import mask
 
@@ -149,6 +149,26 @@ class JobStore:
             return json.loads(row["payload_json"] or "{}")
         except Exception:
             return {}
+
+    def purge_finished(self, done_days: int = 30, dead_days: int = 90) -> int:
+        """定期清理已完成任务（v0.8.0）：jobs 表只增不减，无界增长治理。
+
+        仅删除 updated_at 早于保留期的 done（默认 30 天）与 dead（默认 90 天，
+        留足人工处置时间）；pending / running 永不清理。返回删除条数。
+        """
+        now = datetime.now()
+        done_cut = (now - timedelta(days=done_days)).isoformat(
+            timespec="seconds")
+        dead_cut = (now - timedelta(days=dead_days)).isoformat(
+            timespec="seconds")
+        with self._conn as conn:
+            c1 = conn.execute(
+                "DELETE FROM jobs WHERE status = 'done' AND updated_at < ?",
+                (done_cut,))
+            c2 = conn.execute(
+                "DELETE FROM jobs WHERE status = 'dead' AND updated_at < ?",
+                (dead_cut,))
+            return c1.rowcount + c2.rowcount
 
     def recent(self, limit: int = 20) -> list[dict]:
         rows = self._conn.execute(

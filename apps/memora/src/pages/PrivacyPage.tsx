@@ -319,6 +319,28 @@ export default function PrivacyPage({
           </div>
         </div>
 
+        {/* 备份引导（v0.8.0，成熟度审查 P1：数据无自动备份 → 主动引导） */}
+        <div className="card space-y-3">
+          <SectionTitle
+            title="数据备份"
+            desc="Memora 不做静默云备份——所有数据只在你手里。建议定期导出，防硬盘故障或误删。"
+          />
+          <ul className="text-xs text-slate-400 space-y-1.5 leading-relaxed list-disc pl-4">
+            <li>
+              数据目录：<code className="text-slate-300">%LOCALAPPDATA%\Memora</code>
+              （数据库 + 加密密钥 + 配置）；卸载默认保留，勾选「删除应用数据」才会清除。
+            </li>
+            <li>
+              备份方式：点下方按钮导出 JSON（含全部会话、记忆、人格与画像），
+              存到网盘或移动硬盘即可；恢复暂无自动导入，有需要可联系作者。
+            </li>
+            <li>建议频率：每 1~2 周一次，或每次大版本升级前。</li>
+          </ul>
+          <button className="btn-ghost" onClick={doExport}>
+            💾 立即备份（导出 JSON）
+          </button>
+        </div>
+
         {/* 审计日志 */}
         <div className="card">
           <SectionTitle

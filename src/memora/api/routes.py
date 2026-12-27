@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from .. import __version__
 from ..bot import qq_bot
-from ..core import providers
+from ..core import crypto, providers
 from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient, LLMError, fetch_model_list
 
@@ -132,8 +132,13 @@ class SafetyReportRequest(BaseModel):
 
 @router.get("/health")
 async def health():
+    # v0.8.0：附带存储加密状态（前端据此警示明文降级；Rust 壳只读
+    # app/version，新增字段向后兼容）
+    enc = crypto.get_status()
     return {"status": "ok", "app": "Memora", "version": __version__,
-            "time": datetime.now().isoformat(timespec="seconds")}
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "encrypted": enc["encrypted"],
+            "encryption_note": enc["reason"]}
 
 
 @router.get("/stats")

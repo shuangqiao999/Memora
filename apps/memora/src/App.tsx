@@ -31,6 +31,8 @@ export default function App() {
   const [personaProfile, setPersonaProfile] = useState<PersonaProfile | null>(null);
   const [pendingCount, setPendingCount] = useState(0);
   const [toast, setToast] = useState<Toast | null>(null);
+  const [encWarning, setEncWarning] = useState<string | null>(null);
+  const [healthOk, setHealthOk] = useState(false);
   const toastTimer = useRef<number | null>(null);
 
   const showToast = useCallback((kind: "ok" | "err", text: string) => {
@@ -66,22 +68,39 @@ export default function App() {
     }
   }, []);
 
+  // v0.8.0：存储加密状态检查——加密不可用（明文降级）时全局警示，
+  // 不再只写后端日志（成熟度审查 P1：静默降级 → 用户可见）
+  const refreshHealth = useCallback(async () => {
+    try {
+      const h = await api.getHealth();
+      setHealthOk(true);
+      setEncWarning(
+        h.encrypted ? null : (h.encryption_note || "存储加密不可用"),
+      );
+    } catch {
+      /* 后端未就绪时静默 */
+    }
+  }, []);
+
   useEffect(() => {
     refreshSettings();
     refreshPersona();
     refreshPendingCount();
-  }, [refreshSettings, refreshPersona, refreshPendingCount]);
+    refreshHealth();
+  }, [refreshSettings, refreshPersona, refreshPendingCount, refreshHealth]);
 
   // 桌面版：本地后端需要几秒启动，未就绪时每 2 秒自动重试直至加载成功
   useEffect(() => {
-    if (settings) return;
+    if (settings && healthOk) return;
     const timer = window.setInterval(() => {
       refreshSettings();
       refreshPersona();
       refreshPendingCount();
+      refreshHealth();
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [settings, refreshSettings, refreshPersona, refreshPendingCount]);
+  }, [settings, healthOk, refreshSettings, refreshPersona, refreshPendingCount,
+      refreshHealth]);
 
   const badgeFor = (key: PageKey): number => {
     if (key === "memory") return pendingCount;
@@ -164,6 +183,14 @@ export default function App() {
         className="flex-1 min-w-0 flex flex-col overflow-hidden"
         onClick={navOpen ? () => setNavOpen(false) : undefined}
       >
+        {/* ── 加密降级全局警示（v0.8.0；数据可能明文落库时置顶提示）── */}
+        {encWarning && (
+          <div className="shrink-0 bg-rose-950/95 border-b border-rose-800 text-rose-200 text-xs px-4 py-2 leading-relaxed">
+            ⚠️ {encWarning}——请检查数据目录
+            （%LOCALAPPDATA%\Memora）磁盘与权限，或重启应用；
+            修复前产生的数据可能未加密保存。
+          </div>
+        )}
         {page === "chat" && (
           <ChatPage
             settings={settings}

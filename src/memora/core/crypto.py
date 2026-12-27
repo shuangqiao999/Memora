@@ -20,6 +20,9 @@ _PREFIX = "enc:v1:"
 _key: bytes | None = None
 _key_path: Path | None = None
 _warned = False
+# 写路径降级原因（v0.8.0）：密钥在场但 AESGCM 失败时置位，
+# 经 get_status() 暴露给前端——此前只写日志，用户无感知
+_degraded = ""
 
 
 def init(data_dir: str | Path) -> None:
@@ -70,6 +73,8 @@ def encrypt(plaintext: str) -> str:
         return _PREFIX + base64.b64encode(nonce + ct).decode("ascii")
     except Exception:
         logger.exception("加密失败，降级明文保存")
+        global _degraded
+        _degraded = "加密写入路径异常，部分数据可能以明文保存"
         return plaintext
 
 
@@ -92,3 +97,20 @@ def decrypt(value: str) -> str:
 
 def is_encrypted(value: str) -> bool:
     return bool(value) and value.startswith(_PREFIX)
+
+
+def get_status() -> dict:
+    """存储加密状态（v0.8.0：暴露给 UI，替代静默降级）。
+
+    返回 {"encrypted": bool, "reason": str}：
+    - encrypted=True  密钥可用，新数据加密落库；
+    - encrypted=False 密钥不可用或写路径降级，数据将以明文保存
+      （前端据此显示醒目警示，不再只写日志）。
+    """
+    key = _get_key()
+    if key is None:
+        return {"encrypted": False,
+                "reason": "加密密钥不可用，新数据将以明文保存"}
+    if _degraded:
+        return {"encrypted": False, "reason": _degraded}
+    return {"encrypted": True, "reason": ""}
