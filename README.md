@@ -159,7 +159,7 @@ Rename-Item apps\memora\src-tauri\resources\memora-backend\Memora.exe memora-bac
 
 # 5. 构建桌面安装程序（NSIS）
 cd apps\memora; npm run tauri -- build
-# 产物：src-tauri\target\release\bundle\nsis\Memora_0.7.0_x64-setup.exe
+# 产物：src-tauri\target\release\bundle\nsis\Memora_0.7.1_x64-setup.exe
 ```
 
 便携版（免安装）：把 `src-tauri\target\release\memora.exe`、`packaging\使用说明.txt` 与 `memora-backend\` 目录（第 4 步产物）放在同一目录压缩为 zip 即可。
@@ -176,7 +176,7 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 225 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人/日志脱敏/任务死信/记忆质量基线/API
+pytest                 # 234 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人/日志脱敏/任务死信/记忆质量基线/API
 ```
 
 ## API 一览（/api/v1）
@@ -242,7 +242,7 @@ Memora/
 ├── apps/memora/             React 前端（Vite + Tailwind，全中文）
 │   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理）
 ├── packaging/               打包脚本（PyInstaller spec、图标生成、使用说明）
-└── tests/                   pytest 测试（225 项）
+└── tests/                   pytest 测试（234 项）
 ```
 
 ## 路线图（设计书 §15）
