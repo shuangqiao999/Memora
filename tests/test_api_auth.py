@@ -91,6 +91,27 @@ def test_desktop_docs_exempt(desktop_app):
     assert c.get("/api/openapi.json").status_code == 200
 
 
+def test_desktop_proactive_last_exempt(desktop_app):
+    """v0.11.0：主动关心时间戳端点豁免鉴权（Rust 壳轮询弹托盘通知，
+    只含时间戳、无用户数据，同 /health 处理）。"""
+    c = _client(desktop_app)
+    r = c.get("/api/v1/proactive/last")
+    assert r.status_code == 200
+    assert "last_at" in r.json()
+    # 相邻端点仍强制鉴权（豁免不扩散）
+    assert c.get("/api/v1/proactive/last ").status_code in (401, 404)
+
+
+def test_proactive_last_reports_timestamp(app):
+    """端点回显 proactive_last_at 设置值（未生成过为空串）。"""
+    c = _client(app)
+    svc = app.state.services
+    assert c.get("/api/v1/proactive/last").json()["last_at"] == ""
+    svc.settings.set("proactive_last_at", "2026-05-01T08:00:00")
+    assert (c.get("/api/v1/proactive/last")
+            .json()["last_at"] == "2026-05-01T08:00:00")
+
+
 def test_frozen_mode_enforces(app, monkeypatch):
     # PyInstaller 冻结（无 MEMORA_DESKTOP）同样强制
     monkeypatch.delenv("MEMORA_DESKTOP", raising=False)

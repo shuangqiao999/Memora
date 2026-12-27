@@ -1081,6 +1081,17 @@ async def asr_status(request: Request):
             "enabled": bool(svc.settings.get("asr_enabled", True))}
 
 
+@router.get("/proactive/last")
+async def proactive_last(request: Request):
+    """最近一条主动关心消息的生成时间（v0.11.0）。
+
+    桌面壳（Rust）轮询此端点弹托盘通知；鉴权豁免（只含时间戳，
+    无任何用户数据，同 /health 的处理）。
+    """
+    svc = _svc(request)
+    return {"last_at": str(svc.settings.get("proactive_last_at", "") or "")}
+
+
 @router.post("/asr")
 async def asr_transcribe(request: Request):
     """WAV 原始字节 → 识别文本。

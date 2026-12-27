@@ -176,6 +176,41 @@ def test_transcribe_wav_sherpa_not_installed(monkeypatch, tmp_path):
     assert ok is False and "sherpa-onnx" in msg
 
 
+# ── _cpu_threads 自适应线程数（v0.11.0）──
+
+def test_cpu_threads_default_uses_all_cores(monkeypatch):
+    """无环境变量 → 用满本机逻辑核心（至少 2）。"""
+    import os as _os
+    monkeypatch.delenv("MEMORA_ASR_THREADS", raising=False)
+    monkeypatch.setattr(_os, "cpu_count", lambda: 16)
+    assert asr._cpu_threads() == 16
+
+
+def test_cpu_threads_floor_two(monkeypatch):
+    """单核/探测失败 → 回退 2（保持旧行为下限）。"""
+    import os as _os
+    monkeypatch.delenv("MEMORA_ASR_THREADS", raising=False)
+    monkeypatch.setattr(_os, "cpu_count", lambda: 1)
+    assert asr._cpu_threads() == 2
+    monkeypatch.setattr(_os, "cpu_count", lambda: None)
+    assert asr._cpu_threads() == 2
+
+
+def test_cpu_threads_env_override(monkeypatch):
+    """MEMORA_ASR_THREADS 正整数 → 覆盖自适应值。"""
+    monkeypatch.setenv("MEMORA_ASR_THREADS", "4")
+    assert asr._cpu_threads() == 4
+
+
+def test_cpu_threads_env_invalid_falls_back(monkeypatch):
+    """环境变量非法（0/负数/非数字）→ 回退自适应，不抛异常。"""
+    import os as _os
+    monkeypatch.setattr(_os, "cpu_count", lambda: 8)
+    for bad in ("0", "-3", "abc", ""):
+        monkeypatch.setenv("MEMORA_ASR_THREADS", bad)
+        assert asr._cpu_threads() == 8
+
+
 # ── available() 单测 ──
 
 def test_available_false_without_dir(monkeypatch):

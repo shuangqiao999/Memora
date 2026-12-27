@@ -144,6 +144,38 @@ def save_qq_settings(data_dir: str | Path, s: QQBotSettings) -> None:
     _save_raw(data_dir, raw)
 
 
+# ── 主动推送目标（v0.11.0）：会话 ID → openid 映射 ──
+# 主动关心等「无来消息」场景要往 QQ 发消息，需要会话对应的 openid。
+# 会话 ID 只是 openid 的 sha1（不可逆），故单独存明文映射——仅为平台
+# 标识符、非聊天内容，随 memora_config.json 只存本机。
+_TARGETS_KEY = "qq_push_targets"
+
+
+def load_push_targets(data_dir: str | Path) -> dict:
+    raw = _load_raw(data_dir)
+    t = raw.get(_TARGETS_KEY)
+    return t if isinstance(t, dict) else {}
+
+
+def remember_push_target(data_dir: str | Path, session_id: str,
+                         kind: str, openid: str) -> None:
+    """记录/更新会话的推送目标；无变化不写盘。失败不阻断消息处理。"""
+    try:
+        raw = _load_raw(data_dir)
+        targets = raw.get(_TARGETS_KEY)
+        if not isinstance(targets, dict):
+            targets = {}
+        cur = targets.get(session_id)
+        if (isinstance(cur, dict) and cur.get("kind") == kind
+                and cur.get("openid") == openid):
+            return
+        targets[session_id] = {"kind": kind, "openid": openid}
+        raw[_TARGETS_KEY] = targets
+        _save_raw(data_dir, raw)
+    except Exception:
+        logger.exception("记录 QQ 推送目标失败（不影响消息处理）")
+
+
 def session_id_for_group(group_openid: str) -> str:
     """群聊会话 ID：同一群确定性映射到同一会话。"""
     digest = hashlib.sha1(f"group:{group_openid}".encode()).hexdigest()
@@ -264,6 +296,49 @@ class QQBotRunner:
     def status(self) -> dict:
         return {"running": self.running, "last_error": self.last_error,
                 "started_at": self.started_at}
+
+    # ── 主动推送（v0.11.0：主动关心等无来消息场景）──
+
+    def push_message(self, session_id: str, text: str) -> bool:
+        """向 QQ 会话主动推送文本（同步 API；调用方应放线程池）。
+
+        从本机存的目标映射查 openid，经 botpy 主动消息接口发送。受 QQ
+        开放平台主动消息能力与频控约束；机器人不在线 / 无目标 / 平台
+        拒绝一律返回 False 并记日志，绝不抛异常（消息已落库，桌面提醒
+        不受影响，不做重试）。
+        """
+        text = (text or "").strip()
+        if not text:
+            return False
+        client = self._client
+        loop = getattr(client, "loop", None) if client is not None else None
+        if client is None or loop is None or client.is_closed():
+            logger.info("QQ 主动推送跳过：机器人不在线")
+            return False
+        tgt = load_push_targets(self._svc.data_dir).get(session_id)
+        if not isinstance(tgt, dict) or not tgt.get("openid"):
+            logger.info("QQ 主动推送跳过：会话 %s… 无推送目标",
+                        session_id[:8])
+            return False
+        kind, openid = str(tgt.get("kind", "")), str(tgt["openid"])
+        if kind not in ("group", "user"):
+            return False
+        try:
+            for chunk in split_chunks(text):
+                if kind == "group":
+                    coro = client.post_group_message(
+                        group_openid=openid, content=chunk)
+                else:
+                    coro = client.post_c2c_message(openid=openid,
+                                                   content=chunk)
+                asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=15)
+            logger.info("QQ 主动推送成功（%s %s…，%d 字）",
+                        "群" if kind == "group" else "用户", openid[:8],
+                        len(text))
+            return True
+        except Exception as e:
+            logger.info("QQ 主动推送失败（平台能力/频控/网络）：%s", str(e)[:150])
+            return False
 
     # ── 生命周期 ──
 
@@ -388,6 +463,10 @@ class QQBotRunner:
             return
         if not self._dedup(str(getattr(message, "id", "") or "")):
             return
+        # 记录推送目标（主动关心等无来消息场景需要 openid 发消息）
+        remember_push_target(self._svc.data_dir,
+                             session_id_for_group(group_openid),
+                             "group", group_openid)
         notes = await self._media_notes(attachments)
         parts = ([content] if content else []) + notes
         combined = "\n".join(p for p in parts if p)
@@ -413,6 +492,10 @@ class QQBotRunner:
             return
         if not self._dedup(str(getattr(message, "id", "") or "")):
             return
+        # 记录推送目标（主动关心等无来消息场景需要 openid 发消息）
+        remember_push_target(self._svc.data_dir,
+                             session_id_for_user(user_openid),
+                             "user", user_openid)
         notes = await self._media_notes(attachments)
         parts = ([content] if content else []) + notes
         combined = "\n".join(p for p in parts if p)
@@ -457,14 +540,8 @@ class QQBotRunner:
                 images += 1
                 notes.append(await self._image_note(att, client))
             elif _is_voice(ct) or att.get("asr_refer_text"):
-                text = att.get("asr_refer_text", "")
-                if text:
-                    notes.append(f"[用户发送了一段语音] 平台转写：{text}")
-                else:
-                    # 平台只转写「多数」语音（官方文档），偶发为空属正常；
-                    # v0.11.0：先尝试本地 sherpa-onnx 识别兜底（下载平台
-                    # 已转好的 WAV、纯本机识别），仍失败才用系统指令请用户补文字。
-                    notes.append(await self._voice_local_note(att))
+                # v0.11.0：语音默认走本地识别通道（本地优先，平台转写兜底）
+                notes.append(await self._voice_note(att))
             elif ct.startswith("video/"):
                 notes.append("[系统提示] 用户发来一个视频，你目前无法观看视频。"
                              "请告诉用户你暂时看不了视频，请用文字描述或打字"
@@ -475,37 +552,40 @@ class QQBotRunner:
                              "交流。")
         return notes
 
-    async def _voice_local_note(self, att: dict) -> str:
-        """语音无平台转写 → 本地 sherpa-onnx 识别兜底（v0.11.0）。
+    async def _voice_note(self, att: dict) -> str:
+        """语音消息 → 聊天注记（v0.11.0：本地识别优先，平台转写兜底）。
 
-        只下载平台已转好的 WAV（voice_wav_url；语音本就上传在 QQ 服务器，
-        不新增外发路径），识别完全在本机 CPU 完成。受 asr_enabled 开关
-        约束；组件未安装 / 模型缺失 / 下载失败 / 识别失败都降级为
-        系统指令注记（请用户用文字补充），绝不阻断消息。
+        顺序：
+        1. 本地 sherpa-onnx：下载平台已转好的 WAV（voice_wav_url；语音本就
+           上传在 QQ 服务器，不新增外发路径）→ 本机 CPU 识别；
+        2. 本地任何环节不可用/失败 → 回退平台原生转写（asr_refer_text，
+           免费救回，不用白不用）；
+        3. 都没有 → 系统指令注记（请用户用文字补充），绝不阻断消息。
+        受 asr_enabled 开关约束（关闭后直接走平台转写）。
         """
         fallback = ("[系统提示] 用户发来一条语音，但你拿不到这条语音的"
                     "文字内容。请自然地告诉用户：你收不到这条语音的文字，"
                     "麻烦用文字再发一次。")
-        if not self._svc.settings.get("asr_enabled", True):
-            logger.info("QQ 语音无平台转写且本地识别已关闭，请用户补文字")
-            return fallback
-        if not asr.available():
-            logger.info("QQ 语音无平台转写且本地识别组件不可用，请用户补文字")
-            return fallback
-        url = att.get("voice_wav_url", "")
-        if not url:
-            logger.info("QQ 语音附件无转写且无 WAV 链接，请用户补文字")
-            return fallback
-        ok, data, err = await asr.download_audio(url)
-        if not ok:
-            logger.info("QQ 语音下载失败（%s），请用户补文字", err)
-            return fallback
-        # 识别是阻塞 CPU 工作 → 线程池，不阻塞机器人事件循环
-        ok2, text = await asyncio.to_thread(asr.transcribe_wav, data)
-        if ok2:
-            logger.info("QQ 语音本地识别成功（%d 字）", len(text))
-            return f"[用户发送了一段语音] 本地转写：{text}"
-        logger.info("QQ 语音本地识别失败（%s），请用户补文字", text)
+        if self._svc.settings.get("asr_enabled", True) and asr.available():
+            url = att.get("voice_wav_url", "")
+            if not url:
+                logger.info("QQ 语音附件无 WAV 链接，回退平台转写")
+            else:
+                ok, data, err = await asr.download_audio(url)
+                if not ok:
+                    logger.info("QQ 语音下载失败（%s），回退平台转写", err)
+                else:
+                    # 识别是阻塞 CPU 工作 → 线程池，不阻塞机器人事件循环
+                    ok2, text = await asyncio.to_thread(asr.transcribe_wav, data)
+                    if ok2:
+                        logger.info("QQ 语音本地识别成功（%d 字）", len(text))
+                        return f"[用户发送了一段语音] 本地转写：{text}"
+                    logger.info("QQ 语音本地识别失败（%s），回退平台转写", text)
+        else:
+            logger.info("本地语音识别关闭或组件不可用，QQ 语音走平台转写")
+        platform_text = att.get("asr_refer_text", "")
+        if platform_text:
+            return f"[用户发送了一段语音] 平台转写：{platform_text}"
         return fallback
 
     async def _image_note(self, att: dict, client) -> str:

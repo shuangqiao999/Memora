@@ -52,6 +52,9 @@ class _AuthMiddleware:
             path = scope.get("path", "")
             if (path.startswith("/api/v1/")
                     and not path.startswith("/api/v1/health")
+                    # 主动关心时间戳只读端点（v0.11.0）：桌面壳 Rust 侧
+                    # 轮询弹托盘通知用，只含一个时间戳、无任何用户数据
+                    and not path.startswith("/api/v1/proactive/last")
                     and _auth_required()):
                 headers = {k.lower(): v
                            for k, v in (scope.get("headers") or [])}
@@ -86,6 +89,9 @@ def create_app(services: Services | None = None) -> FastAPI:
         # QQ 机器人：按持久化配置自动启动（独立守护线程，不阻塞）
         qq_runner = QQBotRunner(svc)
         app.state.qq_runner = qq_runner
+        # 主动关心的 QQ 投递通道（proactive_service 经此推送；
+        # 机器人不在线时 push_message 自行返回 False，无需判活）
+        svc.qq_bot_push = qq_runner.push_message
         try:
             qq_runner.start()
         except Exception:

@@ -80,6 +80,29 @@ def _model_files_ok(d: Path) -> bool:
     return False
 
 
+def _cpu_threads() -> int:
+    """推理线程数（自适应，v0.11.0）：默认用满本机全部逻辑核心。
+
+    可用环境变量 MEMORA_ASR_THREADS 覆盖（低配机器/想给其他程序留核时
+    设个正整数即可）；非法值或读取失败回退 2。onnxruntime 在线程内做
+    并行计算，线程越多小模型推理越快（收益在 4~8 线程后趋缓，但宁可
+    用满也不浪费多核）。
+    """
+    raw = str(os.environ.get("MEMORA_ASR_THREADS", "") or "").strip()
+    if raw:
+        try:
+            n = int(raw)
+            if n > 0:
+                return n
+        except ValueError:
+            logger.warning("MEMORA_ASR_THREADS 不是正整数（%r），改用自适应",
+                           raw[:20])
+    try:
+        return max(2, os.cpu_count() or 2)
+    except Exception:  # noqa: BLE001
+        return 2
+
+
 def _get_recognizer() -> tuple[Any, str]:
     """懒加载识别器（单例 + 锁；阻塞 CPU 工作，调用方应在线程池）。
 
@@ -94,6 +117,7 @@ def _get_recognizer() -> tuple[Any, str]:
         if d is None:
             _recognizer_err = "语音模型未安装"
             return None, _recognizer_err
+        threads = _cpu_threads()
         try:
             import sherpa_onnx
             if (d / "model.int8.onnx").exists():
@@ -101,7 +125,7 @@ def _get_recognizer() -> tuple[Any, str]:
                 _recognizer = sherpa_onnx.OfflineRecognizer.from_paraformer(
                     paraformer=str(d / "model.int8.onnx"),
                     tokens=str(d / "tokens.txt"),
-                    num_threads=2, provider="cpu")
+                    num_threads=threads, provider="cpu")
             else:
                 _offline_mode = False
                 _recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
@@ -109,7 +133,7 @@ def _get_recognizer() -> tuple[Any, str]:
                     encoder=str(next(d.glob("*encoder*.onnx"))),
                     decoder=str(next(d.glob("*decoder*.onnx"))),
                     joiner=str(next(d.glob("*joiner*.onnx"))),
-                    num_threads=2, sample_rate=16000, feature_dim=80,
+                    num_threads=threads, sample_rate=16000, feature_dim=80,
                     decoding_method="greedy_search", provider="cpu")
         except ImportError:
             _recognizer_err = "未安装语音识别组件（sherpa-onnx）"
@@ -118,7 +142,7 @@ def _get_recognizer() -> tuple[Any, str]:
             logger.exception("语音识别器加载失败")
             _recognizer_err = f"语音模型加载失败：{str(e)[:120]}"
             return None, _recognizer_err
-        logger.info("本地语音识别器已加载（%s）", d)
+        logger.info("本地语音识别器已加载（%s，%d 线程）", d, threads)
         return _recognizer, ""
 
 

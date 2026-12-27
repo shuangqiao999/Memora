@@ -463,6 +463,96 @@ fn navigate_to_backend(handle: &tauri::AppHandle) -> bool {
     }
 }
 
+/// GET 请求后端路径，返回响应 body（仅 200；同 probe_backend_health 的
+/// 裸 TCP 实现，避免为轮询引入 HTTP 客户端依赖）。
+#[cfg(not(debug_assertions))]
+fn http_get_body(path: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let Ok(ip) = BACKEND_ADDR.parse::<std::net::SocketAddr>() else {
+        return None;
+    };
+    let mut stream =
+        TcpStream::connect_timeout(&ip, Duration::from_millis(400)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        path, BACKEND_ADDR
+    );
+    if stream.write_all(req.as_bytes()).and_then(|_| stream.flush()).is_err() {
+        return None;
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > 65_536 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let resp = String::from_utf8_lossy(&buf).into_owned();
+    if !resp.starts_with("HTTP/1.1 200") && !resp.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    Some(resp.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
+}
+
+/// 从 JSON body 提取字符串字段值（最小实现，同 probe_backend_health 手法）。
+#[cfg(not(debug_assertions))]
+fn extract_json_str(body: &str, key: &str) -> String {
+    let pat = format!("\"{}\":", key);
+    let Some(idx) = body.find(&pat) else { return String::new() };
+    let rest = body[idx + pat.len()..].trim_start();
+    let Some(rest) = rest.strip_prefix('"') else { return String::new() };
+    let Some(end) = rest.find('"') else { return String::new() };
+    rest[..end].to_string()
+}
+
+/// v0.11.0：主动关心托盘通知。
+///
+/// 每 30 秒轮询后端 /api/v1/proactive/last（只含时间戳、鉴权豁免）；
+/// 时间戳变化 → 系统托盘气泡通知「小忆给你发了条消息」。启动后首次
+/// 读到的旧时间戳只作基线不弹通知（避免每次启动为历史消息弹一遍）。
+/// 仅 release 生效（开发构建无导航/守护需求，同理跳过）。
+#[cfg(not(debug_assertions))]
+fn spawn_proactive_notifier(handle: tauri::AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+
+    std::thread::spawn(move || {
+        let mut last = String::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let Some(body) = http_get_body("/api/v1/proactive/last") else {
+                continue;
+            };
+            let cur = extract_json_str(&body, "last_at");
+            if cur.is_empty() || cur == last {
+                continue;
+            }
+            let baseline = last.is_empty();
+            last = cur;
+            if baseline {
+                launcher_log("主动关心通知基线已建立（不弹历史消息）");
+                continue;
+            }
+            launcher_log("检测到新的主动关心消息，弹托盘通知");
+            let _ = handle
+                .notification()
+                .builder()
+                .title("Memora · 记忆伴侣")
+                .body("小忆给你发了一条主动关心消息，点开窗口看看吧")
+                .show();
+        }
+    });
+}
+
 /// 重启后端：清理挂起/退出的子进程 → 复用 launch_backend 的启动逻辑
 /// （路径解析、Job Object 绑定、BACKEND_CHILD 更新）→ 等健康恢复 → 导航。
 #[cfg(not(debug_assertions))]
@@ -634,6 +724,8 @@ fn main() {
                 let _ = w.set_focus();
             }
         }))
+        // v0.11.0：托盘气泡通知（主动关心新消息；Rust 侧直接调用）
+        .plugin(tauri_plugin_notification::init())
         // 点击关闭 → 最小化到托盘（托盘菜单可退出）
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -653,6 +745,9 @@ fn main() {
             // v0.9.0：后端守护——崩溃/挂起自动重启并重新导航（仅 release）
             #[cfg(not(debug_assertions))]
             spawn_backend_watchdog(app.handle().clone());
+            // v0.11.0：主动关心托盘通知轮询（仅 release）
+            #[cfg(not(debug_assertions))]
+            spawn_proactive_notifier(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())

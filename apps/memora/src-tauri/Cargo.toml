@@ -10,6 +10,8 @@ authors = ["Memora"]
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
+# v0.11.0：托盘气泡通知（主动关心新消息提醒；Rust 侧直接调用，无需 ACL）
+tauri-plugin-notification = "2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

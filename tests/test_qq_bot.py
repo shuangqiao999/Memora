@@ -549,10 +549,11 @@ async def test_media_notes_image_limit(tmp_path, monkeypatch):
         s.close()
 
 
-async def test_media_notes_voice_with_asr(tmp_path):
-    """语音 → 平台 ASR 参考转写注入（不下载音频、不外发）。"""
+async def test_media_notes_voice_with_asr(tmp_path, monkeypatch):
+    """本地识别不可用 → 回退平台 ASR 参考转写注入（不下载音频、不外发）。"""
     s = _svc(tmp_path, "mq7")
     try:
+        _patch_local_asr(monkeypatch, available=False)  # 确定性：本地不可用
         r = qq_bot.QQBotRunner(s)
         notes = await r._media_notes(
             [_att("voice", asr_refer_text="今天心情不太好")])
@@ -574,7 +575,7 @@ async def test_media_notes_voice_without_asr(tmp_path):
         s.close()
 
 
-# ── v0.11.0：语音无平台转写 → 本地 sherpa-onnx 识别兜底 ──
+# ── v0.11.0：语音默认走本地识别通道（本地优先，平台转写兜底）──
 
 def _patch_local_asr(monkeypatch, *, available=True, download_ok=True,
                      text="想找人聊聊", transcribe_ok=True):
@@ -614,16 +615,62 @@ async def test_media_notes_voice_local_asr_success(tmp_path, monkeypatch):
 
 
 async def test_media_notes_voice_local_asr_disabled(tmp_path, monkeypatch):
-    """asr_enabled=False → 不下载不识别，直接指令注记。"""
+    """asr_enabled=False → 不下载不识别；有平台转写则用之。"""
     s = _svc(tmp_path, "mq14")
     try:
         s.settings.set("asr_enabled", False)
         r = qq_bot.QQBotRunner(s)
         calls = _patch_local_asr(monkeypatch)
         notes = await r._media_notes(
-            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav")])
-        assert notes[0].startswith("[系统提示]")
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav",
+                  asr_refer_text="平台说的话")])
+        assert notes == ["[用户发送了一段语音] 平台转写：平台说的话"]
         assert calls["download"] == [] and calls["transcribe"] == 0
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_local_wins_over_platform(tmp_path, monkeypatch):
+    """v0.11.0：本地识别可用且成功 → 即使有平台转写也优先用本地。"""
+    s = _svc(tmp_path, "mq19")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch, text="本地听到的话")
+        notes = await r._media_notes(
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav",
+                  asr_refer_text="平台转写的内容")])
+        assert notes == ["[用户发送了一段语音] 本地转写：本地听到的话"]
+        assert calls["download"] == ["https://cdn.qq.com/v.wav"]
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_download_fail_uses_platform(tmp_path, monkeypatch):
+    """本地下载失败 → 回退平台转写（免费救回，不用白不用）。"""
+    s = _svc(tmp_path, "mq20")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch, download_ok=False)
+        notes = await r._media_notes(
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav",
+                  asr_refer_text="平台兜底文本")])
+        assert notes == ["[用户发送了一段语音] 平台转写：平台兜底文本"]
+        assert calls["transcribe"] == 0
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_transcribe_fail_uses_platform(tmp_path, monkeypatch):
+    """本地识别失败 → 回退平台转写。"""
+    s = _svc(tmp_path, "mq21")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch, transcribe_ok=False)
+        notes = await r._media_notes(
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav",
+                  asr_refer_text="平台救回")])
+        assert notes == ["[用户发送了一段语音] 平台转写：平台救回"]
+        assert calls["transcribe"] == 1
     finally:
         s.close()
 
@@ -771,5 +818,153 @@ async def test_handle_group_message_text_plus_image(tmp_path, monkeypatch):
                                 attachments=[_att("image/png")])
         await r.handle_group_message(msg)
         assert captured["content"] == "看看这个\n[用户发送了一张图片] 桌上有杯咖啡"
+    finally:
+        s.close()
+
+
+# ── v0.11.0：主动推送目标存储与 QQBotRunner.push_message ──
+
+def test_push_targets_roundtrip(tmp_path):
+    """记录/读取会话 → openid 映射；无变化不重复写。"""
+    sid = qq_bot.session_id_for_user("USR1")
+    assert qq_bot.load_push_targets(tmp_path) == {}
+    qq_bot.remember_push_target(tmp_path, sid, "user", "USR1")
+    loaded = qq_bot.load_push_targets(tmp_path)
+    assert loaded[sid] == {"kind": "user", "openid": "USR1"}
+    # 相同内容再写一次 → 结果一致（幂等）
+    qq_bot.remember_push_target(tmp_path, sid, "user", "USR1")
+    assert qq_bot.load_push_targets(tmp_path) == loaded
+    # 群目标
+    gsid = qq_bot.session_id_for_group("GRP1")
+    qq_bot.remember_push_target(tmp_path, gsid, "group", "GRP1")
+    loaded = qq_bot.load_push_targets(tmp_path)
+    assert loaded[gsid] == {"kind": "group", "openid": "GRP1"}
+    assert loaded[sid]["openid"] == "USR1"  # 不互相覆盖
+
+
+def test_push_targets_corrupt_file(tmp_path):
+    """配置文件损坏 → 返回空映射不抛异常。"""
+    (tmp_path / "memora_config.json").write_text("{坏文件", encoding="utf-8")
+    assert qq_bot.load_push_targets(tmp_path) == {}
+
+
+class _PushFakeClient:
+    """push_message 用的机器人替身：记录发出的消息分片。"""
+
+    def __init__(self):
+        self.loop = object()
+        self.sent: list[tuple[str, str]] = []
+
+    def is_closed(self):
+        return False
+
+    async def post_group_message(self, group_openid=None, content=None, **kw):
+        self.sent.append(("group", content))
+
+    async def post_c2c_message(self, openid=None, content=None, **kw):
+        self.sent.append(("user", content))
+
+
+def _patch_rtc(monkeypatch, client):
+    """拦截 run_coroutine_threadsafe：直接驱动协程并记录。"""
+    async def _drive(coro):
+        await coro
+    monkeypatch.setattr(
+        qq_bot.asyncio, "run_coroutine_threadsafe",
+        lambda coro, loop: _DoneFuture(_drive(coro)))
+
+
+class _DoneFuture:
+    """run_coroutine_threadsafe 返回值替身（.result() 立即完成）。"""
+
+    def __init__(self, coro):
+        self._coro = coro
+
+    def result(self, timeout=None):
+        try:
+            self._coro.send(None)
+        except StopIteration:
+            pass
+        else:  # pragma: no cover - 协程不应挂起
+            self._coro.close()
+            raise AssertionError("协程不应挂起")
+
+
+def test_push_message_offline_returns_false(tmp_path):
+    s = _svc(tmp_path, "push1")
+    try:
+        r = qq_bot.QQBotRunner(s)  # _client 为 None
+        assert r.push_message(qq_bot.session_id_for_user("USR"), "你好") is False
+    finally:
+        s.close()
+
+
+def test_push_message_no_target_returns_false(tmp_path):
+    s = _svc(tmp_path, "push2")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        r._client = _PushFakeClient()
+        # 未记录过推送目标 → False
+        assert r.push_message("qqc_unknown", "你好") is False
+        assert r._client.sent == []
+    finally:
+        s.close()
+
+
+def test_push_message_c2c_success(tmp_path, monkeypatch):
+    sid = qq_bot.session_id_for_user("USR9")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "USR9")
+    s = _svc(tmp_path, "push3")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient()
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(sid, "最近还好吗？") is True
+        assert client.sent == [("user", "最近还好吗？")]
+    finally:
+        s.close()
+
+
+def test_push_message_group_success(tmp_path, monkeypatch):
+    gsid = qq_bot.session_id_for_group("GRP9")
+    qq_bot.remember_push_target(tmp_path, gsid, "group", "GRP9")
+    s = _svc(tmp_path, "push4")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient()
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(gsid, "大家晚上好") is True
+        assert client.sent == [("group", "大家晚上好")]
+    finally:
+        s.close()
+
+
+def test_push_message_platform_reject_returns_false(tmp_path, monkeypatch):
+    """平台拒绝（能力未开通/频控）→ False 不抛异常。"""
+    sid = qq_bot.session_id_for_user("USR9")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "USR9")
+    s = _svc(tmp_path, "push5")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient()
+
+        async def _reject(**kw):
+            raise RuntimeError("40005 无权限")
+
+        client.post_c2c_message = _reject  # type: ignore[method-assign]
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(sid, "在吗") is False
+    finally:
+        s.close()
+
+
+def test_push_message_empty_text_returns_false(tmp_path):
+    s = _svc(tmp_path, "push6")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        assert r.push_message("qqc_x", "   ") is False
     finally:
         s.close()

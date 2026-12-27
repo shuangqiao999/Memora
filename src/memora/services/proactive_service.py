@@ -1,16 +1,19 @@
-"""主动关心服务（v0.9.0）：按用户设定的间隔生成一条主动关怀消息。
+"""主动关心服务（v0.9.0；v0.11.0 重构投递路径）。
 
 设计原则：
 - 默认关闭，用户在设置页显式开启并选择间隔（小时）；
 - 由后台 worker 定期巡检入队（outbox 机制，与记忆抽取同路），
   执行失败有界重试、超限进死信，绝不阻塞聊天主流程；
-- 消息写入专属会话「主动关心」（首次执行时创建），用户打开即可
-  看到并直接回复；回复后该会话成为普通会话正常参与记忆/摘要；
+- **写入最近聊天的会话**（按会话最后更新时间取最新的非无痕会话，
+  不再新开专属会话）——AI 顺着上次话题自然问候，QQ 端也能收到；
+- QQ 会话（qqg_/qqc_ 前缀）额外经机器人主动推送消息（受平台
+  主动消息能力/频控约束，推送失败不影响落库与桌面提醒）；
 - 无痕会话与不记忆模式下不生成（不留关系痕迹）；
 - 未配置模型 / 无聊天历史时静默跳过，不产生垃圾消息。
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime
@@ -20,8 +23,10 @@ from ..core.llm_client import LLMError
 
 logger = logging.getLogger(__name__)
 
-_SESSION_TITLE = "主动关心"
+# 旧版（v0.9.0/v0.10.0）专属会话标题：历史遗留会话不再作为投递目标
+_LEGACY_TITLE = "主动关心"
 _MAX_LEN = 300
+_QQ_PREFIXES = ("qqg_", "qqc_")
 
 
 def _now() -> str:
@@ -42,6 +47,24 @@ def has_chat_history(svc) -> bool:
                for s in sessions[:20])
 
 
+def target_session(svc) -> dict | None:
+    """投递目标：最近聊天的会话（list_sessions 已按 updated_at 倒序）。
+
+    跳过：无痕会话（不留痕承诺）、旧版「主动关心」专属会话、
+    没有任何消息的空会话。找不到返回 None。
+    """
+    legacy_id = str(svc.settings.get("proactive_session_id", "") or "")
+    for s in svc.sessions.list_sessions(limit=200):
+        if s.get("memory_disabled"):
+            continue
+        if s.get("title") == _LEGACY_TITLE or s["id"] == legacy_id:
+            continue
+        if svc.sessions.count_messages(s["id"]) == 0:
+            continue
+        return s
+    return None
+
+
 def due(svc) -> bool:
     """当前是否该生成一条主动关心（纯判断，不产生副作用）。"""
     if not svc.settings.get("proactive_enabled", False):
@@ -54,6 +77,8 @@ def due(svc) -> bool:
         return False
     if not has_chat_history(svc):
         return False
+    if target_session(svc) is None:
+        return False  # 没有可投递的会话（全部无痕/空会话）
     last = _parse_iso(str(svc.settings.get("proactive_last_at", "") or ""))
     if last is None:
         return True  # 从未生成过：达到开启条件即可发第一条
@@ -76,28 +101,38 @@ def maybe_enqueue(svc) -> bool:
         return False
 
 
+async def _push_to_qq(svc, session_id: str, text: str) -> None:
+    """QQ 会话追加投递：经机器人主动推送（同步 API 放线程池）。
+
+    任何失败只记日志——消息已落库到会话，桌面端提醒不受影响；
+    平台主动消息频控/能力未开通属预期内失败，不重试不进死信。
+    """
+    push = getattr(svc, "qq_bot_push", None)
+    if push is None:
+        return
+    try:
+        ok = await asyncio.to_thread(push, session_id, text)
+        logger.info("主动关心 QQ 推送%s", "成功" if ok else "失败（已落库，仅桌面提醒）")
+    except Exception:
+        logger.exception("主动关心 QQ 推送异常（已落库，仅桌面提醒）")
+
+
 async def run(svc) -> bool:
-    """执行主动关心任务：生成一条关怀消息写入专属会话。"""
+    """执行主动关心任务：生成一条关怀消息写入最近会话并投递。"""
     client = svc.get_llm()
     if client is None:
         return False
-    # 专属会话：复用设置里记录的 ID，不存在则创建
-    sid = str(svc.settings.get("proactive_session_id", "") or "")
-    session = svc.sessions.get_session(sid) if sid else None
+    session = target_session(svc)
     if session is None:
-        session = svc.session_service.create(_SESSION_TITLE)
-        sid = session["id"]
-        svc.settings.set("proactive_session_id", sid)
-    # 无痕会话保护：用户把该会话切成无痕 → 停止生成
-    if session.get("memory_disabled"):
         return False
+    sid = session["id"]
 
-    # 组装系统提示词：当前激活人格 + 相关记忆 + 会话摘要 + 主动关心指令
+    # 组装系统提示词：当前激活人格 + 相关记忆（限本会话上下文）+ 摘要 + 指令
     profile = svc.persona_service.get_or_create()
     injected: list[dict] = []
     try:
         injected = await svc.memory_service.search_hybrid(
-            "用户的近况、最近的事情、心情", session_id="", explain=False)
+            "用户的近况、最近的事情、心情", session_id=sid, explain=False)
     except Exception:
         logger.warning("主动关心记忆检索失败（仅用人格与摘要）")
     summary = svc.sessions.get_summary(sid) or ""
@@ -123,5 +158,9 @@ async def run(svc) -> bool:
     svc.audit.add("proactive.sent", object_type="session", object_id=sid,
                   detail={"length": len(text)}, trace_id=trace_id,
                   actor="system")
-    logger.info("主动关心消息已生成（会话 %s，%d 字）", sid, len(text))
+    logger.info("主动关心消息已写入会话 %s（%d 字）", sid, len(text))
+
+    # QQ 会话追加推送（桌面会话无需动作：壳轮询 proactive_last_at 弹通知）
+    if sid.startswith(_QQ_PREFIXES):
+        await _push_to_qq(svc, sid, text)
     return True

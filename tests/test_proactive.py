@@ -99,53 +99,128 @@ def test_maybe_enqueue_and_dedup(svc):
     assert proactive_service.maybe_enqueue(svc) is False
 
 
-async def _run_and_collect(s):
-    ok = await proactive_service.run(s)
-    sessions = s.session_service.list_sessions()
-    dedicated = [x for x in sessions if x["title"] == "主动关心"]
-    return ok, dedicated
-
-
-async def test_run_creates_session_and_message(svc):
+async def test_run_writes_latest_session(svc):
+    """v0.11.0：写入最近聊天的会话，不再新建专属「主动关心」会话。"""
     _with_history(svc)
     svc.settings.set("proactive_enabled", True)
     fake = FakeLLM("今天有没有好好吃饭？")
     svc.get_llm = lambda: fake  # type: ignore[method-assign]
-    ok, dedicated = await _run_and_collect(svc)
+    ok = await proactive_service.run(svc)
+    sessions = svc.session_service.list_sessions()
+    dedicated = [x for x in sessions if x["title"] == "主动关心"]
     assert ok is True
-    assert len(dedicated) == 1
-    sid = dedicated[0]["id"]
-    msgs = svc.session_service.get_messages(sid)
-    assert len(msgs) == 1
-    assert msgs[0]["role"] == "assistant"
-    assert msgs[0]["content"] == "今天有没有好好吃饭？"
-    # 时间戳与专属会话 ID 均已记录（下次巡检按间隔触发）
+    assert dedicated == []  # 不新开会话
+    # 消息落在既有的「普通会话」里
+    target = proactive_service.target_session(svc)
+    assert target is not None and target["title"] == "普通会话"
+    msgs = svc.session_service.get_messages(target["id"])
+    # 1 条用户消息（造背景）+ 1 条主动关心
+    assert len(msgs) == 2
+    assert msgs[-1]["role"] == "assistant"
+    assert msgs[-1]["content"] == "今天有没有好好吃饭？"
+    # 时间戳已记录（下次巡检按间隔触发）
     assert svc.settings.get("proactive_last_at")
-    assert svc.settings.get("proactive_session_id") == sid
 
 
-async def test_run_reuses_existing_session(svc):
+async def test_run_reuses_latest_session(svc):
+    """两次执行都写入同一个最近会话（不产生新会话）。"""
     _with_history(svc)
     svc.settings.set("proactive_enabled", True)
     svc.get_llm = lambda: FakeLLM()  # type: ignore[method-assign]
     await proactive_service.run(svc)
     await proactive_service.run(svc)
-    # 两次执行只创建一个专属会话
-    dedicated = [x for x in svc.session_service.list_sessions()
-                 if x["title"] == "主动关心"]
-    assert len(dedicated) == 1
+    sessions = svc.session_service.list_sessions()
+    assert len(sessions) == 1  # 仍只有初始那一个会话
+    target = proactive_service.target_session(svc)
+    msgs = svc.session_service.get_messages(target["id"])
+    assert len(msgs) == 3  # 1 条用户消息 + 两条主动关心都进了同一会话
 
 
 async def test_run_skips_memory_disabled_session(svc):
-    _with_history(svc)
+    """唯一会话被切成无痕 → 无可投递会话，停止生成。"""
+    sess = _with_history(svc)
     svc.settings.set("proactive_enabled", True)
     svc.get_llm = lambda: FakeLLM()  # type: ignore[method-assign]
     await proactive_service.run(svc)
-    sid = svc.settings.get("proactive_session_id")
-    # 用户把专属会话切成无痕 → 停止生成
-    svc.session_service.set_memory_disabled(sid, True)
+    # 用户把会话切成无痕 → 不再往里写
+    svc.session_service.set_memory_disabled(sess["id"], True)
+    assert proactive_service.due(svc) is False
     ok = await proactive_service.run(svc)
     assert ok is False
+
+
+async def test_run_falls_back_to_next_session(svc):
+    """最新会话无痕时回退到次新的可投递会话。"""
+    newest = svc.session_service.create("最新会话")
+    svc.session_service.add_user_message(newest["id"], "你好")
+    older = _with_history(svc)  # 「普通会话」（更早创建）
+    svc.session_service.set_memory_disabled(newest["id"], True)
+    svc.settings.set("proactive_enabled", True)
+    svc.get_llm = lambda: FakeLLM()  # type: ignore[method-assign]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    assert proactive_service.target_session(svc)["id"] == older["id"]
+    assert len(svc.session_service.get_messages(older["id"])) == 2
+
+
+async def test_target_skips_legacy_dedicated_session(svc):
+    """旧版专属会话（历史遗留的「主动关心」）不再作为投递目标。"""
+    legacy = svc.session_service.create("主动关心")
+    svc.session_service.add_assistant_message(legacy["id"], "旧消息")
+    _with_history(svc)
+    svc.settings.set("proactive_session_id", legacy["id"])
+    target = proactive_service.target_session(svc)
+    assert target is not None
+    assert target["id"] != legacy["id"]
+
+
+async def test_run_pushes_qq_session(svc):
+    """v0.11.0：QQ 会话（qqc_ 前缀）投递后调用主动推送回调。"""
+    _with_history(svc)  # 先有普通会话作背景
+    qq = svc.session_service.create("QQ 私聊")
+    # 测试内把会话 id 改成 qqc_ 前缀以模拟 QQ 会话映射
+    svc.sessions._conn.execute(  # noqa: SLF001
+        "UPDATE sessions SET id = ? WHERE id = ?", ("qqc_test01", qq["id"]))
+    svc.sessions._conn.commit()  # noqa: SLF001
+    svc.session_service.add_user_message("qqc_test01", "在吗")
+    svc.settings.set("proactive_enabled", True)
+    svc.get_llm = lambda: FakeLLM("最近好吗？")  # type: ignore[method-assign]
+    pushed: list[tuple[str, str]] = []
+    svc.qq_bot_push = lambda sid, text: pushed.append((sid, text)) or True  # type: ignore[method-assign,assignment]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    assert pushed == [("qqc_test01", "最近好吗？")]
+
+
+async def test_run_qq_push_failure_does_not_break(svc):
+    """QQ 推送抛异常不影响任务成功（消息已落库）。"""
+    sess = svc.session_service.create("QQ 私聊")
+    svc.sessions._conn.execute(  # noqa: SLF001
+        "UPDATE sessions SET id = ? WHERE id = ?", ("qqc_fail01", sess["id"]))
+    svc.sessions._conn.commit()  # noqa: SLF001
+    svc.session_service.add_user_message("qqc_fail01", "hi")
+
+    def _boom(sid, text):
+        raise RuntimeError("模拟推送崩溃")
+
+    svc.get_llm = lambda: FakeLLM()  # type: ignore[method-assign]
+    svc.qq_bot_push = _boom  # type: ignore[method-assign,assignment]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    assert svc.settings.get("proactive_last_at")
+
+
+async def test_run_desktop_session_no_push(svc):
+    """桌面会话不触发 QQ 推送。"""
+    _with_history(svc)
+    svc.settings.set("proactive_enabled", True)
+    svc.get_llm = lambda: FakeLLM()  # type: ignore[method-assign]
+    called = []
+    svc.qq_bot_push = lambda sid, text: called.append(sid)  # type: ignore[method-assign,assignment]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    assert called == []
+
 
 
 async def test_run_no_llm_returns_false(svc):

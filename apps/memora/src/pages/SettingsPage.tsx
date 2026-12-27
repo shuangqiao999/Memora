@@ -715,8 +715,9 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
                 主动关心
               </label>
               <div className="text-[11px] text-slate-500 leading-relaxed pl-6">
-                开启后，如果你很久没聊天，AI 会在「主动关心」会话里主动问候你一句
-                （需要已配置模型服务；无痕会话与不记忆模式下不会触发）。
+                开启后，如果你很久没聊天，AI 会在你最近聊天的会话里主动问候一句
+                （桌面端弹托盘通知；QQ 端经机器人推送）。需要已配置模型服务；
+                无痕会话与不记忆模式下不会触发。
               </div>
               {proactiveEnabled && (
                 <div className="pl-6 flex items-center gap-2">
