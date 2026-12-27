@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     memory_disabled INTEGER NOT NULL DEFAULT 0,
     extract_upto  INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at);
 
 CREATE TABLE IF NOT EXISTS messages (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
 
 CREATE TABLE IF NOT EXISTS memories (
     id                   TEXT PRIMARY KEY,
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS memories (
     expires_at           TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);
+CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
 
 CREATE TABLE IF NOT EXISTS persona_profiles (
     user_id       TEXT PRIMARY KEY,
@@ -104,6 +107,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_events(id DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_type ON audit_events(event_type, id);
 
 CREATE TABLE IF NOT EXISTS settings (
     key        TEXT PRIMARY KEY,
@@ -122,6 +126,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_kind ON jobs(kind, status);
 
 CREATE TABLE IF NOT EXISTS vec_meta (
     key        TEXT PRIMARY KEY,
