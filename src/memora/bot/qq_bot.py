@@ -13,10 +13,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -39,6 +41,43 @@ _REPLY_TIMEOUT = 180
 _SEEN_LIMIT = 256
 # 单条消息最多理解的图片数（防止一次多图耗尽 token；超出部分明示告知）
 _MAX_IMAGES_PER_MSG = 3
+
+# QQ 系统表情标记（平台直接放在正文里）：
+#   <faceType=1,faceId="311",ext="eyJ0ZXh0Ijoi...In0=">
+# ext 为 base64(JSON)，形如 {"text":"表情名"}；faceType=1 系统表情 / 2 emoji。
+_FACE_RE = re.compile(
+    r'<faceType=(\d+),faceId="?(\d+)"?(?:,ext="([^"]*)")?/?>')
+
+
+def _face_label(ext: str) -> str:
+    """解码表情标记 ext（base64 JSON）里的表情名；失败返回空串。"""
+    if not ext:
+        return ""
+    try:
+        raw = base64.b64decode(ext + "=" * (-len(ext) % 4))
+        data = json.loads(raw.decode("utf-8", "replace"))
+        if isinstance(data, dict):
+            return str(data.get("text", "")).strip()[:20]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def render_face_markers(text: str) -> str:
+    """把正文里的 QQ 系统表情标记替换为可读文本（v0.11.0）。
+
+    平台把内置表情以 <faceType=...> 标记直接下发，原样喂给模型只会得到
+    胡乱的猜测（实测「给我call」被当成打电话）。这里解出官方表情名渲染为
+    [表情:名字]；解不出名字时退化为 [表情]，绝不把原始标记漏给模型。
+    """
+    if "<faceType=" not in text:
+        return text
+
+    def _sub(m: re.Match) -> str:
+        label = _face_label(m.group(3) or "")
+        return f"[表情:{label}]" if label else "[表情]"
+
+    return _FACE_RE.sub(_sub, text)
 
 
 def _safe_int(value) -> int:
@@ -487,7 +526,8 @@ class QQBotRunner:
 
     async def handle_group_message(self, message) -> None:
         """群聊 @ 消息：文本 + 图片/语音附件 → 群专属会话。"""
-        content = (getattr(message, "content", "") or "").strip()
+        content = render_face_markers(
+            (getattr(message, "content", "") or "").strip())
         group_openid = getattr(message, "group_openid", "") or ""
         attachments = extract_attachments(message)
         if not content and not attachments:
@@ -515,7 +555,8 @@ class QQBotRunner:
 
     async def handle_c2c_message(self, message) -> None:
         """私聊（C2C）消息：用户 openid → 用户专属会话（支持图片/语音附件）。"""
-        content = (getattr(message, "content", "") or "").strip()
+        content = render_face_markers(
+            (getattr(message, "content", "") or "").strip())
         author = getattr(message, "author", None)
         user_openid = getattr(author, "user_openid", "") or ""
         attachments = extract_attachments(message)

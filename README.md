@@ -192,7 +192,7 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 441 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格）/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件、本地识别优先与 SDK 字段补丁）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client/备份导入/全局搜索/重新生成/主动关心（最近会话投递与 QQ 推送）/TTS/Markdown 导出/图片理解/本地语音识别
+pytest                 # 448 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格）/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件、本地识别优先、SDK 字段补丁、媒体不落盘与表情标记解析）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client/备份导入/全局搜索/重新生成/主动关心（最近会话投递与 QQ 推送）/TTS/Markdown 导出/图片理解/本地语音识别
 ruff check src tests scripts   # lint 零容忍门禁（CI 同步执行）
 mypy                        # 类型检查（storage / crypto / llm_client / vision / asr 严格模式，CI 同步执行）
 ```

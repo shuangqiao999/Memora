@@ -822,6 +822,59 @@ async def test_handle_group_message_text_plus_image(tmp_path, monkeypatch):
         s.close()
 
 
+# ── v0.11.0：QQ 系统表情标记解析 ──
+
+def test_render_face_markers_real_samples():
+    """真实平台样本（用户实测抓到的两条）→ 可读表情名。"""
+    s1 = '<faceType=1,faceId="311",ext="eyJ0ZXh0Ijoi5omTY2FsbCJ9">'
+    assert qq_bot.render_face_markers(s1) == "[表情:打call]"
+    s2 = '<faceType=1,faceId="14",ext="eyJ0ZXh0Ijoi5b6u56yRIn0=">'
+    assert qq_bot.render_face_markers(s2) == "[表情:微笑]"  # faceId=14 官方表=微笑
+
+
+def test_render_face_markers_mixed_and_multiple():
+    """文字 + 多个表情混排：全部替换、文字原样保留。"""
+    text = ('在吗<faceType=1,faceId="76",ext="eyJpZCI6NzZ9Pg==">'
+            '哈哈<faceType=2,faceId="128514">')
+    out = qq_bot.render_face_markers(text)
+    assert "faceType" not in out  # 原始标记不残留
+    assert out.startswith("在吗[表情")
+    assert "[表情]" in out  # 解不出名字的退化为通用 [表情]
+
+
+def test_render_face_markers_bad_ext_falls_back():
+    """ext 非法 base64 / 非 JSON / 缺 text 字段 → 退化 [表情]，不抛异常。"""
+    for ext in ("!!!bad", "eyJhIjoxfQ==", ""):
+        marker = f'<faceType=1,faceId="9",ext="{ext}">' if ext \
+            else '<faceType=1,faceId="9">'
+        assert qq_bot.render_face_markers(marker) == "[表情]"
+
+
+def test_render_face_markers_passthrough():
+    """无表情标记的正文原样返回（快路径）。"""
+    assert qq_bot.render_face_markers("普通消息 🙂") == "普通消息 🙂"
+
+
+async def test_handle_c2c_face_marker_rendered(tmp_path, monkeypatch):
+    """集成：私聊收到表情标记 → 注入对话的是可读文本而非原始标记。"""
+    s = _svc(tmp_path, "face2")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        captured: dict = {}
+
+        async def _fake_gen(session_id, content, title):
+            captured["content"] = content
+            return "收到"
+
+        monkeypatch.setattr(r, "_generate_reply", _fake_gen)
+        msg = _FakeMediaMessage(
+            content='<faceType=1,faceId="311",ext="eyJ0ZXh0Ijoi5omTY2FsbCJ9">')
+        await r.handle_c2c_message(msg)
+        assert captured["content"] == "[表情:打call]"
+    finally:
+        s.close()
+
+
 # ── v0.11.0：botpy 附件模型缺失语音字段的补丁 ──
 
 def test_patch_botpy_voice_fields(monkeypatch):
