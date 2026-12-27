@@ -381,6 +381,8 @@ export interface ChatStreamHandlers {
   onSafety?: (e: { level: string; stage?: string; resources?: SafetyResources }) => void;
   onNotice?: (e: { code?: string; message: string }) => void;
   onReplace?: (e: { text: string }) => void;
+  // v0.10.0：图片理解结果（成功带 description；失败带 message）
+  onImage?: (e: { description?: string; message?: string }) => void;
   onDone?: (e: ChatDoneEvent) => void;
   onError?: (e: { message: string; trace_id?: string }) => void;
 }
@@ -391,6 +393,8 @@ export async function streamChat(
     client_context?: Record<string, unknown>;
     // v0.9.0 重新生成：传入要替换的最后一条 AI 消息 ID（message 可为空）
     regenerate?: string;
+    // v0.10.0 图片理解：base64 data URL（可选；message 可为空）
+    image?: string;
   },
   handlers: ChatStreamHandlers,
 ): Promise<void> {
@@ -433,6 +437,10 @@ export async function streamChat(
         break;
       case "replace":
         handlers.onReplace?.(data as unknown as { text: string });
+        break;
+      case "image":
+        handlers.onImage?.(
+          data as unknown as { description?: string; message?: string });
         break;
       case "done":
         handlers.onDone?.(data as unknown as ChatDoneEvent);

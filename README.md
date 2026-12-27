@@ -27,6 +27,7 @@ Memora 是一款以**长期记忆**与**动态人格**为核心的情感陪伴�
 | 💬 多入口共用 | 桌面原生窗口 + QQ 官方机器人（群聊 @ / 私聊），人格、记忆、作用域与安全策略两端完全共用 |
 | 💌 主动关心 | 可选开启：距上次聊天超过设定时长（2~48 小时）且无待办任务时，AI 在专属「主动关心」会话里主动问候一句；无痕会话与不记忆模式不触发；LLM 故障自动有界重试、超限转死信，不丢消息 |
 | 🔊 语音朗读 | AI 回复一键朗读：Windows 系统自带语音（System.Speech）**完全离线合成**；音色可选、可试听；文本经编码传递防注入 |
+| 🖼️ 图片理解 | 桌面聊天页与 QQ 机器人都能发图片：图片先由**聊天模型转成文字描述**再进入对话（安检/记忆/人格照常生效），**原图不保存**；QQ 语音消息直接使用平台原生转写文本（不下载音频、不新增外发路径）；「隐私与设置」有总开关，关闭后图片被忽略并明示告知 |
 | 🔎 聊天体验 | 全局消息搜索（跨全部会话检索原文、点击直达会话）· 最后一条回复可**重新生成**（旧回复软删除不重复落库）· 会话可导出 **Markdown** 文件纪念分享 |
 | 🔌 模型可替换 | OpenAI 兼容适配层：DeepSeek / Kimi / 智谱 / 阿里云百炼 / 硅基流动 / 火山 / 千帆 / 混元 / OpenAI / Ollama / LM Studio / 自定义 |
 
@@ -134,6 +135,7 @@ python run.py          # 直接访问 http://127.0.0.1:8700
 
 - 会话映射确定化：每个群 / 每个私聊用户对应一个独立会话（`qqg_`/`qqc_` + 哈希），记忆与上下文长期延续；
 - 人格、记忆、作用域、安全策略与桌面端完全共用；长回复按 1500 字自动分片发送；
+- **图片与语音消息（v0.10.0）**：用户发来的图片自动下载并由聊天模型转成文字描述后进入对话（原图不保存，受「图片理解」开关约束，单条消息最多理解 3 张、8MB 上限）；语音消息直接使用 QQ 平台原生转写文本（`asr_refer_text`，不下载音频）；视频/文件明示暂不支持——绝不静默忽略；
 - botpy 为延迟导入依赖：未安装只影响 QQ 功能，主程序照常运行；
 - 机器人需能访问公网；Memora 没运行时机器人同步离线。
 
@@ -185,9 +187,9 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 337 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格）/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client/备份导入/全局搜索/重新生成/主动关心/TTS/Markdown 导出
+pytest                 # 385 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格）/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client/备份导入/全局搜索/重新生成/主动关心/TTS/Markdown 导出/图片理解
 ruff check src tests scripts   # lint 零容忍门禁（CI 同步执行）
-mypy                        # 类型检查（storage / crypto / llm_client 严格模式，CI 同步执行）
+mypy                        # 类型检查（storage / crypto / llm_client / vision 严格模式，CI 同步执行）
 ```
 
 ## API 一览（/api/v1）
@@ -195,14 +197,14 @@ mypy                        # 类型检查（storage / crypto / llm_client 严�
 | 分组 | 端点 |
 |------|------|
 | 会话 | `GET/POST /sessions` · `GET/DELETE /sessions/{id}`（DELETE 支持 `?delete_memories=true` 级联）· `DELETE /sessions/{id}/messages/{mid}` · `PATCH /sessions/{id}/memory`（无痕开关）· `GET /sessions/{id}/export`（导出 Markdown） |
-| 聊天 | `POST /chat/stream`（SSE：meta/memory/delta/notice/done 事件；支持 `regenerate` 重新生成最后一条回复） |
+| 聊天 | `POST /chat/stream`（SSE：meta/image/memory/delta/notice/done 事件；支持 `regenerate` 重新生成最后一条回复、`image` 传 base64 data URL 图片理解） |
 | 消息搜索 | `GET /messages/search?q=&limit=`（跨全部会话原文检索，附来源会话标题） |
 | 记忆 | `GET /memories`（「仅本会话」记忆附来源会话标题）· `PATCH /memories/{id}`（内容/作用域）· `POST /memories/{id}/confirm` · `POST /memories/{id}/disable` · `DELETE /memories/{id}` · `POST /memories/{id}/restore` · `POST /memories/{id}/purge` · `POST /memories/{id}/resolve-conflict`（merge/overwrite/coexist）· `POST /memory/reindex` |
 | 图谱 | `GET /graph` · `POST /graph/rebuild-relations` |
 | 人格 | `GET/PATCH /persona`（附当前激活分人格信息）· `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` · `GET/POST /persona/identities`（分人格目录/新建）· `PATCH /persona/identities/{id}`（重命名）· `POST /persona/identities/{id}/activate`（切换）· `DELETE /persona/identities/{id}`（删除，最后一个人格拒删） |
 | 亲密度 | `GET /intimacy`（当前值，只读）· `GET /intimacy/history`（评估历史）——LLM 按最近聊天内容自动评估，无写入接口 |
 | 用户画像 | `GET /profile`（画像 + 分项 + 来源追溯）· `POST /profile/generate`（生成候选）· `POST /profile/confirm`（确认生效）· `PATCH /profile`（编辑摘要/分项/删除分项）· `POST /profile/disable`（关闭停注入）· `DELETE /profile`（物理删除） |
-| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / tts_voice 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/delete` |
+| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / tts_voice / vision_enabled 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/delete` |
 | 模型配置 | `GET /config/providers` · `GET/POST /config/llm` · `POST /config/llm/test` · `GET/POST /config/embedding` · `POST /config/embedding/test` · `POST /config/models` |
 | QQ 机器人 | `GET/POST /config/qq` · `POST /config/qq/test` |
 | 语音朗读 | `GET /tts/voices`（系统语音包列表）· `POST /tts/speak`（System.Speech 本地合成，离线） |
@@ -217,7 +219,7 @@ mypy                        # 类型检查（storage / crypto / llm_client 严�
 
 - 数据目录：源码运行在项目 `data/`；桌面版在 `%LOCALAPPDATA%\Memora\`（均可用 `MEMORA_DATA_DIR` 覆盖）。
 - 内容：`memora.db`（SQLite WAL；消息与记忆内容/原话均 AES-256-GCM 字段级加密）、`secret.key`（加密密钥，本地生成）、`memora_config.json`（模型与 QQ 机器人配置，含 API Key，仅本机可读）。
-- 数据流向披露（完整清单见下表）：每轮检索命中的记忆内容会注入系统提示词，发送给你配置的**聊天模型**；开启语义检索时，记忆正文还会发送到 **Embedding 服务**做向量化（向量与原文仅存本机）。
+- 数据流向披露（完整清单见下表）：每轮检索命中的记忆内容会注入系统提示词，发送给你配置的**聊天模型**；发送的图片会转成文字描述后发送给同一家聊天模型服务商（**原图不保存**，可用「图片理解」开关关闭）；开启语义检索时，记忆正文还会发送到 **Embedding 服务**做向量化（向量与原文仅存本机）。
 - 「不记忆话题」指含相关话题的记忆卡片**不入库**；开启「模型辅助抽取」时对话原文仍会发送给模型做抽取，过滤发生在抽取结果入库前。
 - 导出文件为明文 JSON（含聊天记录、记忆内容、人格档案、用户画像与亲密度历史）：文件开头附带 `privacy_notice` 明文警示声明，前端导出前弹确认框提醒（请妥善保管）；「一键彻底删除」会同时清空用户画像（含版本历史）。
 - 「隐私」页提供：留存期限设置、不记忆话题、审计日志、整体导出、**从备份导入（按 ID 合并不覆盖，本机密钥重新加密）**、一键彻底删除，以及「数据备份」引导卡片（Memora 不做静默云备份——所有数据只在你手里，建议定期导出 JSON 防硬盘故障/误删）。
@@ -228,19 +230,20 @@ mypy                        # 类型检查（storage / crypto / llm_client 严�
 | # | 数据路径 | 触发条件 | 外发内容 | 去向 |
 |---|---------|---------|---------|------|
 | 1 | 聊天回复 | 每轮聊天 | 会话上下文（近期消息 + 滚动摘要）+ 命中记忆正文 + 人格档案 | 配置的**聊天模型**服务商 |
-| 2 | LLM 语义安检 | 开启「语义安检」 | 用户消息（截断 1200 字） | 配置的**聊天模型**服务商 |
-| 3 | 记忆模型抽取 | 开启「模型辅助抽取」 | 对话 transcript（最近 4000 字截断） | 配置的**聊天模型**服务商 |
-| 4 | 会话摘要 | 消息数达阈值 | 近期对话 transcript | 配置的**聊天模型**服务商 |
-| 5 | 人格更新提议 | 开启「AI 人格提议」 | 新记忆（≤8 条：类型/正文/置信度）+ 人格摘录（特质/偏好/边界） | 配置的**聊天模型**服务商 |
-| 6 | 亲密度评估 | 每轮聊天后（无痕/不记忆模式除外） | 最近聊天窗口 transcript | 配置的**聊天模型**服务商 |
-| 7 | 主动关心 | 开启「主动关心」且到达间隔（无痕/不记忆模式除外） | 会话摘要上下文 | 配置的**聊天模型**服务商 |
-| 8 | 用户画像生成 | 人格页手动点「生成画像」 | 过滤后的「全局 + 已确认 + 非敏感」记忆条目（≤40 条，不含原始聊天） | 配置的**聊天模型**服务商 |
-| 9 | 图谱关系边 | 开启「LLM 关系边」 | 记忆卡片正文（新记忆 ≤64 条 + 候选池摘要） | 配置的**聊天模型**服务商 |
-| 10 | 语义检索向量化 | 配置 Embedding 服务 | 检索查询（每轮）+ 记忆正文（回填/编辑/确认时） | **Embedding 服务**（向量仅存本机） |
-| 11 | QQ 机器人 | 启用 QQ 接入 | 聊天消息与回复 | **腾讯 QQ 开放平台**服务器（botpy 中转） |
-| 12 | 更新检查 | 「设置」页手动点「检查更新」 | 仅请求 GitHub Releases 最新版本号（不含任何用户数据；GitHub 可见网络地址） | **GitHub** |
+| 2 | 图片理解 | 发送图片（桌面/QQ）且开启「图片理解」 | 图片内容（转文字描述用；与聊天文字同一家服务商） | 配置的**聊天模型**服务商 |
+| 3 | LLM 语义安检 | 开启「语义安检」 | 用户消息（截断 1200 字） | 配置的**聊天模型**服务商 |
+| 4 | 记忆模型抽取 | 开启「模型辅助抽取」 | 对话 transcript（最近 4000 字截断） | 配置的**聊天模型**服务商 |
+| 5 | 会话摘要 | 消息数达阈值 | 近期对话 transcript | 配置的**聊天模型**服务商 |
+| 6 | 人格更新提议 | 开启「AI 人格提议」 | 新记忆（≤8 条：类型/正文/置信度）+ 人格摘录（特质/偏好/边界） | 配置的**聊天模型**服务商 |
+| 7 | 亲密度评估 | 每轮聊天后（无痕/不记忆模式除外） | 最近聊天窗口 transcript | 配置的**聊天模型**服务商 |
+| 8 | 主动关心 | 开启「主动关心」且到达间隔（无痕/不记忆模式除外） | 会话摘要上下文 | 配置的**聊天模型**服务商 |
+| 9 | 用户画像生成 | 人格页手动点「生成画像」 | 过滤后的「全局 + 已确认 + 非敏感」记忆条目（≤40 条，不含原始聊天） | 配置的**聊天模型**服务商 |
+| 10 | 图谱关系边 | 开启「LLM 关系边」 | 记忆卡片正文（新记忆 ≤64 条 + 候选池摘要） | 配置的**聊天模型**服务商 |
+| 11 | 语义检索向量化 | 配置 Embedding 服务 | 检索查询（每轮）+ 记忆正文（回填/编辑/确认时） | **Embedding 服务**（向量仅存本机） |
+| 12 | QQ 机器人 | 启用 QQ 接入 | 聊天消息与回复（含图片附件的下载链接请求） | **腾讯 QQ 开放平台**服务器（botpy 中转） |
+| 13 | 更新检查 | 「设置」页手动点「检查更新」 | 仅请求 GitHub Releases 最新版本号（不含任何用户数据；GitHub 可见网络地址） | **GitHub** |
 
-> 说明：未配置模型/Embedding 时，第 1~10 条外发路径全部静默跳过（纯本地运行，无数据出本机；QQ 接入除外）。语音朗读使用 Windows 系统本地语音，不外发任何数据。Embedding「连接测试」仅发送固定文本，不含用户数据。
+> 说明：未配置模型/Embedding 时，第 1~11 条外发路径全部静默跳过（纯本地运行，无数据出本机；QQ 接入除外）。语音朗读使用 Windows 系统本地语音，不外发任何数据。QQ 语音消息使用平台原生转写文本（`asr_refer_text`），不下载音频、不产生新的外发路径。Embedding「连接测试」仅发送固定文本，不含用户数据。
 
 ## 目录结构
 
@@ -264,14 +267,14 @@ Memora/
 ├── apps/memora/             React 前端（Vite + Tailwind，全中文）
 │   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理）
 ├── packaging/               打包脚本（PyInstaller spec、图标生成、使用说明）
-└── tests/                   pytest 测试（337 项）
+└── tests/                   pytest 测试（385 项）
 ```
 
 ## 路线图（设计书 §15）
 
 - **阶段 1（当前 MVP）**：聊天、记忆卡片、人格文件、隐私控制、危机识别 ✅
 - **阶段 2 信任增强**：混合检索（语义检索）✅ · 记忆图谱 ✅ · 记忆作用域与无痕会话 ✅ · QQ 机器人 ✅ · 记忆冲突处理（合并/覆盖/并存裁决）✅ · 检索解释（召回原因可查）✅ · 候选分层运营（临期优先/批量管理）✅ · 任务死信人工处置 ✅ · 记忆质量离线基线 ✅ · 用户画像（聚合已确认记忆、确认后生效）✅；人格版本 diff 可视化、导出删除自动化（规划中）
-- **阶段 3 体验增强**：关系节奏 ✅（自动亲密度）· 主动关怀（可控）✅ · 多模型路由（规划中）
+- **阶段 3 体验增强**：关系节奏 ✅（自动亲密度）· 主动关怀（可控）✅ · 图片理解（桌面 + QQ，原图不保存）✅ · QQ 语音转写接入 ✅ · 多模型路由（规划中）· 桌面端语音输入（规划中）
 - **阶段 4 规模化**：多租户与合规审计（Tauri 桌面壳已完成 ✅；向量检索已并入阶段 2 完成 ✅）
 
 ## 免责声明

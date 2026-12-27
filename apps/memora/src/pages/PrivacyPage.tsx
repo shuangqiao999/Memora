@@ -213,6 +213,25 @@ export default function PrivacyPage({
             />
           </SettingRow>
           <SettingRow
+            label="图片理解"
+            desc={
+              "开启后，你发送的图片会先由聊天模型转成文字描述，再进入对话——" +
+              "图片会发送给你配置的聊天模型服务商（与聊天文字同一家，不是新增服务商），" +
+              "原图不会保存在本机。QQ 机器人收到的图片同样按此开关处理；" +
+              "关闭后图片将被忽略。选本地模型（如 Ollama 视觉模型）即可全本地理解。"
+            }
+          >
+            <Toggle
+              checked={form.vision_enabled}
+              onChange={(v) =>
+                patch(
+                  { vision_enabled: v },
+                  v ? "图片理解已开启" : "图片理解已关闭：图片将被忽略",
+                )
+              }
+            />
+          </SettingRow>
+          <SettingRow
             label="自动确认新记忆"
             desc={
               "开启后，新抽取的非敏感记忆直接生效、不再逐条手动确认（省去点击）。" +

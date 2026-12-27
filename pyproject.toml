@@ -64,6 +64,7 @@ files = [
     "src/memora/storage",
     "src/memora/core/crypto.py",
     "src/memora/core/llm_client.py",
+    "src/memora/core/vision.py",
 ]
 ignore_missing_imports = true
 check_untyped_defs = true

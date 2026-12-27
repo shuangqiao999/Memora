@@ -36,6 +36,7 @@ _SETTINGS_KEYS = {
     "proactive_enabled": bool,       # 主动关心开关（v0.9.0）
     "proactive_interval_hours": int,  # 主动关心间隔（小时）
     "tts_voice": str,                 # 语音朗读音色（空 = 系统默认）
+    "vision_enabled": bool,           # 图片理解开关（v0.10.0：桌面/QQ 共用）
 }
 
 
@@ -52,6 +53,9 @@ class ChatRequest(BaseModel):
     # 重新生成（v0.9.0）：传入要替换的最后一条 AI 消息 ID；
     # message 可为空（提问从原会话记录取回）
     regenerate: str = ""
+    # 图片理解（v0.10.0）：base64 data URL（可选）；转成文字描述后
+    # 进入对话管道，原图不保存。与 message 同时提供时二者合并。
+    image: str = ""
 
 
 class SessionCreateRequest(BaseModel):
@@ -301,15 +305,18 @@ async def set_session_memory(session_id: str, req: SessionMemoryRequest,
 @router.post("/chat/stream")
 async def chat_stream(req: ChatRequest, request: Request):
     svc = _svc(request)
-    # 重新生成模式允许空消息（提问从原会话记录取回，v0.9.0）
-    if not (req.message or "").strip() and not req.regenerate:
+    # 重新生成模式允许空消息（提问从原会话记录取回，v0.9.0）；
+    # 带图片时亦允许空文本（v0.10.0 图片理解）
+    if not (req.message or "").strip() and not req.regenerate \
+            and not (req.image or "").strip():
         raise HTTPException(400, "消息不能为空")
 
     async def gen():
         try:
             async for ev in svc.orchestrator.chat(
                     req.session_id, req.message, req.client_context,
-                    regenerate_message_id=req.regenerate):
+                    regenerate_message_id=req.regenerate,
+                    image=req.image):
                 data = json.dumps(ev["data"], ensure_ascii=False)
                 yield f"event: {ev['event']}\ndata: {data}\n\n"
         except Exception as e:  # noqa: BLE001

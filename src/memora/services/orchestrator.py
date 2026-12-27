@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator
 
 from ..config import config
 from ..core.llm_client import LLMError
+from ..core.vision import describe_image_bytes, parse_data_url
 from .safety import SafetyResult, merge_escalation
 
 logger = logging.getLogger(__name__)
@@ -33,11 +34,12 @@ class Orchestrator:
         message: str,
         client_context: dict | None = None,
         regenerate_message_id: str = "",
+        image: str = "",
     ) -> AsyncIterator[dict]:
         svc = self._svc
         message = (message or "").strip()
-        # 重新生成模式允许空消息（提问从原会话记录取回）
-        if not message and not regenerate_message_id:
+        # 重新生成模式允许空消息（提问从原会话记录取回）；带图片时亦允许
+        if not message and not regenerate_message_id and not (image or "").strip():
             yield {"event": "error", "data": {"message": "消息不能为空"}}
             return
         trace_id = uuid.uuid4().hex[:12]
@@ -90,6 +92,55 @@ class Orchestrator:
                         "new_session": new_session,
                         "memory_disabled": memory_off,
                         "regenerated": bool(regenerate_message_id)}}
+
+        # ── 0c. 图片理解（v0.10.0，桌面端）：图片 → 文字描述注入消息 ──
+        # 描述在安全前置检查之前并入，安检/记忆/人格对图片内容照常生效；
+        # 原图不落盘，只有描述像普通消息一样加密入库。软失败：任何环节
+        # 出错都只发 notice/image 事件，不阻断文字部分的正常回复。
+        if image and not regenerate_message_id:
+            if not svc.settings.get("vision_enabled", True):
+                yield {"event": "notice",
+                       "data": {"code": "vision_disabled",
+                                "message": "图片理解已关闭，本轮忽略图片。"}}
+                if not message:
+                    yield {"event": "error",
+                           "data": {"message": "图片理解已关闭，且没有文字消息"}}
+                    return
+            else:
+                client = svc.get_llm()
+                if client is None:
+                    yield {"event": "notice",
+                           "data": {"code": "llm_not_configured",
+                                    "message": "图片理解需要先配置聊天模型。"}}
+                    if not message:
+                        yield {"event": "error",
+                               "data": {"message": "尚未配置聊天模型，无法理解图片"}}
+                        return
+                else:
+                    ok_parse, data, err = parse_data_url(image)
+                    if not ok_parse:
+                        yield {"event": "notice",
+                               "data": {"code": "image_invalid",
+                                        "message": err}}
+                        if not message:
+                            yield {"event": "error",
+                                   "data": {"message": err}}
+                            return
+                    else:
+                        ok_desc, desc = await describe_image_bytes(client, data)
+                        if ok_desc:
+                            yield {"event": "image",
+                                   "data": {"description": desc}}
+                            note = f"[用户发送了一张图片] {desc}"
+                            message = f"{message}\n{note}" if message else note
+                        else:
+                            yield {"event": "notice",
+                                   "data": {"code": "image_understand_failed",
+                                            "message": desc}}
+                            if not message:
+                                yield {"event": "error",
+                                       "data": {"message": desc}}
+                                return
 
         # ── 1. 安全前置检查（设计书 §5.5-2）──
         safety = SafetyResult()

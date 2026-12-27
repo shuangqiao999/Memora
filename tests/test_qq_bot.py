@@ -395,3 +395,259 @@ def test_api_qq_config_crud(tmp_path, monkeypatch):
         assert r.json()["ok"] is True
     finally:
         s.close()
+
+
+# ── 附件解析与图片/语音注记（v0.10.0）──
+
+class _FakeMediaMessage:
+    """带附件的消息替身（attachments 可为 dict 或对象列表）。"""
+
+    def __init__(self, content: str = "", attachments: list | None = None,
+                 group_openid: str = "GRP", user_openid: str = "USR"):
+        self.id = "m-media-1"
+        self.content = content
+        self.attachments = attachments or []
+        self.group_openid = group_openid
+
+        class _Author:
+            pass
+
+        self.author = _Author()
+        self.author.user_openid = user_openid  # type: ignore[attr-defined]
+        self.sent: list = []
+
+    async def reply(self, content=None):
+        self.sent.append(content)
+
+
+def _att(content_type: str, **extra) -> dict:
+    base = {"content_type": content_type,
+            "url": "https://multimedia.nt.qq.com.cn/download?fileid=x",
+            "size": 1024, "filename": "f.bin", "asr_refer_text": ""}
+    base.update(extra)
+    return base
+
+
+def test_extract_attachments_dict_and_object():
+    """dict 与带属性对象两种形态都归一化；缺失字段给默认值。"""
+
+    class _ObjAtt:
+        content_type = "image/png"
+        url = "https://x/y.png"
+        size = 2048
+        filename = "y.png"
+        asr_refer_text = ""
+
+    msg = _FakeMediaMessage(attachments=[_att("voice"), _ObjAtt(), None])
+    atts = qq_bot.extract_attachments(msg)
+    assert len(atts) == 2
+    assert atts[0]["content_type"] == "voice"
+    assert atts[1] == {"content_type": "image/png", "url": "https://x/y.png",
+                       "size": 2048, "filename": "y.png", "asr_refer_text": ""}
+    # 无 attachments 属性 → 空列表（旧行为不回归）
+    assert qq_bot.extract_attachments(object()) == []
+
+
+def _fake_vision(monkeypatch, *, desc: str = "一只猫趴在沙发上",
+                 dl_ok: bool = True, dl_err: str = "") -> list:
+    """替换 vision 下载/描述为替身；返回下载调用记录列表。"""
+    dl_calls: list = []
+
+    async def _dl(url, timeout=30.0):
+        dl_calls.append(url)
+        return (dl_ok, b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, dl_err)
+
+    async def _desc(client, data):
+        return (dl_ok, desc)
+
+    monkeypatch.setattr(qq_bot.vision, "download_image", _dl)
+    monkeypatch.setattr(qq_bot.vision, "describe_image_bytes", _desc)
+    return dl_calls
+
+
+async def test_media_notes_image_success(tmp_path, monkeypatch):
+    s = _svc(tmp_path, "mq1")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(s, "get_llm", lambda: object())
+        dl_calls = _fake_vision(monkeypatch, desc="一只猫趴在沙发上")
+        notes = await r._media_notes([_att("image/jpeg")])
+        assert len(notes) == 1
+        assert notes[0] == "[用户发送了一张图片] 一只猫趴在沙发上"
+        assert len(dl_calls) == 1
+    finally:
+        s.close()
+
+
+async def test_media_notes_image_disabled_setting(tmp_path, monkeypatch):
+    """vision_enabled=False → 图片不下载不送模型，注记明示已关闭。"""
+    s = _svc(tmp_path, "mq2")
+    try:
+        s.settings.set("vision_enabled", False)
+        r = qq_bot.QQBotRunner(s)
+        dl_calls = _fake_vision(monkeypatch)
+        notes = await r._media_notes([_att("image/png")])
+        assert "图片理解已关闭" in notes[0]
+        assert dl_calls == []  # 未触网
+    finally:
+        s.close()
+
+
+async def test_media_notes_image_without_llm(tmp_path, monkeypatch):
+    """未配置聊天模型 → 友好注记，不抛异常。"""
+    s = _svc(tmp_path, "mq3")
+    try:
+        r = qq_bot.QQBotRunner(s)  # get_llm() → None（未配置）
+        notes = await r._media_notes([_att("image/jpeg")])
+        assert "尚未配置聊天模型" in notes[0]
+    finally:
+        s.close()
+
+
+async def test_media_notes_image_download_failure(tmp_path, monkeypatch):
+    s = _svc(tmp_path, "mq4")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(s, "get_llm", lambda: object())
+        _fake_vision(monkeypatch, dl_ok=False, dl_err="附件下载失败（网络错误）")
+        notes = await r._media_notes([_att("image/jpeg")])
+        assert "附件下载失败" in notes[0]
+    finally:
+        s.close()
+
+
+async def test_media_notes_image_size_prescreen(tmp_path, monkeypatch):
+    """附件声明 size 超 8MB → 不下载直接注记（省流量）。"""
+    s = _svc(tmp_path, "mq5")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(s, "get_llm", lambda: object())
+        dl_calls = _fake_vision(monkeypatch)
+        big = _att("image/png", size=9 * 1024 * 1024)
+        notes = await r._media_notes([big])
+        assert "超过 8MB" in notes[0]
+        assert dl_calls == []
+    finally:
+        s.close()
+
+
+async def test_media_notes_image_limit(tmp_path, monkeypatch):
+    """一次 4 张图：只理解前 3 张，其余明示告知（防 token 失控）。"""
+    s = _svc(tmp_path, "mq6")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(s, "get_llm", lambda: object())
+        dl_calls = _fake_vision(monkeypatch)
+        atts = [_att("image/jpeg", filename=f"{i}.jpg") for i in range(4)]
+        notes = await r._media_notes(atts)
+        assert len(notes) == 4
+        assert "更多图片" in notes[3]
+        assert len(dl_calls) == 3
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_with_asr(tmp_path):
+    """语音 → 平台 ASR 参考转写注入（不下载音频、不外发）。"""
+    s = _svc(tmp_path, "mq7")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        notes = await r._media_notes(
+            [_att("voice", asr_refer_text="今天心情不太好")])
+        assert notes == ["[用户发送了一段语音] 平台转写：今天心情不太好"]
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_without_asr(tmp_path):
+    s = _svc(tmp_path, "mq8")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        notes = await r._media_notes([_att("voice")])
+        assert "未提供转写文本" in notes[0]
+    finally:
+        s.close()
+
+
+async def test_media_notes_video_and_file(tmp_path):
+    """视频/文件明示暂不支持——绝不静默忽略。"""
+    s = _svc(tmp_path, "mq9")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        notes = await r._media_notes([_att("video/mp4"), _att("file")])
+        assert "视频" in notes[0] and "看不了" in notes[0]
+        assert "附件" in notes[1] and "不支持" in notes[1]
+    finally:
+        s.close()
+
+
+async def test_handle_group_message_image_only(tmp_path, monkeypatch):
+    """纯图片群消息（无文字）：注记进入回复管道，标题为「图片消息」。"""
+    s = _svc(tmp_path, "mq10")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(s, "get_llm", lambda: object())
+        _fake_vision(monkeypatch, desc="海边日落")
+        captured: dict = {}
+
+        async def _fake_gen(session_id, content, title):
+            captured["content"] = content
+            captured["title"] = title
+            captured["session_id"] = session_id
+            return "好美的日落"
+
+        monkeypatch.setattr(r, "_generate_reply", _fake_gen)
+        msg = _FakeMediaMessage(content="", attachments=[_att("image/jpeg")])
+        await r.handle_group_message(msg)
+        assert captured["content"] == "[用户发送了一张图片] 海边日落"
+        assert captured["title"] == "图片消息"
+        assert captured["session_id"] == qq_bot.session_id_for_group("GRP")
+        assert msg.sent == ["好美的日落"]
+    finally:
+        s.close()
+
+
+async def test_handle_c2c_voice_only(tmp_path, monkeypatch):
+    """纯语音私聊（无文字）：转写文本进入管道（旧行为会因空内容直接忽略）。"""
+    s = _svc(tmp_path, "mq11")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        captured: dict = {}
+
+        async def _fake_gen(session_id, content, title):
+            captured["content"] = content
+            captured["title"] = title
+            captured["session_id"] = session_id
+            return "听起来你有点累"
+
+        monkeypatch.setattr(r, "_generate_reply", _fake_gen)
+        msg = _FakeMediaMessage(
+            content="", attachments=[_att("voice", asr_refer_text="想找人聊聊")])
+        await r.handle_c2c_message(msg)
+        assert captured["content"] == "[用户发送了一段语音] 平台转写：想找人聊聊"
+        assert captured["title"] == "语音消息"
+        assert captured["session_id"] == qq_bot.session_id_for_user("USR")
+    finally:
+        s.close()
+
+
+async def test_handle_group_message_text_plus_image(tmp_path, monkeypatch):
+    """图文混发：文字在前、图片注记在后，合并为一条消息。"""
+    s = _svc(tmp_path, "mq12")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(s, "get_llm", lambda: object())
+        _fake_vision(monkeypatch, desc="桌上有杯咖啡")
+        captured: dict = {}
+
+        async def _fake_gen(session_id, content, title):
+            captured["content"] = content
+            return "收到"
+
+        monkeypatch.setattr(r, "_generate_reply", _fake_gen)
+        msg = _FakeMediaMessage(content="看看这个",
+                                attachments=[_att("image/png")])
+        await r.handle_group_message(msg)
+        assert captured["content"] == "看看这个\n[用户发送了一张图片] 桌上有杯咖啡"
+    finally:
+        s.close()

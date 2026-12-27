@@ -156,6 +156,8 @@ export interface PrivacySettings {
   proactive_enabled: boolean;
   proactive_interval_hours: number;
   tts_voice: string;
+  // v0.10.0：图片理解（图片转文字描述后进入对话；桌面与 QQ 共用）
+  vision_enabled: boolean;
 }
 
 export interface AuditEvent {

@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
+from ..core import vision
 from ..core.providers import _load_raw, _save_raw
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,66 @@ _CHUNK_INTERVAL = 0.6
 _REPLY_TIMEOUT = 180
 # 消息去重窗口（平台可能重发同一事件，防止重复回复）
 _SEEN_LIMIT = 256
+# 单条消息最多理解的图片数（防止一次多图耗尽 token；超出部分明示告知）
+_MAX_IMAGES_PER_MSG = 3
+
+
+def _safe_int(value) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+
+
+def _att_field(att, name: str, default=""):
+    """兼容读取附件字段：botpy 可能给 dict 或带属性的对象。"""
+    if isinstance(att, dict):
+        return att.get(name, default)
+    return getattr(att, name, default)
+
+
+def extract_attachments(message) -> list[dict]:
+    """从消息事件提取附件并归一化为 dict 列表（官方 MessageAttachment）。
+
+    字段（bot.q.qq.com 文档）：content_type（image/* / voice / video/mp4 /
+    file）、url（下载链接，时效有限须立即下载）、size、filename；语音附件
+    另有 asr_refer_text（平台 ASR 参考转写）与 voice_wav_url。
+    """
+    raw = getattr(message, "attachments", None) or []
+    out: list[dict] = []
+    for att in raw:
+        if not att:
+            continue
+        out.append({
+            "content_type": str(_att_field(att, "content_type", "")).strip().lower(),
+            "url": str(_att_field(att, "url", "")).strip(),
+            "size": _safe_int(_att_field(att, "size", 0)),
+            "filename": str(_att_field(att, "filename", "")).strip(),
+            "asr_refer_text": str(_att_field(att, "asr_refer_text", "")).strip(),
+        })
+    return out
+
+
+def _is_image(content_type: str) -> bool:
+    return content_type.startswith("image/") or content_type == "image"
+
+
+def _is_voice(content_type: str) -> bool:
+    # 官方 content_type=voice；宽松兼容 audio/* 等第三方 SDK 常见写法
+    return (content_type == "voice" or content_type.startswith("voice/")
+            or content_type == "audio" or content_type.startswith("audio/"))
+
+
+def _note_title(notes: list[str]) -> str:
+    """无文字消息时的会话标题：按附件类型给个看得懂的名字。"""
+    if not notes:
+        return "新对话"
+    first = notes[0]
+    if "图片" in first[:20]:
+        return "图片消息"
+    if "语音" in first[:20]:
+        return "语音消息"
+    return "附件消息"
 
 
 @dataclass
@@ -307,37 +368,110 @@ class QQBotRunner:
         return True
 
     async def handle_group_message(self, message) -> None:
-        """群聊 @ 消息：内容 + 群 openid → 群专属会话。"""
+        """群聊 @ 消息：文本 + 图片/语音附件 → 群专属会话。"""
         content = (getattr(message, "content", "") or "").strip()
         group_openid = getattr(message, "group_openid", "") or ""
-        if not content or not group_openid:
+        attachments = extract_attachments(message)
+        if not content and not attachments:
+            return
+        if not group_openid:
             return
         if not self._dedup(str(getattr(message, "id", "") or "")):
             return
-        # 日志不写消息正文（v0.5.0 脱敏）：只留群标识与长度
-        logger.info("QQ 群消息到达（群 %s…，%d 字，正文不落日志）",
-                    group_openid[:8], len(content))
+        notes = await self._media_notes(attachments)
+        parts = ([content] if content else []) + notes
+        combined = "\n".join(p for p in parts if p)
+        if not combined:
+            return
+        # 日志不写消息正文（v0.5.0 脱敏）：只留群标识、长度与附件数
+        logger.info("QQ 群消息到达（群 %s…，%d 字，%d 个附件，正文不落日志）",
+                    group_openid[:8], len(content), len(attachments))
         await self._respond(
-            message, content=content,
+            message, content=combined,
             session_id=session_id_for_group(group_openid),
-            title=content[:24])
+            title=(content or _note_title(notes))[:24])
 
     async def handle_c2c_message(self, message) -> None:
-        """私聊（C2C）消息：用户 openid → 用户专属会话。"""
+        """私聊（C2C）消息：用户 openid → 用户专属会话（支持图片/语音附件）。"""
         content = (getattr(message, "content", "") or "").strip()
         author = getattr(message, "author", None)
         user_openid = getattr(author, "user_openid", "") or ""
-        if not content or not user_openid:
+        attachments = extract_attachments(message)
+        if not content and not attachments:
+            return
+        if not user_openid:
             return
         if not self._dedup(str(getattr(message, "id", "") or "")):
             return
-        # 日志不写消息正文（v0.5.0 脱敏）：只留用户标识与长度
-        logger.info("QQ 私聊消息到达（用户 %s…，%d 字，正文不落日志）",
-                    user_openid[:8], len(content))
+        notes = await self._media_notes(attachments)
+        parts = ([content] if content else []) + notes
+        combined = "\n".join(p for p in parts if p)
+        if not combined:
+            return
+        # 日志不写消息正文（v0.5.0 脱敏）：只留用户标识、长度与附件数
+        logger.info("QQ 私聊消息到达（用户 %s…，%d 字，%d 个附件，正文不落日志）",
+                    user_openid[:8], len(content), len(attachments))
         await self._respond(
-            message, content=content,
+            message, content=combined,
             session_id=session_id_for_user(user_openid),
-            title=content[:24])
+            title=(content or _note_title(notes))[:24])
+
+    async def _media_notes(self, attachments: list[dict]) -> list[str]:
+        """把图片/语音附件转成注入聊天的文字注记（软失败：绝不抛异常）。
+
+        - 图片 → 下载 + 已配置聊天模型理解 → 「[用户发送了一张图片] 描述」；
+          受「图片理解」设置开关（vision_enabled）控制，原图不保存。
+        - 语音 → 平台原生 ASR 参考转写（asr_refer_text）→ 文字注入；
+          不下载音频、不新增任何外发路径（语音本就上传在 QQ 服务器）。
+        - 视频/文件 → 明示暂不支持（绝不静默忽略）。
+        """
+        if not attachments:
+            return []
+        vision_on = bool(self._svc.settings.get("vision_enabled", True))
+        client = self._svc.get_llm() if vision_on else None
+        notes: list[str] = []
+        images = 0
+        for att in attachments:
+            ct = att.get("content_type", "")
+            if _is_image(ct):
+                if not vision_on:
+                    notes.append("[用户发送了一张图片]（图片理解已关闭，未处理）")
+                    continue
+                if images >= _MAX_IMAGES_PER_MSG:
+                    notes.append(f"[还有更多图片未处理，本条只理解前 "
+                                 f"{_MAX_IMAGES_PER_MSG} 张]")
+                    continue
+                images += 1
+                notes.append(await self._image_note(att, client))
+            elif _is_voice(ct) or att.get("asr_refer_text"):
+                text = att.get("asr_refer_text", "")
+                if text:
+                    notes.append(f"[用户发送了一段语音] 平台转写：{text}")
+                else:
+                    notes.append("[用户发送了一段语音]（平台未提供转写文本，"
+                                 "麻烦用文字再告诉我一次好吗）")
+            elif ct.startswith("video/"):
+                notes.append("[用户发送了一个视频，目前还看不了，"
+                             "麻烦用文字告诉我吧]")
+            elif ct:
+                notes.append("[用户发送了一个附件（文件等），"
+                             "目前还不支持处理]")
+        return notes
+
+    async def _image_note(self, att: dict, client) -> str:
+        """单张图片 → 聊天注记。任何失败都降级为友好注记，不阻断消息。"""
+        if client is None:
+            return "[用户发送了一张图片]（尚未配置聊天模型，无法理解图片）"
+        size = att.get("size", 0)
+        if size and size > vision.MAX_IMAGE_BYTES:
+            return "[用户发送了一张图片]（图片超过 8MB，未能处理）"
+        ok, data, err = await vision.download_image(att.get("url", ""))
+        if not ok:
+            return f"[用户发送了一张图片]（{err}）"
+        ok2, desc = await vision.describe_image_bytes(client, data)
+        if not ok2:
+            return f"[用户发送了一张图片]（{desc}）"
+        return f"[用户发送了一张图片] {desc}"
 
     async def _respond(self, message, *, content: str, session_id: str,
                        title: str) -> None:

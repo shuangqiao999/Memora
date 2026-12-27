@@ -74,8 +74,14 @@ export default function ChatPage({
   const [searchLoading, setSearchLoading] = useState(false);
   const [searched, setSearched] = useState(false);
   const [speakingKey, setSpeakingKey] = useState("");
+  // v0.10.0：图片附件（data URL 发送；原图不落盘，转文字描述后进入对话）
+  const [imageData, setImageData] = useState("");
+  const [imagePreview, setImagePreview] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const visionEnabled = settings?.vision_enabled !== false;
 
   const aiName = persona?.persona?.stable_traits?.ai_name || "小忆";
   const memoryEnabled = settings?.memory_enabled !== false;
@@ -123,6 +129,11 @@ export default function ChatPage({
     setMemoryRefs([]);
     setShowMemoryPanel(false);
     setNotice("");
+    setImageData("");
+    setImagePreview((old) => {
+      if (old) URL.revokeObjectURL(old);
+      return "";
+    });
     try {
       const data = await api.getSession(id);
       setMessages(
@@ -148,6 +159,11 @@ export default function ChatPage({
     setShowMemoryPanel(false);
     setNotice("");
     setCrisis(null);
+    setImageData("");
+    setImagePreview((old) => {
+      if (old) URL.revokeObjectURL(old);
+      return "";
+    });
     textareaRef.current?.focus();
   };
 
@@ -230,13 +246,51 @@ export default function ChatPage({
     }
   };
 
+  // v0.10.0：选择图片附件（前端先校验类型/大小；发送时转 data URL）
+  const pickImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";  // 允许重复选择同一文件
+    if (!file) return;
+    if (!/^image\/(jpeg|png|gif|webp)$/.test(file.type)) {
+      showToast("err", "仅支持 JPG / PNG / GIF / WebP 图片");
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      showToast("err", "图片过大（上限 8MB）");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result || "");
+      if (!url.startsWith("data:image/")) return;
+      setImageData(url);
+      // 预览用本地 ObjectURL（发送后释放，不上传原图）
+      setImagePreview((old) => {
+        if (old) URL.revokeObjectURL(old);
+        return URL.createObjectURL(file);
+      });
+    };
+    reader.onerror = () => showToast("err", "读取图片失败");
+    reader.readAsDataURL(file);
+  };
+
+  const clearImage = () => {
+    setImageData("");
+    setImagePreview((old) => {
+      if (old) URL.revokeObjectURL(old);
+      return "";
+    });
+  };
+
   // 发送 / 重新生成共用流式管道（regenerateId 非空 = 重新生成最后回复）
   const startStream = async (regenerateId = "") => {
     const text = input.trim();
-    if ((!text && !regenerateId) || streaming) return;
+    const sentImage = imageData;
+    if ((!text && !sentImage && !regenerateId) || streaming) return;
     if (!regenerateId) {
       setInput("");
       setDraft("");
+      clearImage();
     }
     setStreaming(true);
     setMemoryCount(null);
@@ -247,17 +301,33 @@ export default function ChatPage({
       const now = new Date().toISOString();
       setMessages((prev) => [
         ...prev,
-        { key: `local-u-${Date.now()}`, role: "user", content: text, created_at: now, local: true },
+        {
+          key: `local-u-${Date.now()}`,
+          role: "user",
+          // 纯图片发送时先占位；done 后从服务端刷新为「文字 + 图片描述」
+          content: text || "🖼️ [图片]",
+          created_at: now,
+          local: true,
+        },
       ]);
     }
     try {
       await streamChat(
-        { session_id: sessionId, message: text, regenerate: regenerateId },
+        {
+          session_id: sessionId,
+          message: text,
+          regenerate: regenerateId,
+          image: sentImage || undefined,
+        },
         {
           onMeta: (e) => {
             if (e.new_session || !sessionId) setSessionId(e.session_id);
           },
           onDelta: (t) => setDraft((d) => d + t),
+          onImage: (e) => {
+            // 失败原因以 notice 呈现；成功描述随 done 后的消息刷新可见
+            if (e.message) setNotice(e.message);
+          },
           onMemories: (e) => {
             setMemoryCount(e.count);
             setMemoryRefs(e.items ?? []);
@@ -638,7 +708,45 @@ export default function ChatPage({
 
         {/* 输入区 */}
         <div className="border-t border-slate-800 p-3">
+          {/* v0.10.0：图片附件预览（原图仅本地预览，发送即转为文字描述） */}
+          {imagePreview && (
+            <div className="flex items-center gap-2 mb-2 px-1">
+              <img
+                src={imagePreview}
+                alt="图片预览"
+                className="h-12 w-12 rounded-lg object-cover border border-slate-700"
+              />
+              <span className="text-[11px] text-slate-500">
+                发送时图片将转成文字描述进入对话（原图不保存）
+              </span>
+              <button
+                onClick={clearImage}
+                className="text-[11px] text-slate-500 hover:text-rose-400 cursor-pointer"
+              >
+                ✕ 移除
+              </button>
+            </div>
+          )}
           <div className="flex items-end gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/gif,image/webp"
+              className="hidden"
+              onChange={pickImage}
+            />
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              disabled={streaming || !visionEnabled}
+              title={
+                visionEnabled
+                  ? "发送图片（转成文字描述后进入对话，原图不保存）"
+                  : "图片理解已关闭（可在「隐私与设置」开启）"
+              }
+              className="h-[38px] px-3 rounded-lg border border-slate-800 bg-slate-900 text-slate-400 hover:text-amber-300 hover:border-amber-800/60 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+            >
+              🖼️
+            </button>
             <textarea
               ref={textareaRef}
               value={input}
@@ -651,7 +759,7 @@ export default function ChatPage({
             />
             <button
               onClick={send}
-              disabled={streaming || !input.trim()}
+              disabled={streaming || (!input.trim() && !imageData)}
               className="btn-primary h-[38px] px-5"
             >
               {streaming ? "回复中…" : "发送"}

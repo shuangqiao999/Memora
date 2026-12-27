@@ -221,7 +221,7 @@ class LLMClient:
 
     async def chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: int = 2048,
     ) -> str:
@@ -238,7 +238,7 @@ class LLMClient:
 
     async def chat_stream(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: int = 2048,
     ) -> AsyncIterator[str]:
@@ -283,7 +283,7 @@ class LLMClient:
 
     async def chat_json(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         temperature: float = 0.1,
         max_tokens: int = 2048,
     ) -> Any:
