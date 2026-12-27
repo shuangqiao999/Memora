@@ -202,10 +202,20 @@ class GraphService:
             result["skipped"] = "empty"
             return result
 
-        all_active = list(self._memories.active_confirmed())
+        # 向量/候选集取全局视图后按人格锚定（v0.12.0）：以首条新记忆
+        # 的归属人格限定候选池——关系边只在同一人格内绘制，不跨人格
+        all_active = list(self._memories.active_confirmed(persona_id=None))
         by_id = {m["id"]: m for m in all_active}
+        anchor_pid = ""
+        for mid in ids:
+            m = by_id.get(mid)
+            if m:
+                anchor_pid = str(m.get("user_id") or "local")
+                break
         pool = [m for m in all_active
-                if m["id"] not in set(ids)][:config.graph_relation_candidates]
+                if m["id"] not in set(ids)
+                and str(m.get("user_id") or "local") == anchor_pid
+                ][:config.graph_relation_candidates]
         if not pool:
             result["skipped"] = "no_candidates"
             return result

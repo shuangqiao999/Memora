@@ -18,7 +18,7 @@ Memora 是一款以**长期记忆**与**动态人格**为核心的情感陪伴�
 | 🕸️ 记忆图谱 | 3D 力导向可视化（react-force-graph-3d）：节点 = 已确认记忆（按类型着色、连接数定大小）；边分双轨——相似度边（Embedding 余弦 KNN，零成本）+ LLM 关系边（可选、持久化） |
 | 🔍 混合检索 | 字面打分 + sqlite-vec 向量索引，RRF 融合；KNN 自适应过采样（可见结果不足时倍增、10× 封顶）保证极端作用域占比下全局记忆仍被召回；向量化后台异步进行，未配置 Embedding 或服务不可用时**自动降级为纯字面检索**；聊天页可展开「检索解释面板」，逐条查看本轮记忆被召回的原因（字面命中/语义召回/双路融合） |
 | 🎭 人格文件 | 结构化关系配置（非模型参数）：稳定特质、用户偏好、边界、风格规则；**可编辑、可锁定、可版本化、可一键回滚**；AI 提议变更、用户采纳 |
-| 🎭 多人格 | 最多 **8 个分人格**，各自独立的人格设定、记忆、亲密度与 AI 提议；「人格」页新建 / 重命名 / 一键切换 / 删除（最后一个人格不可删，删除激活人格自动回落）；备份导入时的人格作为独立新人格导入、不覆盖现有设定 |
+| 🎭 多人格 | 最多 **8 个分人格**，各自独立的人格设定、记忆、会话、亲密度与用户画像——**数据按人格隔离**（检索/冲突裁决/删除都只在各自人格内，不跨人格串数据，切换人格即时生效）；「人格」页新建 / 重命名 / 一键切换 / 删除（最后一个人格不可删，删除激活人格自动回落；**删除人格级联物理清除其记忆/会话/亲密度/画像**）；备份导入时的人格作为独立新人格导入、不覆盖现有设定，备份数据归属跟着人格走 |
 | 💞 自动亲密度 | 每轮聊天后由 LLM 审查最近聊天内容打分（-100 ~ +100，**只看内容、与消息条数无关**），数值与关系状态文字存入数据库并**编译进系统提示词**（AI 语气随关系自然调整）；单次评估相对当前值最多变动 ±10、显示值取最近 3 次评估移动平均——关系渐进呈现、不随单轮跳变；人格页顶部与聊天页顶部同步展示；**只读、不可手动修改**；无痕会话与不记忆模式不评估 |
 | 👤 用户画像 | 「人格」页从「全局 + 已确认 + 非敏感」记忆中聚合生成画像（沟通偏好/常聊话题/关系节奏/明确边界/不喜欢的方式五类；记忆多于上限时按质量预筛 + 向量多样性代表选择，保证主题覆盖、不全量塞），**AI 只提议：候选不注入，你确认后才生效注入**；每条带来源记忆、可展开追溯，可编辑/关闭/删除；来源记忆被删除/禁用/改作用域/过期时自动失效（stale）停注入；生成结果经敏感词/诊断标签/绝对化推断二次过滤；**不做心理诊断与人格标签推断**、未成年人不生成、无痕会话与不记忆模式不读不写、危机模板优先、当前消息永远优先于画像；随整体导出一并导出、一键彻底删除一并清空 |
 | 🔒 用户可控 | 不记忆模式、无痕会话、留存期限、不记忆话题、逐条查看/编辑/禁用/删除记忆、整体导出（导出前明示明文警示）、**从备份导入（按 ID 合并不覆盖，本机密钥重新加密）**、一键彻底删除、审计日志（不记录记忆正文）；后台任务失败自动有界重试，超限转「死信」挂起，可在隐私页人工重试或丢弃（错误详情脱敏落库） |
@@ -192,7 +192,7 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 475 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格）/亲密度（含平滑限幅）/用户画像（含删除后重生成、预算余量与来源记忆多样性选择回归）/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件、本地识别优先、SDK 字段补丁、媒体不落盘与表情标记解析）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client（含空输出扩预算重试）/来源记忆多样性选择（MMR）/备份导入/全局搜索/重新生成/主动关心（最近会话投递与 QQ 推送）/TTS/Markdown 导出/图片理解/本地语音识别（含内存释放回归）
+pytest                 # 488 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格与数据隔离）/亲密度（含平滑限幅）/用户画像（含删除后重生成、预算余量与来源记忆多样性选择回归）/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件、本地识别优先、SDK 字段补丁、媒体不落盘与表情标记解析）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client（含空输出扩预算重试）/来源记忆多样性选择（MMR）/备份导入/全局搜索/重新生成/主动关心（最近会话投递与 QQ 推送）/TTS/Markdown 导出/图片理解/本地语音识别（含内存释放回归）
 ruff check src tests scripts   # lint 零容忍门禁（CI 同步执行）
 mypy                        # 类型检查（storage / crypto / llm_client / vision / asr 严格模式，CI 同步执行）
 ```
@@ -206,7 +206,7 @@ mypy                        # 类型检查（storage / crypto / llm_client / vis
 | 消息搜索 | `GET /messages/search?q=&limit=`（跨全部会话原文检索，附来源会话标题） |
 | 记忆 | `GET /memories`（「仅本会话」记忆附来源会话标题）· `PATCH /memories/{id}`（内容/作用域）· `POST /memories/{id}/confirm` · `POST /memories/{id}/disable` · `DELETE /memories/{id}` · `POST /memories/{id}/restore` · `POST /memories/{id}/purge` · `POST /memories/{id}/resolve-conflict`（merge/overwrite/coexist）· `POST /memory/reindex` |
 | 图谱 | `GET /graph` · `POST /graph/rebuild-relations` |
-| 人格 | `GET/PATCH /persona`（附当前激活分人格信息）· `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` · `GET/POST /persona/identities`（分人格目录/新建）· `PATCH /persona/identities/{id}`（重命名）· `POST /persona/identities/{id}/activate`（切换）· `DELETE /persona/identities/{id}`（删除，最后一个人格拒删） |
+| 人格 | `GET/PATCH /persona`（附当前激活分人格信息）· `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` · `GET/POST /persona/identities`（分人格目录/新建）· `PATCH /persona/identities/{id}`（重命名）· `POST /persona/identities/{id}/activate`（切换）· `DELETE /persona/identities/{id}`（级联物理删除其记忆/会话/亲密度/画像，最后一个人格拒删） |
 | 亲密度 | `GET /intimacy`（当前值，只读）· `GET /intimacy/history`（评估历史）——LLM 按最近聊天内容自动评估，无写入接口 |
 | 用户画像 | `GET /profile`（画像 + 分项 + 来源追溯）· `POST /profile/generate`（生成候选）· `POST /profile/confirm`（确认生效）· `PATCH /profile`（编辑摘要/分项/删除分项）· `POST /profile/disable`（关闭停注入）· `DELETE /profile`（物理删除） |
 | 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / tts_voice / vision_enabled / asr_enabled 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/delete` |
@@ -276,7 +276,7 @@ Memora/
 ├── apps/memora/             React 前端（Vite + Tailwind，全中文）
 │   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理）
 ├── packaging/               打包脚本（PyInstaller spec、图标生成、使用说明）
-└── tests/                   pytest 测试（475 项）
+└── tests/                   pytest 测试（488 项）
 ```
 
 ## 路线图（设计书 §15）

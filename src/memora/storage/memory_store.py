@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,10 @@ MEMORY_STATUS = ("candidate", "confirmed", "disabled", "deleted", "expired")
 # 记忆作用域：global = 所有会话可用；session = 仅来源会话可用（跨会话隔离）
 MEMORY_SCOPES = ("global", "session")
 
+# v0.12.0 多人格隔离哨兵：区分「未传参」（按 persona_provider 解析激活
+# 人格）与「显式 None」（全局视图：向量回填/导出/过期清理/全库统计）。
+_UNSET: Any = object()
+
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -31,18 +36,45 @@ class MemoryStore:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+        # 激活人格提供器（容器接线到 persona_catalog.is_active）：
+        # 未显式传 persona_id 的读写默认按激活人格过滤/归属
+        self._persona_provider: Callable[[], str] | None = None
+
+    def set_persona_provider(self, fn: Callable[[], str]) -> None:
+        self._persona_provider = fn
+
+    def resolve_persona(self, persona_id: Any = _UNSET) -> str | None:
+        """解析人格过滤目标。
+
+        - 未传（_UNSET）：provider 的激活人格；无 provider 返回 None；
+        - 显式 None：全局视图（不过滤）；
+        - 字符串：指定人格。
+        """
+        if persona_id is not _UNSET:
+            return persona_id
+        if self._persona_provider is not None:
+            try:
+                return self._persona_provider() or None
+            except Exception:
+                return None
+        return None
 
     @property
     def _conn(self) -> sqlite3.Connection:
         return self._db.conn
 
     def insert(self, item: dict) -> dict:
-        """插入记忆卡片。item 需含 type/content；其余字段有默认值。"""
+        """插入记忆卡片。item 需含 type/content；其余字段有默认值。
+
+        user_id 即记忆归属人格（v0.12.0）：未显式给出时按 provider
+        解析激活人格（无 provider 兜底 'local'，与历史行为一致）。
+        """
         mid = item.get("id") or uuid.uuid4().hex[:16]
         now = _now()
         scope = item.get("scope", "global")
         if scope not in MEMORY_SCOPES:
             scope = "global"
+        user_id = item.get("user_id") or self.resolve_persona() or "local"
         with self._conn as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO memories (id, user_id, session_id, type, "
@@ -53,7 +85,7 @@ class MemoryStore:
                 "?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     mid,
-                    item.get("user_id", "local"),
+                    user_id,
                     item.get("session_id", ""),
                     item["type"] if item.get("type") in MEMORY_TYPES else "fact",
                     crypto.encrypt(item.get("content", "")[:200]),
@@ -87,9 +119,14 @@ class MemoryStore:
         limit: int = 200,
         offset: int = 0,
         q: str | None = None,
+        persona_id: Any = _UNSET,
     ) -> list[dict]:
         sql = "SELECT * FROM memories WHERE 1=1"
         params: list[Any] = []
+        pid = self.resolve_persona(persona_id)
+        if pid:
+            sql += " AND user_id = ?"
+            params.append(pid)
         if status:
             sql += " AND status = ?"
             params.append(status)
@@ -115,15 +152,24 @@ class MemoryStore:
         rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
-    def active_confirmed(self, session_id: str | None = None) -> list[dict]:
+    def active_confirmed(self, session_id: str | None = None,
+                         persona_id: Any = _UNSET) -> list[dict]:
         """全部已确认且未过期的记忆（检索候选集）。
 
         session_id 为 None 时返回全库（图谱/向量回填/人格摘要等全局视图）；
         为字符串时按作用域过滤：global 记忆对所有会话可见，
         scope=session 的记忆仅在来源会话（session_id 相等）可见。
+
+        persona_id（v0.12.0 多人格隔离）：未传按 provider 解析激活人格；
+        显式 None = 跨人格全局视图（向量回填/导出/统计等）；字符串 =
+        只看该人格的记忆。
         """
         sql = "SELECT * FROM memories WHERE status = 'confirmed'"
         params: list[Any] = []
+        pid = self.resolve_persona(persona_id)
+        if pid:
+            sql += " AND user_id = ?"
+            params.append(pid)
         if session_id is not None:
             sql += " AND (scope <> 'session' OR session_id = ?)"
             params.append(session_id)
@@ -196,12 +242,22 @@ class MemoryStore:
             "GROUP BY session_id").fetchall()
         return {r["session_id"]: int(r["c"]) for r in rows}
 
-    def find_similar(self, content: str, limit: int = 5) -> list[dict]:
-        """去重用：内容子串/被包含的已有记忆。"""
+    def find_similar(self, content: str, limit: int = 5,
+                     persona_id: Any = _UNSET) -> list[dict]:
+        """去重/冲突检测用：内容子串/被包含的已有记忆。
+
+        persona_id（v0.12.0）：默认只在同一人格内比较——冲突裁决
+        不应跨人格串数据（「喜欢奶茶」在两个人格下可以并存）。
+        """
         if not content:
             return []
-        rows = self._conn.execute(
-            "SELECT * FROM memories WHERE status != 'deleted'").fetchall()
+        sql = "SELECT * FROM memories WHERE status != 'deleted'"
+        params: list[Any] = []
+        pid = self.resolve_persona(persona_id)
+        if pid:
+            sql += " AND user_id = ?"
+            params.append(pid)
+        rows = self._conn.execute(sql, params).fetchall()
         out = []
         for r in rows:
             d = self._row_to_dict(r)
@@ -221,9 +277,16 @@ class MemoryStore:
                 (now,))
             return cur.rowcount
 
-    def stats(self) -> dict:
+    def stats(self, persona_id: Any = _UNSET) -> dict:
+        where = ""
+        params: list[Any] = []
+        pid = self.resolve_persona(persona_id)
+        if pid:
+            where = "WHERE user_id = ?"
+            params.append(pid)
         rows = self._conn.execute(
-            "SELECT status, COUNT(*) AS c FROM memories GROUP BY status").fetchall()
+            f"SELECT status, COUNT(*) AS c FROM memories {where} "
+            "GROUP BY status", params).fetchall()
         out = {r["status"]: r["c"] for r in rows}
         total = sum(out.values())
         # 作用域/来源统计（v0.6.0）：未删除记忆的分布，供记忆页治理视图——
@@ -231,14 +294,36 @@ class MemoryStore:
         # 规则自动记住的」（「自动记住」徽标的总量口径）
         scope_rows = self._conn.execute(
             "SELECT scope, COUNT(*) AS c FROM memories "
-            "WHERE status != 'deleted' GROUP BY scope").fetchall()
+            + ("WHERE user_id = ? AND status != 'deleted' GROUP BY scope"
+               if pid else
+               "WHERE status != 'deleted' GROUP BY scope"),
+            params).fetchall()
         by_scope = {(r["scope"] or "global"): r["c"] for r in scope_rows}
         src_rows = self._conn.execute(
             "SELECT source, COUNT(*) AS c FROM memories "
-            "WHERE status != 'deleted' GROUP BY source").fetchall()
+            + ("WHERE user_id = ? AND status != 'deleted' GROUP BY source"
+               if pid else
+               "WHERE status != 'deleted' GROUP BY source"),
+            params).fetchall()
         by_source = {(r["source"] or "legacy"): r["c"] for r in src_rows}
         return {"total": total, "by_status": out,
                 "by_scope": by_scope, "by_source": by_source}
+
+    def purge_persona(self, persona_id: str) -> list[str]:
+        """硬删某人格的全部记忆（v0.12.0 人格级联删除，物理删除无残留）。
+
+        返回被删除的记忆 ID 列表——调用方据此级联清理向量索引与
+        图谱关系边（vectors.delete / relations.delete_for）。
+        """
+        rows = self._conn.execute(
+            "SELECT id FROM memories WHERE user_id = ?",
+            (persona_id,)).fetchall()
+        ids = [str(r["id"]) for r in rows]
+        if ids:
+            with self._conn as conn:
+                conn.execute("DELETE FROM memories WHERE user_id = ?",
+                             (persona_id,))
+        return ids
 
     def all_for_export(self) -> list[dict]:
         rows = self._conn.execute(

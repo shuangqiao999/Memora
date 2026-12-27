@@ -62,6 +62,16 @@ class Services:
         self.intimacies = IntimacyStore(self.db)
         self.profiles = ProfileStore(self.db)
 
+        # 激活人格提供器（v0.12.0 多人格隔离）：存储层未显式传
+        # persona_id 的读写默认按当前激活人格过滤/归属；显式 None 为
+        # 跨人格全局视图（向量回填/导出/过期清理/全库统计）
+        def _active_pid() -> str:
+            return self.personas.get_active_id()
+
+        self.memories.set_persona_provider(_active_pid)
+        self.sessions.set_persona_provider(_active_pid)
+        self.intimacies.set_persona_provider(_active_pid)
+
         # 服务层
         # llm_provider 用懒引用（与 intimacy_service 一致）：调用时才解析当前
         # 模型配置，测试替换 svc.get_llm 亦能生效。
@@ -73,7 +83,8 @@ class Services:
             relation_store=self.relations)
         self.persona_service = PersonaService(
             self.personas, self.audit, self.get_llm, self.safety,
-            intimacy_provider=lambda: self.intimacies.latest())
+            intimacy_provider=lambda: self.intimacies.latest(),
+            on_identity_deleted=self._purge_persona_data)
         self.session_service = SessionService(
             self.sessions, self.audit, self.jobs, self.get_llm, self.settings)
         self.graph_service = GraphService(
@@ -84,7 +95,11 @@ class Services:
         self.profile_service = ProfileService(
             self.profiles, self.memories, self.audit, self.get_llm,
             settings_store=self.settings, job_store=self.jobs,
-            persona_provider=lambda: self.personas.get_profile("local"),
+            # v0.12.0：persona_provider 契约改为 (pid=None)→档案，None 解析
+            # 激活人格（原硬编码 "local" 会把所有人格的未成年标记读成默认人格的）
+            persona_provider=lambda pid=None: self.personas.get_profile(
+                pid or self.personas.get_active_id()),
+            persona_id_provider=lambda: self.personas.get_active_id(),
             llm_configured=self.llm_configured,
             vector_store=self.vectors)
         self.orchestrator = Orchestrator(self)
@@ -93,10 +108,15 @@ class Services:
         # （v0.7.0）：确认/编辑/禁用/删除/彻底删除/恢复/级联/过期后，
         # 摘要同步刷新；active 画像的来源记忆变化时标 stale 停注入。
         # 钩子内部异常只记日志，绝不影响用户操作主流程。
+        # v0.12.0：记忆按人格归属 → 遍历人格目录逐个人格刷新（本人格的
+        # 摘要与画像），绝不动其他人格的数据。
         def _on_memory_changed() -> None:
-            self.persona_service.refresh_memory_summary(
-                self.memories.active_confirmed())
-            self.profile_service.on_memory_changed()
+            for it in self.personas.list_catalog():
+                pid = it["persona_id"]
+                self.persona_service.refresh_memory_summary(
+                    self.memories.active_confirmed(persona_id=pid),
+                    user_id=pid)
+                self.profile_service.on_memory_changed(pid)
 
         self.memory_service.set_on_changed(_on_memory_changed)
 
@@ -112,10 +132,11 @@ class Services:
             logger.exception("启动维护任务失败")
 
         # 已配置语义检索但索引不完整/模型已换 → 入队一次回填（自愈）
+        # v0.12.0：向量索引全局（不分人格），完整性检查须覆盖全部人格
         try:
             client = self.get_embeddings()
             if client is not None and self.vectors.available:
-                active = self.memories.active_confirmed()
+                active = self.memories.active_confirmed(persona_id=None)
                 stale = (self.vectors.model() != client.model
                          or any(not self.vectors.has(m["id"]) for m in active))
                 if active and stale and not self.jobs.has_pending("embed_backfill"):
@@ -165,9 +186,37 @@ class Services:
 
     # ── 隐私中心：导出与删除（设计书 §5.7）──
 
+    def _purge_persona_data(self, persona_id: str) -> None:
+        """人格级联删除（v0.12.0）：物理清除该人格的全部数据。
+
+        记忆（含向量索引与图谱关系边）/ 会话与消息 / 亲密度历史 /
+        用户画像（主行+分项+版本）按人格硬删，无任何软删残留。
+        PersonaService.delete_identity 的钩子：先于人格文件删除执行，
+        中途失败用户可重新触发完整删除（人格文件最后删，不丢关联数据）。
+        """
+        mem_ids = self.memories.purge_persona(persona_id)
+        if mem_ids:
+            if self.vectors.available:
+                self.vectors.delete(mem_ids)
+            for mid in mem_ids:
+                self.relations.delete_for(mid)
+        self.sessions.purge_persona(persona_id)
+        self.intimacies.purge_persona(persona_id)
+        self.profiles.wipe_profile(persona_id)
+        logger.info("人格 %s 级联删除完成：记忆 %d 条（含向量/关系边）",
+                    persona_id, len(mem_ids))
+
     def export_all(self) -> dict:
         active_id = self.personas.get_active_id()
         profile = self.personas.get_profile(active_id)
+        catalog = self.personas.list_catalog()
+        # v0.12.0：用户画像按人格全量导出（主行+分项+版本；无画像行的
+        # 空壳人格不导出）。导入仍跳过画像（可由记忆重新生成）。
+        user_profile: dict[str, Any] = {}
+        for it in catalog:
+            block = self.profiles.all_for_export(it["persona_id"])
+            if block:
+                user_profile[it["persona_id"]] = block
         return {
             "app": "Memora",
             # 明文导出声明（v0.5.0）：导出文件未加密，随文件携带提醒
@@ -187,16 +236,21 @@ class Services:
                 {"persona_id": it["persona_id"], "name": it.get("name", ""),
                  "is_active": it.get("is_active", False),
                  "persona": prof["persona"]}
-                for it in self.personas.list_catalog()
+                for it in catalog
                 if (prof := self.personas.get_profile(it["persona_id"]))
                 and prof.get("persona")
             ],
             "persona_versions": [
                 {k: v for k, v in ver.items() if k != "persona"}
-                for ver in self.personas.list_versions(active_id, limit=200)
+                for it in catalog
+                for ver in self.personas.list_versions(it["persona_id"],
+                                                       limit=200)
             ],
-            "intimacy_evals": self.intimacies.list_recent(limit=500),
-            "user_profile": self.profiles.all_for_export(),
+            # v0.12.0：亲密度历史全人格导出（行携带 persona_id，导入时
+            # 重映射到本机新人格）
+            "intimacy_evals": self.intimacies.list_recent(limit=500,
+                                                          persona_id=None),
+            "user_profile": user_profile,
             "audit_events": self.audit.list_events(limit=2000),
         }
 
@@ -212,6 +266,12 @@ class Services:
         - 亲密度历史：按 (created_at, score) 去重追加；
         - 用户画像/审计事件：不导入（画像可由记忆重新生成；审计是本地
           操作痕迹，不接受外部写入）。
+
+        v0.12.0 归属重映射：人格先导入，得到 旧人格 ID → 新人格 ID
+        映射；随后把记忆的 user_id / 会话的 persona_id / 亲密度行的
+        persona_id 重映射到本机新人格——备份数据的记忆归属与作用域
+        跟着人格走。未命中映射的归属保持原值（该人格若在本机存在则
+        自然合并，如默认人格 "local"）。
 
         返回各部分导入/跳过统计，供前端展示导入报告。
         """
@@ -232,26 +292,42 @@ class Services:
             n_set += 1
         report["settings"] = n_set
 
-        s_imp, s_skip = self.sessions.bulk_import_sessions(
-            data.get("sessions") or [])
-        m_imp, m_skip = self.sessions.bulk_import_messages(
-            data.get("messages") or [])
-        mem_imp, mem_skip = self.memories.bulk_import(
-            data.get("memories") or [])
-        int_n = self.intimacies.bulk_import(data.get("intimacy_evals") or [])
-        report["sessions"] = {"imported": s_imp, "skipped": s_skip}
-        report["messages"] = {"imported": m_imp, "skipped": m_skip}
-        report["memories"] = {"imported": mem_imp, "skipped": mem_skip}
-        report["intimacy_evals"] = int_n
-
-        # 人格 → 独立新人格（多人格全量保真；旧版备份回退单人格）
+        # 人格 → 独立新人格（多人格全量保真；旧版备份回退单人格）。
+        # v0.12.0：必须先导入——拿到旧→新人格 ID 映射后重映射其余数据
         entries = data.get("personas")
         if not isinstance(entries, list) or not entries:
             legacy = data.get("persona")
             entries = ([{"name": "导入的人格", "persona": legacy,
                          "is_active": True}]
                        if isinstance(legacy, dict) and legacy else [])
-        n_p = self.persona_service.import_identities(entries)
+        pid_map = self.persona_service.import_identities(entries)
+
+        def _remap(rows: list[Any], field: str) -> None:
+            """把归属人格字段重映射到本机新人格 ID（未映射保持原值）。"""
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                old = str(r.get(field) or "local")
+                r[field] = pid_map.get(old, old)
+
+        session_rows = data.get("sessions") or []
+        memory_rows = data.get("memories") or []
+        intimacy_rows = data.get("intimacy_evals") or []
+        _remap(session_rows, "persona_id")
+        _remap(memory_rows, "user_id")
+        _remap(intimacy_rows, "persona_id")
+
+        s_imp, s_skip = self.sessions.bulk_import_sessions(session_rows)
+        m_imp, m_skip = self.sessions.bulk_import_messages(
+            data.get("messages") or [])
+        mem_imp, mem_skip = self.memories.bulk_import(memory_rows)
+        int_n = self.intimacies.bulk_import(intimacy_rows)
+        report["sessions"] = {"imported": s_imp, "skipped": s_skip}
+        report["messages"] = {"imported": m_imp, "skipped": m_skip}
+        report["memories"] = {"imported": mem_imp, "skipped": mem_skip}
+        report["intimacy_evals"] = int_n
+
+        n_p = len(pid_map)
         report["persona"] = f"imported({n_p})" if n_p else "skipped"
         report["user_profile"] = "skipped"  # 见 docstring：不导入
         report["audit_events"] = "skipped"
@@ -266,10 +342,13 @@ class Services:
     def wipe_user_data(self) -> dict:
         """删除全部聊天数据、记忆、人格文件、用户画像与亲密度历史
         （保留审计与隐私设置）。"""
+        # v0.12.0：统计须显式全局视图（persona_id=None）——默认按激活
+        # 人格过滤会让报告只算一个人格的数据，低估删除范围
         counts = {
-            "sessions": len(self.sessions.list_sessions(limit=10000)),
-            "memories": self.memories.stats().get("total", 0),
-            "intimacy_evals": self.intimacies.count(),
+            "sessions": len(self.sessions.list_sessions(
+                limit=10000, persona_id=None)),
+            "memories": self.memories.stats(persona_id=None).get("total", 0),
+            "intimacy_evals": self.intimacies.count(persona_id=None),
             "user_profiles": self.profiles.count(),
         }
         self.sessions.wipe_all()

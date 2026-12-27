@@ -31,8 +31,15 @@ class SessionService:
 
     # ── 会话 ──
 
-    def create(self, title: str = "") -> dict:
-        session = self._store.create_session(title)
+    def create(self, title: str = "",
+               persona_id: str | None = None) -> dict:
+        # v0.12.0：会话归属人格——未传按激活人格解析（存储层 provider）。
+        # 注意：存储层显式 None =「无归属」与哨兵 _UNSET（解析激活人格）
+        # 不同，未指定时不能传参数。
+        if persona_id is None:
+            session = self._store.create_session(title)
+        else:
+            session = self._store.create_session(title, persona_id=persona_id)
         self._audit.add("session.created", object_type="session",
                         object_id=session.get("id", ""))
         return session

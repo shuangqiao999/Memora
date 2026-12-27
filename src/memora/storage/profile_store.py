@@ -240,16 +240,31 @@ class ProfileStore:
 
     # ── 导出 / 清空 ──
 
-    def all_for_export(self) -> dict:
-        """导出画像块：主行 + 分项 + 版本（明文，随整体导出声明）。"""
-        profile = self.get()
+    def all_for_export(self, profile_id: str = "local") -> dict:
+        """导出某人格的画像块：主行 + 分项 + 版本（明文，随整体导出声明）。
+
+        v0.12.0：画像按人格隔离，导出/导入以 profile_id（= 人格 ID）
+        为单位；无画像行返回空 dict。
+        """
+        profile = self.get(profile_id)
         if not profile:
             return {}
         return {
             "profile": profile,
-            "items": self.list_items(),
-            "versions": self.list_versions(limit=50),
+            "items": self.list_items(profile_id),
+            "versions": self.list_versions(profile_id, limit=50),
         }
+
+    def wipe_profile(self, profile_id: str) -> None:
+        """物理删除某人格的画像主行、分项与版本（v0.12.0 人格级联删除
+        与画像删除共用；绝不影响其他人格的画像）。"""
+        with self._conn as conn:
+            conn.execute("DELETE FROM profile_items WHERE profile_id = ?",
+                         (profile_id,))
+            conn.execute("DELETE FROM profile_versions WHERE profile_id = ?",
+                         (profile_id,))
+            conn.execute("DELETE FROM user_profiles WHERE id = ?",
+                         (profile_id,))
 
     def wipe_all(self) -> None:
         with self._conn as conn:

@@ -584,7 +584,8 @@ async def activate_persona_identity(persona_id: str, request: Request):
 
 @router.delete("/persona/identities/{persona_id}")
 async def delete_persona_identity(persona_id: str, request: Request):
-    """删除人格（文件 + 版本历史，不可恢复）；最后一个人格不可删。"""
+    """删除人格（v0.12.0 级联物理删除：其记忆/会话/亲密度/画像一并
+    硬删，不可恢复）；最后一个人格不可删。"""
     svc = _svc(request)
     try:
         if not svc.persona_service.delete_identity(persona_id):
@@ -628,7 +629,8 @@ async def confirm_user_profile(request: Request):
 async def patch_user_profile(req: ProfilePatchRequest, request: Request):
     """编辑画像（摘要 ≤120 字、分项 ≤60 字；可删除分项；标记已编辑）。"""
     svc = _svc(request)
-    if svc.profiles.get() is None:
+    # v0.12.0：画像按人格隔离——存在性检查针对激活人格的画像行
+    if svc.profiles.get(svc.personas.get_active_id()) is None:
         raise HTTPException(404, "画像不存在")
     p = svc.profile_service.update_profile(
         summary=req.summary, item_edits=req.item_edits,

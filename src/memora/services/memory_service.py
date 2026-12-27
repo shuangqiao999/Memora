@@ -112,14 +112,18 @@ class MemoryService:
         session_id: str,
         transcript: list[dict[str, str]],
         message_ids: list[str] | None = None,
+        persona_id: str | None = None,
     ) -> list[dict]:
         """从对话片段抽取候选记忆。transcript: [{role, content}]。
 
         规则路（确定性、零成本）+ 模型路（低温 JSON），合并去重后入库。
+        persona_id（v0.12.0）：记忆归属人格——未传按激活人格解析；
+        去重/冲突检测只在同人格内进行（跨人格的相似表述互不裁决）。
         返回实际插入的记忆列表。
         """
         if not config.extraction_enabled:
             return []
+        pid = persona_id or self._store.resolve_persona() or "local"
         text = "\n".join(
             f"{'用户' if m.get('role') == 'user' else 'AI'}：{m.get('content', '')}"
             for m in transcript if m.get("content"))
@@ -151,7 +155,8 @@ class MemoryService:
             # 高重叠但不包含、且否定标记有无不一致（一侧肯定一侧否定）
             # 判为疑似冲突：带 conflict_with 入库为候选，等用户在记忆页
             # 裁决「合并/覆盖/并存」（自动确认开关不豁免）。
-            similar = self._store.find_similar(content)
+            # v0.12.0：只在同一人格内比较，跨人格不串数据。
+            similar = self._store.find_similar(content, persona_id=pid)
             is_dup = False
             conflicts: list[str] = []
             for s in similar:
@@ -205,6 +210,9 @@ class MemoryService:
 
             record = {
                 "id": uuid.uuid4().hex[:16],
+                # 归属人格（v0.12.0 多人格隔离）：记忆只在本人格内
+                # 检索/注入/冲突裁决，级联删除随人格物理清除
+                "user_id": pid,
                 "session_id": session_id,
                 "type": mtype,
                 "content": content[:200],
@@ -300,21 +308,26 @@ class MemoryService:
     # ── 检索（设计书 §8.2：混合检索 = 字面打分 + 语义向量 RRF 融合）──
 
     def search(self, query: str, limit: int | None = None,
-               session_id: str = "") -> list[dict]:
+               session_id: str = "",
+               persona_id: str | None = None) -> list[dict]:
         """纯字面检索（同步、零依赖；混合检索的降级路径）。
 
         session_id 给定时按记忆作用域过滤：「仅本会话」记忆只在来源会话出现。
+        persona_id（v0.12.0）：默认按激活人格过滤；未接 provider 时不过滤。
         """
         if not self._settings.get("memory_enabled", True):
             return []
         k = limit or config.memory_top_k
-        return self._ranked(query, k, session_id)
+        pid = persona_id or self._store.resolve_persona()
+        return self._ranked(query, k, session_id, persona_id=pid)
 
-    def _ranked(self, query: str, k: int, session_id: str = "") -> list[dict]:
+    def _ranked(self, query: str, k: int, session_id: str = "",
+                persona_id: str | None = None) -> list[dict]:
         """字面路排名：二元组重叠 × 置信度权重 × 时间衰减，过阈值后截断。"""
         if not (query or "").strip():
             return []
-        candidates = self._store.active_confirmed(session_id)
+        candidates = self._store.active_confirmed(session_id,
+                                                  persona_id=persona_id)
         if not candidates:
             return []
         scored: list[tuple[float, dict]] = []
@@ -329,11 +342,16 @@ class MemoryService:
 
     async def search_hybrid(self, query: str, limit: int | None = None,
                             session_id: str = "",
-                            explain: bool = False) -> list[dict]:
+                            explain: bool = False,
+                            persona_id: str | None = None) -> list[dict]:
         """混合检索：字面排名 + 语义 KNN 经 RRF 融合。
 
         自动降级（退回纯字面 search 结果）的场景：未配置 Embedding、
         sqlite-vec 不可用、查询向量化失败、KNN 无命中。
+
+        persona_id（v0.12.0 多人格隔离）：两路检索都只在目标人格的
+        记忆内进行——未传按激活人格解析；编排层以会话归属人格为锚
+        显式传入（会话可能属于非激活人格）。
 
         explain=True（v0.6.0 检索解释）：每条结果附 `_retrieval` 说明
         （path = literal/semantic/both、两路排名、RRF 融合分），供
@@ -346,6 +364,7 @@ class MemoryService:
         if not query:
             return []
         k = limit or config.memory_top_k
+        pid = persona_id or self._store.resolve_persona()
 
         def _literal_only(items: list[dict]) -> list[dict]:
             """降级路径（纯字面）结果附字面路解释。"""
@@ -357,9 +376,10 @@ class MemoryService:
             return items
 
         # 字面路取更宽的候选池参与融合（语义命中可补入字面未进榜的记忆）；
-        # 两路都按 session_id 做作用域过滤（「仅本会话」记忆不跨会话）
+        # 两路都按 session_id 做作用域过滤（「仅本会话」记忆不跨会话），
+        # 并按 persona_id 做人格过滤（v0.12.0：记忆不跨人格召回）
         literal = self._ranked(query, max(k, config.memory_top_k * 2),
-                               session_id)
+                               session_id, persona_id=pid)
         if not self._embeddings_ready():
             return _literal_only(literal[:k])
         client = self._embeddings()
@@ -381,8 +401,8 @@ class MemoryService:
             return _literal_only(literal[:k])
         # 自适应过采样（审查意见 #7 + v0.4.1）：KNN 是全局索引，直接取
         # top_k 会被其他会话的「仅本会话」记忆挤占名额。先取 3×top_k，
-        # 按距离阈值与当前可见性（状态/作用域/过期）过滤；可见结果不足
-        # top_k 时倍增重取（6×、10× 封顶），极端「仅本会话」占比下
+        # 按距离阈值与当前可见性（状态/作用域/过期/人格）过滤；可见结果
+        # 不足 top_k 时倍增重取（6×、10× 封顶），极端「仅本会话」占比下
         # 全局记忆仍能召回。
         knn: list[dict] = []
         for mult in (3, 6, 10):
@@ -391,7 +411,7 @@ class MemoryService:
                 if d > config.vector_max_distance:
                     continue
                 m = self._store.get(mid)
-                if not self._visible_in(m, session_id):
+                if not self._visible_in(m, session_id, persona_id=pid):
                     continue
                 knn.append(m)
                 if len(knn) >= config.vector_top_k:
@@ -451,9 +471,16 @@ class MemoryService:
         return m.get("confidence", 0) >= config.memory_min_confidence
 
     @classmethod
-    def _visible_in(cls, m: dict | None, session_id: str) -> bool:
-        """记忆在当前会话上下文中是否可见（_injectable + 作用域过滤）。"""
+    def _visible_in(cls, m: dict | None, session_id: str,
+                    persona_id: str | None = None) -> bool:
+        """记忆在当前会话上下文中是否可见（_injectable + 作用域 + 人格过滤）。
+
+        persona_id（v0.12.0）：KNN 全局索引的后过滤——向量索引保持
+        全局（不按人格分表），召回时按归属人格剔除，杜绝跨人格串数据。
+        """
         if not cls._injectable(m):
+            return False
+        if persona_id and (m or {}).get("user_id") != persona_id:
             return False
         return not (m and m.get("scope") == "session" and m.get("session_id") != session_id)
 
@@ -822,7 +849,10 @@ class MemoryService:
         client = self._embeddings()
         if client is None:
             return result
-        valid = [m for m in self._store.active_confirmed() if self._injectable(m)]
+        # 向量索引保持全局（v0.12.0：不按人格分表）——回填必须覆盖
+        # 全部人格的有效记忆，检索时由 _visible_in 做后过滤
+        valid = [m for m in self._store.active_confirmed(persona_id=None)
+                 if self._injectable(m)]
         result["total"] = len(valid)
         if not valid:
             return result

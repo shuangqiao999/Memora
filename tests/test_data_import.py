@@ -80,7 +80,10 @@ def test_reimport_idempotent(dst):
     assert second["messages"]["imported"] == 0
     assert second["memories"]["imported"] == 0
     assert second["intimacy_evals"] == 0
-    assert target.intimacies.count() == 1
+    # v0.12.0：count() 默认按激活人格作用域——二次导入新建的人格已被
+    # 激活，而历史归属首次导入的人格 → 断言改全局视图（语义不变：
+    # 重复导入不产生双份历史）
+    assert target.intimacies.count(persona_id=None) == 1
 
 
 def test_local_data_not_overwritten(dst):

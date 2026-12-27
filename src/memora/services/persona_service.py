@@ -98,6 +98,7 @@ class PersonaService:
         llm_factory: Callable[[], LLMClient | None],
         safety_service=None,
         intimacy_provider: Callable[[], dict | None] | None = None,
+        on_identity_deleted: Callable[[str], None] | None = None,
     ) -> None:
         self._store = store
         self._audit = audit_store
@@ -106,6 +107,10 @@ class PersonaService:
         # 自动亲密度提供器（返回最新评估行或 None）——取代原手动
         # relationship_state：关系语气由 LLM 按聊天内容评估的亲密度驱动
         self._intimacy = intimacy_provider
+        # 人格级联删除钩子（v0.12.0）：删除人格时物理清除其记忆/向量/
+        # 图谱边/会话/亲密度/画像（容器接线；钩子先于人格文件删除执行，
+        # 中途失败可安全重试——人格文件最后删，删失败不丢关联数据）
+        self._on_identity_deleted = on_identity_deleted
 
     def _uid(self, user_id: str | None) -> str:
         """v0.9.0 多人格：未显式指定时解析为当前激活人格 ID。"""
@@ -135,6 +140,7 @@ class PersonaService:
         safety=None,
         emotion: str = "",
         user_profile: str = "",
+        intimacy_row: dict | None = None,
     ) -> str:
         st = persona.get("stable_traits", {}) or {}
         up = persona.get("user_preferences", {}) or {}
@@ -209,8 +215,9 @@ class PersonaService:
             parts.append("\n".join(
                 [prompts.PROFILE_INJECTION_NOTE, user_profile.strip()]))
 
-        # 6. 当前关系状态（来自自动亲密度评估，取代原手动 relationship_state）
-        parts.append(self._intimacy_line())
+        # 6. 当前关系状态（来自自动亲密度评估，取代原手动 relationship_state；
+        #    v0.12.0：编排层传入会话归属人格的最新评估行，关系语气不跨人格）
+        parts.append(self._intimacy_line(intimacy_row))
 
         # 7. 禁止事项与边界
         boundary_lines = ["【边界】"]
@@ -232,15 +239,15 @@ class PersonaService:
 
         return "\n\n".join(parts)
 
-    def _intimacy_line(self) -> str:
+    def _intimacy_line(self, row: dict | None = None) -> str:
         """把自动亲密度评估编译进系统提示词（取代原手动关系状态）。
 
+        row 为 None 时回退 intimacy_provider（激活人格的最新评估）。
         从未评估时给出中性的初识语气；有评估时按分值分档给出
         语气指引——高分自然亲近，低分/负分保持温和分寸、给足空间，
         始终不刻意推进、不黏人、不操控。
         """
-        row = None
-        if self._intimacy is not None:
+        if row is None and self._intimacy is not None:
             try:
                 row = self._intimacy()
             except Exception:
@@ -575,7 +582,12 @@ class PersonaService:
         return self.get_or_create(persona_id)
 
     def delete_identity(self, persona_id: str) -> bool:
-        """删除人格（文件 + 版本 + 目录）；最后一个人格不可删。
+        """删除人格（级联物理删除，不可恢复）；最后一个人格不可删。
+
+        v0.12.0 级联删除：先经 on_identity_deleted 钩子物理清除该人格的
+        记忆（含向量/图谱边）、会话与消息、亲密度历史、用户画像，再删
+        人格文件/版本/目录——钩子先行保证「删一半失败可重试」（人格
+        文件最后删，失败时用户可再次触发完整删除，无隐私残留）。
 
         删除的是激活人格时，自动激活剩余人格中更新时间最近的一个。
         """
@@ -586,6 +598,8 @@ class PersonaService:
             raise ValueError("至少保留一个人格，无法删除")
         was_active = any(it["persona_id"] == persona_id and it["is_active"]
                          for it in catalog)
+        if self._on_identity_deleted is not None:
+            self._on_identity_deleted(persona_id)
         self._store.delete_persona_data(persona_id)
         self._store.remove_catalog_entry(persona_id)
         if was_active:
@@ -597,14 +611,21 @@ class PersonaService:
                         object_id=persona_id)
         return True
 
-    def import_identities(self, entries: list[dict]) -> int:
+    def import_identities(self, entries: list[dict]) -> dict[str, str]:
         """从备份导入多个人格（v0.9.0）：全部建为独立新人格，不覆盖现有。
 
         entries: [{name, persona, is_active}]；导入后激活备份中标记的
-        激活人格（缺失则激活第一个导入的）。返回导入个数。
+        激活人格（缺失则激活第一个导入的）。
+
+        返回 {旧人格 ID: 新人格 ID} 映射（v0.12.0）——导入方据此把
+        记忆 user_id / 会话 persona_id / 亲密度 persona_id 重映射到
+        本机新人格，备份数据的归属跟着人格走。旧 ID 优先取条目顶层
+        persona_id（v0.9.0+ 导出格式），回退 persona 档案的 user_id /
+        persona_id / 'local'（旧版单人格备份）。
         """
         if not isinstance(entries, list):
             raise ValueError("人格导入数据无效")
+        pid_map: dict[str, str] = {}
         imported_pids: list[str] = []
         target_active: str | None = None
         for e in entries:
@@ -613,6 +634,9 @@ class PersonaService:
             persona = e.get("persona")
             if not isinstance(persona, dict) or not persona:
                 continue
+            old_pid = str(e.get("persona_id")
+                          or persona.get("user_id")
+                          or persona.get("persona_id") or "local")
             pid = uuid.uuid4().hex[:16]
             imported = copy.deepcopy(persona)
             imported["persona_id"] = pid
@@ -630,10 +654,12 @@ class PersonaService:
             if e.get("is_active") and target_active is None:
                 target_active = pid
             imported_pids.append(pid)
+            if old_pid not in pid_map:
+                pid_map[old_pid] = pid
         if not imported_pids:
-            return 0
+            return {}
         self._store.set_active(target_active or imported_pids[0])
         self._audit.add("persona.imported", object_type="persona",
                         object_id=",".join(imported_pids),
                         detail={"count": len(imported_pids)})
-        return len(imported_pids)
+        return pid_map

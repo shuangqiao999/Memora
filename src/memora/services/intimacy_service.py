@@ -59,9 +59,15 @@ class IntimacyService:
         self._llm = llm_factory
 
     async def evaluate(self, session_id: str) -> dict | None:
-        """评估某会话最近聊天窗口并追加结果；无法评估时返回 None。"""
-        if not session_id or not self._sessions.get(session_id):
+        """评估某会话最近聊天窗口并追加结果；无法评估时返回 None。
+
+        v0.12.0 多人格隔离：评估归属会话的人格——平滑限幅基准与写入
+        行都用该人格的历史，关系进度不跨人格串扰。
+        """
+        session = self._sessions.get(session_id) if session_id else None
+        if session is None:
             return None
+        pid = str(session.get("persona_id") or "local")
         messages = self._sessions.get_messages(session_id,
                                                limit=_WINDOW_MESSAGES)
         lines: list[str] = []
@@ -101,21 +107,25 @@ class IntimacyService:
             reason = str(result.get("reason", ""))[:200]
         # 平滑限幅（v0.5.0）：单次评估相对当前有效亲密度最多变动 ±10，
         # 杜绝模型偶发高分/低分把关系数值打穿；首评（无历史）不限幅。
-        prev = self._smoothed_score()
+        # v0.12.0：基准历史只取会话归属人格的评估（关系进度独立）。
+        prev = self._smoothed_score(
+            self._store.list_recent(_SMOOTH_WINDOW, persona_id=pid))
         raw_score = score
         if prev is not None:
             score = max(prev - _MAX_STEP, min(prev + _MAX_STEP, score))
-        row = self._store.add(score, level_for(score), reason, session_id)
-        logger.info("亲密度评估：原始 %d → 生效 %d（%s）会话=%s",
-                    raw_score, score, row["level"], session_id)
+        row = self._store.add(score, level_for(score), reason, session_id,
+                              persona_id=pid)
+        logger.info("亲密度评估：原始 %d → 生效 %d（%s）会话=%s 人格=%s",
+                    raw_score, score, row["level"], session_id, pid)
         return row
 
-    def _smoothed_score(self) -> int | None:
+    @staticmethod
+    def _smoothed_score(rows: list[dict]) -> int | None:
         """当前有效亲密度：最近 _SMOOTH_WINDOW 次评估的移动平均。
 
-        从未评估时返回 None（首评不做限幅基准）。
+        从未评估时返回 None（首评不做限幅基准）。rows 由调用方按
+        目标人格取好传入（v0.12.0：评估与查询各看各的人格历史）。
         """
-        rows = self._store.list_recent(_SMOOTH_WINDOW)
         if not rows:
             return None
         return round(sum(int(r["score"]) for r in rows) / len(rows))
@@ -136,9 +146,9 @@ class IntimacyService:
 
         显示值 = 最近 _SMOOTH_WINDOW 次评估的移动平均（v0.5.0 平滑），
         与写入时的 ±10 限幅配合：关系改善/恶化渐进呈现，不随单轮
-        评估跳变。
+        评估跳变。v0.12.0：读激活人格的评估历史（存储层 provider）。
         """
-        score = self._smoothed_score()
+        score = self._smoothed_score(self._store.list_recent(_SMOOTH_WINDOW))
         if score is None:
             return {"score": None, "level": "尚未评估", "reason": "",
                     "updated_at": None, "eval_count": 0}

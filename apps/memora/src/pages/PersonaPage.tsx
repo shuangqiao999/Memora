@@ -297,7 +297,7 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
 
   const deleteIdentity = async (item: PersonaIdentity) => {
     if (!window.confirm(
-      `删除人格「${item.name}」？它的人格设定将被移除（聊天记录和记忆不受影响）。此操作不可撤销。`,
+      `删除人格「${item.name}」？它的人格设定、记忆、聊天会话、亲密度与用户画像都将被物理清除（v0.12.0 级联删除，无残留）。此操作不可撤销。`,
     )) return;
     setIdBusy(true);
     try {
@@ -390,8 +390,10 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
           )}
         </div>
 
-        {/* 用户画像块（v0.7.0：聚合已确认记忆，确认后注入） */}
-        <UserProfileCard showToast={showToast} />
+        {/* 用户画像块（v0.7.0：聚合已确认记忆，确认后注入）
+            v0.12.0：key 绑定激活人格——切换人格时强制重挂载重拉数据，
+            画像卡不残留上一个人格的内容 */}
+        <UserProfileCard key={activeId} showToast={showToast} />
 
         {/* 多人格管理（v0.9.0）：目录 / 切换 / 新建 / 重命名 / 删除 */}
         <div className="card">

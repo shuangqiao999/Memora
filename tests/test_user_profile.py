@@ -674,12 +674,14 @@ def test_api_export_and_wipe_include_profile(client):
     svc.profile_service.confirm()
 
     # 导出包含画像块（主行 + 分项 + 版本）
+    # v0.12.0：user_profile 按人格全量导出（以人格 ID 为键；导入仍跳过）
     r = c.post("/api/v1/data/export")
     assert r.status_code == 200
     data = r.json()
     up = data["user_profile"]
-    assert up["profile"]["status"] == "active"
-    assert len(up["items"]) == 2
+    pid = svc.personas.get_active_id()
+    assert up[pid]["profile"]["status"] == "active"
+    assert len(up[pid]["items"]) == 2
 
     # 一键删除清空画像
     r = c.post("/api/v1/data/delete", json={"confirm": "删除"})

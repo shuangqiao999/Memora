@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     relation_stage TEXT NOT NULL DEFAULT 'acquaintance',
     intimacy      INTEGER NOT NULL DEFAULT 0,
     memory_disabled INTEGER NOT NULL DEFAULT 0,
-    extract_upto  INTEGER NOT NULL DEFAULT 0
+    extract_upto  INTEGER NOT NULL DEFAULT 0,
+    persona_id    TEXT NOT NULL DEFAULT 'local'
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at);
 
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status);
 CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id);
+CREATE INDEX IF NOT EXISTS idx_memories_user ON memories(user_id);
 
 CREATE TABLE IF NOT EXISTS persona_profiles (
     user_id       TEXT PRIMARY KEY,
@@ -159,6 +161,7 @@ CREATE TABLE IF NOT EXISTS intimacy_evals (
     level       TEXT NOT NULL DEFAULT '',
     reason      TEXT NOT NULL DEFAULT '',
     session_id  TEXT NOT NULL DEFAULT '',
+    persona_id  TEXT NOT NULL DEFAULT 'local',
     created_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_intimacy_time ON intimacy_evals(id DESC);
@@ -266,6 +269,8 @@ class Database:
         - jobs.attempts：任务失败重试计数（v0.6.0 死信：超限转 dead）
         - user_profiles.pending_summary：候选区摘要（v0.7.0：active 存在时
           重新生成只写候选区，不覆盖生效版摘要）
+        - sessions.persona_id / intimacy_evals.persona_id：v0.12.0 多人格
+          数据隔离（会话/亲密度评估按人格归属；存量数据默认归 'local'）
         """
         def _cols(table: str) -> set[str]:
             return {r["name"] for r in
@@ -291,6 +296,18 @@ class Database:
             conn.execute("ALTER TABLE sessions ADD COLUMN "
                          "extract_upto INTEGER NOT NULL DEFAULT 0")
             logger.info("数据库迁移：sessions 新增 extract_upto 列")
+        if "persona_id" not in _cols("sessions"):
+            conn.execute("ALTER TABLE sessions ADD COLUMN "
+                         "persona_id TEXT NOT NULL DEFAULT 'local'")
+            logger.info("数据库迁移：sessions 新增 persona_id 列")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_persona "
+                     "ON sessions(persona_id)")
+        if "persona_id" not in _cols("intimacy_evals"):
+            conn.execute("ALTER TABLE intimacy_evals ADD COLUMN "
+                         "persona_id TEXT NOT NULL DEFAULT 'local'")
+            logger.info("数据库迁移：intimacy_evals 新增 persona_id 列")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_intimacy_persona "
+                     "ON intimacy_evals(persona_id)")
         if "attempts" not in _cols("jobs"):
             conn.execute("ALTER TABLE jobs ADD COLUMN "
                          "attempts INTEGER NOT NULL DEFAULT 0")

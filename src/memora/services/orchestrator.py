@@ -53,6 +53,10 @@ class Orchestrator:
             new_session = True
         # 无痕会话：本会话不读不写长期记忆（聊天记录仍正常保存）
         memory_off = bool(session.get("memory_disabled"))
+        # 人格锚点（v0.12.0 多人格隔离）：本轮检索/画像/人格编译/安全
+        # 标记全部以「会话归属人格」为准（而非激活人格）——用户可能在
+        # A 人格的会话里聊天时已切到 B 人格，数据不能串。
+        pid = str(session.get("persona_id") or svc.personas.get_active_id())
 
         # ── 0b. 重新生成模式（v0.9.0）：以最后一条用户提问重跑回复 ──
         # 校验：目标必须是本会话最后一条 AI 回复（中间回复重跑会令其后
@@ -182,14 +186,16 @@ class Orchestrator:
                             "memory_count": 0, "template_mode": True}}
             return
 
-        # 未成年 / 依赖信号 → 更新人格安全标记（静默，系统行为）
+        # 未成年 / 依赖信号 → 更新人格安全标记（静默，系统行为；
+        # v0.12.0：标记写入会话归属人格，不串到其他人格）
         if safety.is_minor:
-            svc.persona_service.set_safety_flags(minor=True)
+            svc.persona_service.set_safety_flags(minor=True, user_id=pid)
             svc.audit.add("safety.minor_detected", object_type="session",
                           object_id=session_id, detail={"hits": safety.hits},
                           trace_id=trace_id, actor="system")
         if safety.is_dependency:
-            svc.persona_service.set_safety_flags(dependency_risk="medium")
+            svc.persona_service.set_safety_flags(dependency_risk="medium",
+                                                 user_id=pid)
             svc.audit.add("safety.dependency_flagged", object_type="session",
                           object_id=session_id, detail={"hits": safety.hits},
                           trace_id=trace_id, actor="system")
@@ -214,9 +220,11 @@ class Orchestrator:
             else:
                 try:
                     # explain=True（v0.6.0 检索解释）：每条附召回路径说明，
-                    # 随 memories 事件下发供前端「检索解释面板」展示
+                    # 随 memories 事件下发供前端「检索解释面板」展示；
+                    # persona_id=会话归属人格（v0.12.0：记忆不跨人格召回）
                     injected = await svc.memory_service.search_hybrid(
-                        message, session_id=session_id, explain=True)
+                        message, session_id=session_id, explain=True,
+                        persona_id=pid)
                 except Exception:
                     logger.exception("记忆检索失败（本轮跳过记忆注入）")
         if injected:
@@ -228,19 +236,22 @@ class Orchestrator:
                                       for m in injected]}}
 
         # ── 4b. 用户画像注入（v0.7.0：仅 active 未失效；无痕会话与
-        #     不记忆模式不读画像；危机高危已在上方模板快路短路，天然优先）──
+        #     不记忆模式不读画像；危机高危已在上方模板快路短路，天然优先；
+        #     v0.12.0：画像按会话归属人格读取，不跨人格注入）──
         profile_text = ""
         if svc.settings.get("memory_enabled", True) and not memory_off:
             try:
-                profile_text = svc.profile_service.injection_text()
+                profile_text = svc.profile_service.injection_text(pid)
             except Exception:
                 logger.exception("用户画像读取失败（本轮跳过画像注入）")
 
-        # ── 5/6. 人格编译 + Prompt 组装（设计书 §7.4 顺序）──
-        profile = svc.persona_service.get_or_create()
+        # ── 5/6. 人格编译 + Prompt 组装（设计书 §7.4 顺序；v0.12.0：
+        #     人格文件与亲密度都取会话归属人格，切换即时生效）──
+        profile = svc.persona_service.get_or_create(pid)
         system_prompt = svc.persona_service.compile_system_prompt(
             profile["persona"], memories=injected, session_summary=summary,
-            safety=safety, emotion=emotion, user_profile=profile_text)
+            safety=safety, emotion=emotion, user_profile=profile_text,
+            intimacy_row=svc.intimacies.latest(pid))
 
         llm_messages = [{"role": "system", "content": system_prompt}]
         for m in context[:-1]:  # 最后一条即刚入库的用户消息

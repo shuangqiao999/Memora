@@ -94,8 +94,9 @@ async def _dispatch(svc, job: dict) -> None:
         await svc.intimacy_service.evaluate(payload.get("session_id", ""))
     elif kind == "profile_generate":
         # 用户画像生成（v0.7.0）：失败有界重试（fail 死信机制已就位），
-        # 任何失败路径都不触碰已有 active 画像
-        await svc.profile_service.run_generate()
+        # 任何失败路径都不触碰已有 active 画像。
+        # v0.12.0：入队时已捕获归属人格（入队后切换人格不影响生成目标）
+        await svc.profile_service.run_generate(payload.get("persona_id"))
     elif kind == "proactive":
         # 主动关心（v0.9.0）：LLM 失败向上抛 → 有界重试 → 死信，
         # 绝不阻塞其他任务
@@ -126,8 +127,13 @@ async def _handle_extract(svc, payload: dict) -> None:
         return
     transcript = [{"role": m["role"], "content": m["content"]}
                   for m in messages if m.get("content")]
+    # 记忆归属人格 = 会话归属人格（v0.12.0：任务从会话派生归属，
+    # 入队后切换激活人格不影响抽取结果落在哪个人格）
+    pid = str(session.get("persona_id") or "") \
+        or svc.personas.get_active_id()
     inserted = await svc.memory_service.extract(
-        session_id, transcript, [m["message_id"] for m in messages])
+        session_id, transcript, [m["message_id"] for m in messages],
+        persona_id=pid)
     svc.sessions.set_extract_upto(
         session_id, max(int(m["id"]) for m in messages))
     if not inserted:
@@ -135,11 +141,12 @@ async def _handle_extract(svc, payload: dict) -> None:
     confirmed = [m for m in inserted if m.get("status") == "confirmed"]
     if confirmed:
         # 低影响：刷新记忆摘要（自动）；中/高影响：生成提议（待用户确认）
+        # ——都作用于会话归属人格（v0.12.0），不串到激活人格
         svc.persona_service.refresh_memory_summary(
-            svc.memories.active_confirmed())
+            svc.memories.active_confirmed(persona_id=pid), user_id=pid)
         if svc.settings.get("persona_llm_suggest", True) and \
                 config.persona_llm_suggest:
-            await svc.persona_service.suggest_updates(confirmed)
+            await svc.persona_service.suggest_updates(confirmed, user_id=pid)
 
 
 async def _handle_summarize(svc, payload: dict) -> None:
@@ -149,4 +156,10 @@ async def _handle_summarize(svc, payload: dict) -> None:
 
 
 async def _handle_persona_eval(svc, payload: dict) -> None:
-    svc.persona_service.refresh_memory_summary(svc.memories.active_confirmed())
+    # v0.12.0：摘要刷新作用于会话归属人格（而非一律激活人格）
+    session_id = payload.get("session_id", "")
+    session = svc.sessions.get_session(session_id) if session_id else None
+    pid = str((session or {}).get("persona_id") or "") \
+        or svc.personas.get_active_id()
+    svc.persona_service.refresh_memory_summary(
+        svc.memories.active_confirmed(persona_id=pid), user_id=pid)

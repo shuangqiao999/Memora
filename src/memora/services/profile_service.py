@@ -74,7 +74,8 @@ class ProfileService:
         llm_factory: Callable[[], LLMClient | None],
         settings_store=None,
         job_store=None,
-        persona_provider: Callable[[], dict | None] | None = None,
+        persona_provider: Callable[[str | None], dict | None] | None = None,
+        persona_id_provider: Callable[[], str] | None = None,
         llm_configured: Callable[[], bool] | None = None,
         vector_store=None,
     ) -> None:
@@ -84,9 +85,24 @@ class ProfileService:
         self._llm = llm_factory
         self._settings = settings_store
         self._jobs = job_store
+        # 人格档案提供器（v0.12.0 契约：接受可选 persona_id，None → 激活人格）
         self._persona = persona_provider
+        # 激活人格提供器（v0.12.0）：未显式传 persona_id 时画像读写
+        # 默认作用于激活人格（容器接线到 persona_catalog.is_active）
+        self._persona_id_provider = persona_id_provider
         self._llm_configured = llm_configured
         self._vectors = vector_store
+
+    def _pid(self, persona_id: str | None = None) -> str:
+        """解析目标人格：显式参数优先；否则 provider 激活人格；兜底 'local'。"""
+        if persona_id:
+            return persona_id
+        if self._persona_id_provider is not None:
+            try:
+                return self._persona_id_provider() or "local"
+            except Exception:
+                return "local"
+        return "local"
 
     # ── 来源记忆（唯一数据源：全局 + 已确认 + 未过期 + 非敏感）──
 
@@ -98,22 +114,26 @@ class ProfileService:
         except Exception:
             return True
 
-    def _minor_flag(self) -> bool:
+    def _minor_flag(self, persona_id: str | None = None) -> bool:
         if self._persona is None:
             return False
         try:
-            p = self._persona() or {}
+            p = self._persona(self._pid(persona_id)) or {}
             return bool((p.get("persona") or p).get("safety", {})
                         .get("minor_flag"))
         except Exception:
             return False
 
-    def collect_sources(self) -> list[dict]:
-        """可参与画像生成的记忆集合（不记忆模式下一律为空）。"""
+    def collect_sources(self, persona_id: str | None = None) -> list[dict]:
+        """可参与画像生成的记忆集合（不记忆模式下一律为空）。
+
+        v0.12.0：只聚合目标人格归属的记忆——画像的来源校验与失效
+        检查不跨人格（别的人格删记忆不会误伤本画像）。
+        """
         if not self._memory_on():
             return []
         out = []
-        for m in self._memories.active_confirmed():
+        for m in self._memories.active_confirmed(persona_id=self._pid(persona_id)):
             if m.get("scope") != "global":
                 continue
             if m.get("sensitivity") == "sensitive":
@@ -144,27 +164,31 @@ class ProfileService:
 
     # ── 手动生成入口（路由调用；worker 异步执行实际生成）──
 
-    async def generate(self) -> dict:
+    async def generate(self, persona_id: str | None = None) -> dict:
         """请求生成画像：前置检查 → 入队 profile_generate 任务。
 
         返回 {ok, job_id?, reason?, message?, have?, need?}。
         无任务队列（测试/降级）时就地同步执行。
+
+        v0.12.0：目标人格入队时已捕获（默认激活人格）——入队后切换
+        人格不影响生成目标，worker 按 payload 里的 persona_id 执行。
         """
+        pid = self._pid(persona_id)
         if not self._memory_on():
             return {"ok": False, "reason": "memory_off",
                     "message": "当前处于不记忆模式，不能生成用户画像。"}
-        if self._minor_flag():
+        if self._minor_flag(pid):
             return {"ok": False, "reason": "minor",
                     "message": "检测到可能未成年，不生成用户画像。"}
         if self._llm_configured is not None and not self._llm_configured():
             return {"ok": False, "reason": "llm_not_configured",
                     "message": "请先在「设置」中配置聊天模型服务。"}
-        sources = self.collect_sources()
+        sources = self.collect_sources(pid)
         if len(sources) < MIN_SOURCES:
             # 记忆不足：已有画像行且未在生效/候选状态时标记 insufficient
-            p = self._store.get()
+            p = self._store.get(pid)
             if p and p.get("status") in ("off", "insufficient"):
-                self._store.set_status(p["id"], "insufficient")
+                self._store.set_status(pid, "insufficient")
             return {"ok": False, "reason": "insufficient",
                     "have": len(sources), "need": MIN_SOURCES,
                     "message": f"记忆不足：至少需要 {MIN_SOURCES} 条已确认的"
@@ -173,23 +197,27 @@ class ProfileService:
             if self._jobs.has_pending("profile_generate"):
                 return {"ok": True, "job_id": "", "dedup": True,
                         "message": "画像生成任务已在排队，请稍候。"}
-            job_id = self._jobs.enqueue("profile_generate")
+            job_id = self._jobs.enqueue("profile_generate",
+                                        {"persona_id": pid})
             return {"ok": True, "job_id": job_id,
                     "message": "画像生成任务已入队。"}
         # 无任务队列：就地执行（测试与无 worker 场景）
-        return await self.run_generate()
+        return await self.run_generate(pid)
 
-    async def run_generate(self) -> dict:
+    async def run_generate(self, persona_id: str | None = None) -> dict:
         """实际生成（worker 调用）：LLM 聚合 → 二次过滤 → 存 pending。
 
         任何失败路径都不触碰已有 active 画像（生成失败不改 active）。
+        v0.12.0：生成目标人格由调用方（worker）从任务 payload 传入，
+        缺省按激活人格解析。
         """
-        profile = self._store.get()
+        pid = self._pid(persona_id)
+        profile = self._store.get(pid)
         if not self._memory_on():
             return {"ok": False, "skipped": "memory_off"}
-        if self._minor_flag():
+        if self._minor_flag(pid):
             return {"ok": False, "skipped": "minor"}
-        sources = self.collect_sources()
+        sources = self.collect_sources(pid)
         if len(sources) < MIN_SOURCES:
             return {"ok": False, "skipped": "insufficient",
                     "have": len(sources)}
@@ -270,7 +298,6 @@ class ProfileService:
 
         # ── 存候选（覆盖上一轮未确认候选；active 存在时只写候选区，
         #    不覆盖生效版——spec：自动/手动刷新只生成 pending 不覆盖 active）──
-        pid = profile["id"] if profile else "local"
         if not profile:
             self._store.create(pid)
         # 清掉上一轮未确认的候选（新一轮生成取代旧候选）
@@ -301,56 +328,60 @@ class ProfileService:
 
     # ── 用户确认：候选 → active（版本 +1，旧版归档）──
 
-    def confirm(self, profile_id: str = "local") -> dict | None:
+    def confirm(self, profile_id: str | None = None) -> dict | None:
         """确认画像候选使其生效注入。
 
         两种路径：
         - 无生效版（status=pending）：候选直接生效，版本 0→1；
         - 生效版在场（status=active/stale 且有候选）：旧版归档后换版，
           摘要取候选区 pending_summary（自动生成时不覆盖生效版摘要）。
+
+        v0.12.0：profile_id 缺省按激活人格解析（画像按人格隔离）。
         """
-        p = self._store.get(profile_id)
+        pid = self._pid(profile_id)
+        p = self._store.get(pid)
         if not p or p["status"] not in ("pending", "active", "stale"):
             return None
-        candidates = [i for i in self._store.list_items(profile_id)
+        candidates = [i for i in self._store.list_items(pid)
                       if i["status"] == "candidate"]
         if not candidates:
             return None
         old_version = int(p.get("version") or 0)
         # 生效版在场：先把旧 active 分项归档（至少保留上一版），再清除
         if old_version >= 1:
-            old_items = self._store.list_items(profile_id, status="active")
+            old_items = self._store.list_items(pid, status="active")
             if old_items:
                 self._store.archive_version(
-                    profile_id, old_version, p.get("summary", ""),
+                    pid, old_version, p.get("summary", ""),
                     [{"category": i["category"], "text": i["text"],
                       "source_memory_ids": i["source_memory_ids"]}
                      for i in old_items],
                     operator="user", reason="被新画像版本取代")
-            self._store.delete_by_status(profile_id, "active")
-        promoted = self._store.promote_candidates(profile_id)
+            self._store.delete_by_status(pid, "active")
+        promoted = self._store.promote_candidates(pid)
         if not promoted:
             return None
         new_version = old_version + 1
         # 候选区摘要优先（active 在场时生成只写 pending_summary）
         new_summary = (p.get("pending_summary") or p.get("summary") or "")
-        self._store.update(profile_id, status="active", version=new_version,
+        self._store.update(pid, status="active", version=new_version,
                            summary=new_summary[:MAX_SUMMARY],
                            pending_summary="",
                            confirmed_at=_now(), stale_at="")
         self._audit.add("profile.confirmed", object_type="user_profile",
-                        object_id=profile_id,
+                        object_id=pid,
                         detail={"version": new_version, "items": promoted})
         logger.info("用户画像已确认生效：v%d（%d 条）", new_version, promoted)
-        return self._store.get(profile_id)
+        return self._store.get(pid)
 
     # ── 用户编辑（pending/active/stale 均可；标记 edited_by_user）──
 
-    def update_profile(self, profile_id: str = "local",
+    def update_profile(self, profile_id: str | None = None,
                        summary: str | None = None,
                        item_edits: list[dict] | None = None,
                        remove_ids: list[str] | None = None) -> dict | None:
-        p = self._store.get(profile_id)
+        pid = self._pid(profile_id)
+        p = self._store.get(pid)
         if not p or p["status"] not in ("pending", "active", "stale"):
             return None
         if summary is not None:
@@ -359,15 +390,15 @@ class ProfileService:
                 return None
             # 候选在场时编辑候选区摘要（不覆盖生效版）；否则编辑生效摘要
             has_candidates = any(i["status"] == "candidate"
-                                 for i in self._store.list_items(profile_id))
+                                 for i in self._store.list_items(pid))
             if has_candidates and p["status"] != "pending":
-                self._store.update(profile_id, pending_summary=summary)
+                self._store.update(pid, pending_summary=summary)
             else:
-                self._store.update(profile_id, summary=summary)
+                self._store.update(pid, summary=summary)
         removed = 0
         for rid in (remove_ids or []):
             item = self._store.get_item(rid)
-            if (item and item["profile_id"] == profile_id
+            if (item and item["profile_id"] == pid
                     and self._store.delete_item(rid)):
                 removed += 1
         edited = 0
@@ -375,52 +406,60 @@ class ProfileService:
             iid = str(e.get("id") or "")
             text = str(e.get("text") or "").strip()
             item = self._store.get_item(iid)
-            if not item or item["profile_id"] != profile_id:
+            if not item or item["profile_id"] != pid:
                 continue
             if not text or len(text) > MAX_ITEM_TEXT:
                 continue
             if self._store.update_item(iid, text=text):
                 edited += 1
-        self._store.update(profile_id, edited_by_user=True)
+        self._store.update(pid, edited_by_user=True)
         self._audit.add("profile.updated", object_type="user_profile",
-                        object_id=profile_id,
+                        object_id=pid,
                         detail={"summary": summary is not None,
                                 "items_edited": edited,
                                 "items_removed": removed})
-        return self._store.get(profile_id)
+        return self._store.get(pid)
 
     # ── 关闭 / 删除 ──
 
-    def disable(self, profile_id: str = "local") -> dict | None:
+    def disable(self, profile_id: str | None = None) -> dict | None:
         """关闭画像：停止注入（状态 off），数据保留可重新生成/确认。"""
-        p = self._store.get(profile_id)
+        pid = self._pid(profile_id)
+        p = self._store.get(pid)
         if not p:
             return None
-        self._store.update(profile_id, status="off", disabled_at=_now())
+        self._store.update(pid, status="off", disabled_at=_now())
         self._audit.add("profile.disabled", object_type="user_profile",
-                        object_id=profile_id,
+                        object_id=pid,
                         detail={"version": p.get("version", 0)})
-        return self._store.get(profile_id)
+        return self._store.get(pid)
 
-    def delete(self, profile_id: str = "local") -> bool:
-        """删除画像：物理清空画像主行、分项与版本（不可恢复）。"""
-        p = self._store.get(profile_id)
+    def delete(self, profile_id: str | None = None) -> bool:
+        """删除画像：物理清空该人格的画像主行、分项与版本（不可恢复）。
+
+        v0.12.0：只删目标人格（wipe_profile）——绝不影响其他人格的
+        画像（原 wipe_all 全表误删即跨人格串数据的隐患）。
+        """
+        pid = self._pid(profile_id)
+        p = self._store.get(pid)
         if not p:
             return False
-        self._store.wipe_all()
+        self._store.wipe_profile(pid)
         self._audit.add("profile.deleted", object_type="user_profile",
-                        object_id=profile_id,
+                        object_id=pid,
                         detail={"version": p.get("version", 0)})
         logger.info("用户画像已删除（含版本历史）")
         return True
 
     # ── 注入（编排调用：只取 active 且未失效；≤ 600 字）──
 
-    def injection_text(self, profile_id: str = "local") -> str:
-        p = self._store.get(profile_id)
+    def injection_text(self, persona_id: str | None = None) -> str:
+        """目标人格的生效画像注入文本（v0.12.0：编排层传会话归属人格）。"""
+        pid = self._pid(persona_id)
+        p = self._store.get(pid)
         if not p or p["status"] != "active":
             return ""
-        items = self._store.list_items(profile_id, status="active")
+        items = self._store.list_items(pid, status="active")
         if not items:
             return ""
         lines = ["【用户画像】（由用户确认，仅用于校准沟通方式）"]
@@ -436,18 +475,22 @@ class ProfileService:
 
     # ── 来源记忆变化 → 自动失效（stale，停注入）──
 
-    def on_memory_changed(self) -> None:
-        """记忆变更钩子（容器接线）：active 画像的来源记忆被
+    def on_memory_changed(self, persona_id: str | None = None) -> None:
+        """记忆变更钩子（容器接线）：目标人格的 active 画像来源记忆被
         删除/禁用/改作用域/过期 → 立即标 stale 停注入，等用户重新生成。
-        用户手动添加的分项（无来源）不受影响。"""
+        用户手动添加的分项（无来源）不受影响。
+
+        v0.12.0：按人格检查——容器遍历人格目录逐个人格调用；别的人格
+        的记忆变化不会误标本画像 stale（来源校验只看本人格记忆）。"""
         try:
-            p = self._store.get()
+            pid = self._pid(persona_id)
+            p = self._store.get(pid)
             if not p or p["status"] != "active":
                 return
-            valid_ids = {m["id"] for m in self.collect_sources()}
+            valid_ids = {m["id"] for m in self.collect_sources(pid)}
             broken = any(
                 any(s not in valid_ids for s in i.get("source_memory_ids") or [])
-                for i in self._store.list_items(p["id"], status="active"))
+                for i in self._store.list_items(pid, status="active"))
             if broken:
                 self._store.update(p["id"], status="stale", stale_at=_now())
                 self._audit.add("profile.staled", object_type="user_profile",
@@ -459,10 +502,12 @@ class ProfileService:
 
     # ── 视图（GET /profile：画像 + 分项 + 来源追溯 + 可生成性）──
 
-    def view(self) -> dict:
-        p = self._store.get()
-        sources = self.collect_sources()
-        items = self._store.list_items() if p else []
+    def view(self, persona_id: str | None = None) -> dict:
+        """画像视图（v0.12.0：按人格——缺省激活人格，路由/前端无需传参）。"""
+        pid = self._pid(persona_id)
+        p = self._store.get(pid)
+        sources = self.collect_sources(pid)
+        items = self._store.list_items(pid) if p else []
         # 来源追溯：把 source_memory_ids 解析为记忆快照（含已删除/禁用状态）
         for it in items:
             snaps = []
@@ -476,7 +521,7 @@ class ProfileService:
                     snaps.append({"id": sid, "content": "",
                                   "status": "deleted"})
             it["sources"] = snaps
-        can_generate = (self._memory_on() and not self._minor_flag()
+        can_generate = (self._memory_on() and not self._minor_flag(pid)
                         and len(sources) >= MIN_SOURCES)
         block_reason = ""
         if not self._memory_on():

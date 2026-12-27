@@ -127,17 +127,22 @@ async def run(svc) -> bool:
         return False
     sid = session["id"]
 
-    # 组装系统提示词：当前激活人格 + 相关记忆（限本会话上下文）+ 摘要 + 指令
-    profile = svc.persona_service.get_or_create()
+    # 组装系统提示词：会话归属人格 + 相关记忆（限本会话上下文）+ 摘要 +
+    # 指令（v0.12.0：与编排器同一锚点规则——检索/编译/亲密度都按会话
+    # 人格， proactive 消息不跨人格串数据）
+    pid = str(session.get("persona_id") or "") or svc.personas.get_active_id()
+    profile = svc.persona_service.get_or_create(pid)
     injected: list[dict] = []
     try:
         injected = await svc.memory_service.search_hybrid(
-            "用户的近况、最近的事情、心情", session_id=sid, explain=False)
+            "用户的近况、最近的事情、心情", session_id=sid, explain=False,
+            persona_id=pid)
     except Exception:
         logger.warning("主动关心记忆检索失败（仅用人格与摘要）")
     summary = svc.sessions.get_summary(sid) or ""
     system_prompt = svc.persona_service.compile_system_prompt(
-        profile["persona"], memories=injected, session_summary=summary)
+        profile["persona"], memories=injected, session_summary=summary,
+        intimacy_row=svc.intimacies.latest(pid))
     system_prompt += "\n\n" + prompts.PROACTIVE_INSTRUCTION
 
     try:
