@@ -889,6 +889,27 @@ def test_extract_attachments_reads_patched_fields(monkeypatch):
     assert atts[0]["voice_wav_url"] == "https://cdn.qq.com/w.wav"  # 补 https
 
 
+async def test_media_notes_no_disk_persistence(tmp_path, monkeypatch):
+    """隐私回归：QQ 图片/语音处理不得把附件写盘——下载与理解/识别
+    全程内存字节流，处理完即丢弃，数据目录不应出现任何新文件。"""
+    s = _svc(tmp_path, "np1")
+    try:
+        monkeypatch.setattr(s, "get_llm", lambda: object())
+        _fake_vision(monkeypatch, desc="一只猫")
+        _patch_local_asr(monkeypatch)
+        r = qq_bot.QQBotRunner(s)
+        before = {p.relative_to(tmp_path) for p in tmp_path.rglob("*")}
+        notes = await r._media_notes(
+            [_att("image/png"),
+             _att("voice", voice_wav_url="https://cdn.qq.com/v.wav")])
+        after = {p.relative_to(tmp_path) for p in tmp_path.rglob("*")}
+        assert len(notes) == 2  # 两条都走了成功路径
+        assert "本地转写" in notes[1]
+        assert after == before, f"处理附件时产生了落盘文件：{after - before}"
+    finally:
+        s.close()
+
+
 # ── v0.11.0：主动推送目标存储与 QQBotRunner.push_message ──
 
 def test_push_targets_roundtrip(tmp_path):

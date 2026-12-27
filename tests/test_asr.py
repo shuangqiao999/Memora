@@ -379,6 +379,17 @@ def test_asr_route_disabled(client, monkeypatch):
     assert called == []
 
 
+def test_asr_route_no_disk_persistence(client, monkeypatch, tmp_path):
+    """隐私回归：/asr 处理不得把音频写盘——录音全程内存处理，
+    处理完即随字节对象丢弃，数据目录不应出现任何新文件。"""
+    monkeypatch.setattr(asr, "transcribe_wav", lambda _d: (True, "好"))
+    before = {p.relative_to(tmp_path) for p in tmp_path.rglob("*")}
+    r = client.post("/api/v1/asr", content=make_wav())
+    assert r.status_code == 200
+    after = {p.relative_to(tmp_path) for p in tmp_path.rglob("*")}
+    assert after == before, f"处理音频时产生了落盘文件：{after - before}"
+
+
 def test_settings_asr_enabled_roundtrip(client):
     d = client.get("/api/v1/settings").json()["settings"]
     assert d["asr_enabled"] is True
