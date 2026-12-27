@@ -3,6 +3,20 @@ import { api } from "../api";
 import type { EmbeddingConfig, LLMConfig, ProviderDef, QQConfig } from "../types";
 import { Badge, SectionTitle } from "../components";
 
+const RELEASES_URL =
+  "https://github.com/shuangqiao999/Memora/releases/latest";
+
+/** 语义化版本比较：a > b 返回正数（忽略 v 前缀，缺位按 0）。 */
+function cmpVersion(a: string, b: string): number {
+  const pa = a.replace(/^v/, "").split(".").map((x) => parseInt(x, 10) || 0);
+  const pb = b.replace(/^v/, "").split(".").map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
 interface Props {
   showToast: (kind: "ok" | "err", text: string) => void;
 }
@@ -218,6 +232,49 @@ export default function SettingsPage({ showToast }: Props) {
       showToast("err", (e as Error).message);
     } finally {
       setQqSaving(false);
+    }
+  };
+
+  // ── 检查更新（v0.8.0，成熟度审查 P2.8）──
+  // 直连 GitHub Releases API（允许 CORS）对比本地版本；不引入额外
+  // Tauri 插件，发现新版本时展示下载地址文本 + 一键复制。
+  const [appVersion, setAppVersion] = useState("");
+  const [updateState, setUpdateState] = useState<
+    "idle" | "checking" | "latest" | "update" | "error">("idle");
+  const [latestTag, setLatestTag] = useState("");
+  const [updateErr, setUpdateErr] = useState("");
+  const [urlCopied, setUrlCopied] = useState(false);
+
+  useEffect(() => {
+    api.getHealth().then((h) => setAppVersion(h.version)).catch(() => {});
+  }, []);
+
+  const doCheckUpdate = async () => {
+    setUpdateState("checking");
+    setUpdateErr("");
+    try {
+      const res = await fetch(
+        "https://api.github.com/repos/shuangqiao999/Memora/releases/latest",
+        { headers: { Accept: "application/vnd.github+json" } });
+      if (!res.ok) throw new Error(`GitHub 返回 HTTP ${res.status}`);
+      const data = await res.json() as { tag_name?: string };
+      const tag = String(data.tag_name || "");
+      if (!tag) throw new Error("未返回版本信息");
+      setLatestTag(tag);
+      setUpdateState(cmpVersion(tag, appVersion) > 0 ? "update" : "latest");
+    } catch (e) {
+      setUpdateErr((e as Error).message);
+      setUpdateState("error");
+    }
+  };
+
+  const copyReleaseUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(RELEASES_URL);
+      setUrlCopied(true);
+      window.setTimeout(() => setUrlCopied(false), 2000);
+    } catch {
+      showToast("err", "复制失败，请手动选中下方链接复制");
     }
   };
 
@@ -574,6 +631,62 @@ export default function SettingsPage({ showToast }: Props) {
               <p>· 使用方式：把机器人拉进 QQ 群后 <span className="text-slate-400">@机器人 + 内容</span>，或直接私聊机器人。每个群/每位用户对应一个独立会话，长期记忆照常积累。</p>
               <p>· 注意：机器人需能访问公网（WebSocket 长连接）；Memora 未运行时 QQ 机器人同步离线。群内回复为被动回复，受平台频控约束。</p>
             </div>
+          </div>
+        </div>
+
+        {/* 关于与更新检查（v0.8.0） */}
+        <div className="card">
+          <SectionTitle
+            title="关于与更新"
+            desc="检查 GitHub Releases 上的最新版本并对比本地版本。"
+            right={<Badge color="slate">v{appVersion || "…"}</Badge>}
+          />
+          <div className="space-y-3">
+            <div className="flex items-center gap-2">
+              <button
+                className="btn-ghost"
+                onClick={doCheckUpdate}
+                disabled={updateState === "checking"}
+              >
+                {updateState === "checking" ? "检查中…" : "检查更新"}
+              </button>
+              <span className="text-[11px] text-slate-500">
+                需要联网访问 github.com；不会上传任何本地数据。
+              </span>
+            </div>
+
+            {updateState === "latest" && (
+              <div className="text-xs rounded-lg px-3 py-2 border bg-emerald-950/40 border-emerald-900 text-emerald-300">
+                ✓ 已是最新版本{latestTag ? `（${latestTag}）` : ""}。
+              </div>
+            )}
+
+            {updateState === "update" && (
+              <div className="text-xs rounded-lg px-3 py-2 border bg-amber-950/40 border-amber-900 text-amber-200 space-y-2">
+                <div>
+                  发现新版本 <span className="font-medium">{latestTag}</span>
+                  （当前 v{appVersion}）。请前往发布页下载安装包覆盖安装：
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 text-[11px] text-amber-100/90 bg-slate-900/50 rounded px-2 py-1.5 break-all select-all">
+                    {RELEASES_URL}
+                  </code>
+                  <button className="btn-ghost shrink-0" onClick={copyReleaseUrl}>
+                    {urlCopied ? "已复制" : "复制链接"}
+                  </button>
+                </div>
+                <div className="text-[11px] text-amber-200/70">
+                  升级不会丢失数据（数据库与加密密钥保留在 %LOCALAPPDATA%\Memora）；
+                  建议升级前在「隐私 → 数据备份」导出一次 JSON。
+                </div>
+              </div>
+            )}
+
+            {updateState === "error" && (
+              <div className="text-xs rounded-lg px-3 py-2 border bg-rose-950/40 border-rose-900 text-rose-300">
+                ✗ 检查失败：{updateErr}。请确认网络可访问 github.com 后重试。
+              </div>
+            )}
           </div>
         </div>
 

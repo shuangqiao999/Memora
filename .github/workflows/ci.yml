@@ -49,3 +49,14 @@ jobs:
 
       - name: tsc + vite 构建
         run: npm run build
+
+  # ── 代码签名占位（v0.8.0 预留，默认跳过）──
+  # 当前发布产物未签名（证书需付费，见 docs/RELEASE.md 第二节）。
+  # 拿到证书后：配置仓库 Secrets，把 if: false 改为真实条件，
+  # 填入 signtool / Azure Trusted Signing 命令对安装包与 exe 签名。
+  sign:
+    name: 代码签名（占位，未启用）
+    runs-on: windows-latest
+    if: false
+    steps:
+      - run: echo "签名集成见 docs/RELEASE.md；配置 Secrets 后启用本 job"
