@@ -1,6 +1,7 @@
 """Memora 启动入口（打包后可用 `memora` 命令；PyInstaller 冻结后直接运行 exe）。"""
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 import time
@@ -43,11 +44,9 @@ def main() -> None:
         if not desktop_mode:
             import ctypes
 
-            try:
+            with contextlib.suppress(Exception):
                 ctypes.windll.kernel32.SetConsoleTitleW(
                     "Memora 本地服务（关闭此窗口即可退出）")
-            except Exception:
-                pass
             print("=" * 52)
             print("  Memora 正在启动：http://127.0.0.1:"
                   f"{config.port}  （浏览器将自动打开）")

@@ -12,11 +12,13 @@ import logging
 import math
 import re
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any, Callable
+from typing import Any
 
 from ..config import config
-from ..core import prompts, rules as core_rules
+from ..core import prompts
+from ..core import rules as core_rules
 from ..core.llm_client import LLMClient, LLMError
 from ..storage.memory_store import MEMORY_TYPES, MemoryStore
 
@@ -453,10 +455,7 @@ class MemoryService:
         """记忆在当前会话上下文中是否可见（_injectable + 作用域过滤）。"""
         if not cls._injectable(m):
             return False
-        if m and m.get("scope") == "session" \
-                and m.get("session_id") != session_id:
-            return False
-        return True
+        return not (m and m.get("scope") == "session" and m.get("session_id") != session_id)
 
     @staticmethod
     def _relevance(query: str, memory: dict) -> float:

@@ -68,7 +68,7 @@ class LLMSettings:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict) -> "LLMSettings":
+    def from_dict(cls, data: dict) -> LLMSettings:
         return cls(
             provider=str(data.get("provider", "")),
             base_url=str(data.get("base_url", "")),
@@ -153,7 +153,7 @@ class EmbeddingSettings:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data) -> "EmbeddingSettings":
+    def from_dict(cls, data) -> EmbeddingSettings:
         data = data if isinstance(data, dict) else {}
         try:
             dim = int(data.get("dim") or 0)

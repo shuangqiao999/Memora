@@ -6,8 +6,8 @@ from fastapi.testclient import TestClient
 
 from memora.api import create_app
 from memora.services.container import Services
-from memora.storage.graph_store import RelationStore
 from memora.storage.db import Database
+from memora.storage.graph_store import RelationStore
 
 A = "用户喜欢喝咖啡"
 B = "用户常去那家咖啡馆"
@@ -257,7 +257,7 @@ def test_api_graph_self_heals_empty_index(tmp_path):
         assert r.json()["meta"]["note"] == ""
         assert not s.jobs.has_pending("embed_backfill")
         # 配置 Embedding → 自动入队回填并给出提示
-        s.get_embeddings = lambda: FakeEmbedder()  # noqa: 测试替身
+        s.get_embeddings = lambda: FakeEmbedder()  # 测试替身：避免真实 embedding 调用
         r = c.get("/api/v1/graph")
         data = r.json()
         assert "补齐" in data["meta"]["note"]
@@ -284,7 +284,7 @@ def test_api_rebuild_relations_enqueues(client):
     # 配置一个假 LLM 使 llm_configured 为真
     s.settings.set("graph_llm_edges", True)
     s._llm_override = FakeLLM([])
-    s.get_llm = lambda: s._llm_override  # noqa: 测试替换
+    s.get_llm = lambda: s._llm_override  # 测试替换：桩 LLM
     r = c.post("/api/v1/graph/rebuild-relations")
     assert r.status_code == 200
     body = r.json()

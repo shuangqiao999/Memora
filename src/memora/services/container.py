@@ -10,7 +10,10 @@ from ..core import crypto
 from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient
 from ..core.providers import (
-    load_embedding_settings, load_llm_settings, resolve, resolve_embeddings,
+    load_embedding_settings,
+    load_llm_settings,
+    resolve,
+    resolve_embeddings,
 )
 from ..storage.audit_store import AuditStore
 from ..storage.db import Database

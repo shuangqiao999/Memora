@@ -886,5 +886,5 @@ async def list_remote_models(req: ModelListRequest, request: Request):
     try:
         models = await fetch_model_list(base, key)
     except LLMError as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(400, str(e)) from e
     return {"ok": True, "models": models}

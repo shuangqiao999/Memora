@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 
@@ -71,10 +72,8 @@ class VectorStore:
     def set_error(self, msg: str) -> None:
         if not self.available:
             return
-        try:
+        with contextlib.suppress(Exception):
             self._meta_set("error", str(msg)[:200])
-        except Exception:
-            pass
 
     def clear_error(self) -> None:
         self.set_error("")

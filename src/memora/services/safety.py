@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -152,7 +151,7 @@ class SafetyService:
                     [{"role": "user", "content": prompt}],
                     temperature=0.0, max_tokens=120),
                 timeout=config.safety_llm_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("语义安检超时（%.0fs），本轮回退关键词结果",
                            config.safety_llm_timeout)
             return None

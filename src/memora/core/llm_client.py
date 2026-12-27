@@ -7,7 +7,8 @@ import json
 import logging
 import random
 import re
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 
@@ -250,34 +251,35 @@ class LLMClient:
             "stream": True,
         }
         url = f"{self.base_url}/chat/completions"
-        async with _ensure_sem():
-            async with httpx.AsyncClient(timeout=self._timeout(streaming=True)) as client:
-                async with client.stream(
-                    "POST", url, json=payload, headers=self._headers(),
-                ) as resp:
-                    if resp.status_code != 200:
-                        body = (await resp.aread())[:300].decode("utf-8", "replace")
-                        raise LLMError(
-                            f"模型服务返回 HTTP {resp.status_code}：{body}",
-                            status=resp.status_code, body=body)
-                    async for line in resp.aiter_lines():
-                        line = line.strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[len("data:"):].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                        except Exception:
-                            continue
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        piece = delta.get("content")
-                        if piece:
-                            yield str(piece)
+        async with (
+            _ensure_sem(),
+            httpx.AsyncClient(timeout=self._timeout(streaming=True)) as client,
+            client.stream("POST", url, json=payload,
+                          headers=self._headers()) as resp,
+        ):
+            if resp.status_code != 200:
+                body = (await resp.aread())[:300].decode("utf-8", "replace")
+                raise LLMError(
+                    f"模型服务返回 HTTP {resp.status_code}：{body}",
+                    status=resp.status_code, body=body)
+            async for line in resp.aiter_lines():
+                line = line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[len("data:"):].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except Exception:
+                    continue
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content")
+                if piece:
+                    yield str(piece)
 
     async def chat_json(
         self,

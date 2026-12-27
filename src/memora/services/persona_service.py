@@ -10,15 +10,19 @@ from __future__ import annotations
 import copy
 import logging
 import uuid
+from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any
 
 from ..config import config
 from ..core import prompts
 from ..core.llm_client import LLMClient, LLMError
 from ..storage.persona_store import (
-    PERSONA_SECTIONS, PersonaStore, apply_patch, compute_diff,
-    get_by_path, set_by_path,
+    PERSONA_SECTIONS,
+    PersonaStore,
+    apply_patch,
+    compute_diff,
+    get_by_path,
 )
 from .intimacy_service import level_for
 
@@ -138,16 +142,13 @@ class PersonaService:
 
         # 1. 安全策略与危机策略（最高优先级）
         parts.append(prompts.SAFETY_HEADER.format(ai_name=ai_name))
-        if sf.get("minor_flag") or (safety and safety.is_minor):
-            if self._safety:
-                parts.append(self._safety.minor_guard_prompt())
+        if (sf.get("minor_flag") or (safety and safety.is_minor)) and self._safety:
+            parts.append(self._safety.minor_guard_prompt())
         if (sf.get("dependency_risk") in ("medium", "high")
-                or (safety and safety.is_dependency)):
-            if self._safety:
-                parts.append(self._safety.dependency_guard_prompt())
-        if safety and safety.is_crisis and safety.level != "crisis_high":
-            if self._safety:
-                parts.append(self._safety.crisis_guard_prompt())
+                or (safety and safety.is_dependency)) and self._safety:
+            parts.append(self._safety.dependency_guard_prompt())
+        if safety and safety.is_crisis and safety.level != "crisis_high" and self._safety:
+            parts.append(self._safety.crisis_guard_prompt())
 
         # 2. 用户当前情境（会话摘要 + 情绪基线）
         situ = ["【当前情境】"]

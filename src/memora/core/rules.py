@@ -57,7 +57,8 @@ _SENSITIVE_KEYWORDS = {
 
 
 def _clean(text: str) -> str:
-    return text.strip(" ，。、！？!.,;；:：~~ ")
+    # B005：此处语义正是「去掉字符串两端任意标点字符」，多字符 strip 即正确用法
+    return text.strip(" ，。、！？!.,;；:：~~ ")  # noqa: B005
 
 
 def extract_rules(text: str) -> list[dict]:

@@ -1,11 +1,9 @@
 """会话存储 — sessions / messages CRUD，消息内容字段级加密（设计书 §5.2）。"""
 from __future__ import annotations
 
-import json
 import sqlite3
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
 
 from ..core import crypto
 

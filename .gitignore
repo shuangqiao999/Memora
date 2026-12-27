@@ -19,3 +19,9 @@ dist-package/
 installer-output/
 packaging/memora.ico
 .env
+.coverage
+htmlcov
+.venv/
+requirements.lock
+requirements-dev.lock
+

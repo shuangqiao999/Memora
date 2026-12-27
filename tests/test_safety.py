@@ -5,7 +5,9 @@ import asyncio
 
 from memora.config import config
 from memora.services.safety import (
-    SafetyResult, SafetyService, merge_escalation,
+    SafetyResult,
+    SafetyService,
+    merge_escalation,
 )
 
 svc = SafetyService()

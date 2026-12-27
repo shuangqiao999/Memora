@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -52,7 +53,7 @@ class QQBotSettings:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data) -> "QQBotSettings":
+    def from_dict(cls, data) -> QQBotSettings:
         data = data if isinstance(data, dict) else {}
         return cls(
             app_id=str(data.get("app_id", "")),
@@ -74,13 +75,13 @@ def save_qq_settings(data_dir: str | Path, s: QQBotSettings) -> None:
 
 def session_id_for_group(group_openid: str) -> str:
     """群聊会话 ID：同一群确定性映射到同一会话。"""
-    digest = hashlib.sha1(f"group:{group_openid}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha1(f"group:{group_openid}".encode()).hexdigest()
     return "qqg_" + digest[:16]
 
 
 def session_id_for_user(user_openid: str) -> str:
     """私聊会话 ID：同一用户确定性映射到同一会话。"""
-    digest = hashlib.sha1(f"user:{user_openid}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha1(f"user:{user_openid}".encode()).hexdigest()
     return "qqc_" + digest[:16]
 
 
@@ -125,7 +126,7 @@ async def verify_credentials(app_id: str, app_secret: str) -> tuple[bool, str]:
     return False, f"QQ 开放平台返回异常：{json.dumps(data, ensure_ascii=False)[:150]}"
 
 
-def _make_client(runner: "QQBotRunner"):
+def _make_client(runner: QQBotRunner):
     """构造 botpy Client 子类实例（延迟导入 botpy；依赖缺失抛 ImportError）。"""
     import botpy
 
@@ -158,14 +159,10 @@ def _close_loop_quietly(loop: asyncio.AbstractEventLoop) -> None:
             await asyncio.gather(*pending, return_exceptions=True)
         await loop.shutdown_asyncgens()
 
-    try:
+    with contextlib.suppress(Exception):
         loop.run_until_complete(_cleanup())
-    except Exception:  # noqa: BLE001
-        pass
-    try:
+    with contextlib.suppress(Exception):
         loop.close()
-    except Exception:  # noqa: BLE001
-        pass
 
 
 class QQBotRunner:
@@ -249,21 +246,17 @@ class QQBotRunner:
         # 优雅关闭：等 close() 在 bot 循环上执行完（关 REST 会话、置 _closed）
         loop = getattr(client, "loop", None)
         if loop is not None and not client.is_closed():
-            try:
+            with contextlib.suppress(Exception):
                 asyncio.run_coroutine_threadsafe(
                     client.close(), loop).result(timeout=2)
-            except Exception:  # noqa: BLE001
-                pass
         if thread is not None and thread.is_alive():
             # botpy 的 WebSocket 断线重连会让 multi_run 一直不返回，
             # close() 未必能结束线程；兜底直接停掉 bot 循环
             #（守护线程 + 进程退出是最终兜底）。
             loop = getattr(client, "loop", None) or loop
             if loop is not None:
-                try:
+                with contextlib.suppress(RuntimeError):
                     loop.call_soon_threadsafe(loop.stop)
-                except RuntimeError:
-                    pass
             thread.join(timeout)
             if thread.is_alive():
                 logger.warning("QQ 机器人线程 %.1f 秒内未退出（守护线程，"
@@ -356,7 +349,7 @@ class QQBotRunner:
                 reply = await asyncio.wait_for(
                     self._generate_reply(session_id, content, title),
                     timeout=_REPLY_TIMEOUT)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning("QQ 机器人回复生成超时（会话 %s）", session_id)
                 reply = "这条回复想太久了，先撤了——再给我一次机会试试？"
             except Exception:  # noqa: BLE001

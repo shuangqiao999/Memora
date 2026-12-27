@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable
+from collections.abc import Callable
 
 from ..config import config
-from ..core import prompts, rules as core_rules
+from ..core import prompts
+from ..core import rules as core_rules
 from ..core.llm_client import LLMClient, LLMError
 from ..storage.session_store import SessionStore
 

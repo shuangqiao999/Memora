@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 
 from ..config import config
@@ -32,10 +33,8 @@ async def worker_loop(svc, stop_event: asyncio.Event) -> None:
         except Exception:
             logger.exception("任务领取失败")
         if job is None:
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=_POLL_INTERVAL)
-            except asyncio.TimeoutError:
-                pass
             continue
         try:
             await _dispatch(svc, job)

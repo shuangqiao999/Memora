@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from collections.abc import Callable
 
 from ..config import config
 from ..core import prompts
@@ -202,7 +202,7 @@ class GraphService:
             result["skipped"] = "empty"
             return result
 
-        all_active = [m for m in self._memories.active_confirmed()]
+        all_active = list(self._memories.active_confirmed())
         by_id = {m["id"]: m for m in all_active}
         pool = [m for m in all_active
                 if m["id"] not in set(ids)][:config.graph_relation_candidates]
@@ -239,9 +239,8 @@ class GraphService:
                     continue
                 tid = str(it.get("target_id", "")).strip()
                 rel = str(it.get("relation", "")).strip()[:12]
-                if tid in pool_ids and tid != mid:
-                    if self._relations.upsert(mid, tid, rel):
-                        extracted += 1
+                if tid in pool_ids and tid != mid and self._relations.upsert(mid, tid, rel):
+                    extracted += 1
         result["extracted"] = extracted
         if extracted:
             logger.info("图谱关系抽取：新增 %d 条关系边", extracted)

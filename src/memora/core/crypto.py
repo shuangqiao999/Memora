@@ -7,6 +7,7 @@ SQLCipher/KMS；密钥存 data/secret.key，后续可整体迁移）。
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -40,10 +41,8 @@ def _get_key() -> bytes | None:
             _key = AESGCM.generate_key(bit_length=256)
             _key_path.parent.mkdir(parents=True, exist_ok=True)
             _key_path.write_text(_key.hex(), encoding="ascii")
-            try:
+            with contextlib.suppress(OSError):
                 os.chmod(_key_path, 0o600)
-            except OSError:
-                pass
         if len(_key) != 32:
             raise ValueError("密钥长度异常")
         return _key

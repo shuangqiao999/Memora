@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -42,10 +42,8 @@ def create_app(services: Services | None = None) -> FastAPI:
         yield
         stop.set()
         task.cancel()
-        try:
+        with suppress(asyncio.CancelledError, Exception):
             await task
-        except (asyncio.CancelledError, Exception):
-            pass
         qq_runner.stop()  # 先停机器人线程，再关数据库
         svc.close()
 

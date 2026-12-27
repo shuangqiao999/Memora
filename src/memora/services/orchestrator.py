@@ -10,14 +10,13 @@
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import uuid
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
 
 from ..config import config
 from ..core.llm_client import LLMError
-from .safety import SafetyResult, SafetyService, merge_escalation
+from .safety import SafetyResult, merge_escalation
 
 logger = logging.getLogger(__name__)
 
@@ -250,10 +249,10 @@ class Orchestrator:
             # 亲密度自动评估：LLM 按最近聊天内容打分（与消息条数无关）；
             # 同类型任务排队/执行中则跳过（去重）；无痕会话与不记忆模式
             # 不留关系痕迹，同样跳过。
-            if svc.settings.get("memory_enabled", True) and not memory_off:
-                if not svc.jobs.has_pending("intimacy_eval"):
-                    svc.jobs.enqueue("intimacy_eval",
-                                     {"session_id": session_id})
+            if svc.settings.get("memory_enabled", True) and not memory_off \
+                    and not svc.jobs.has_pending("intimacy_eval"):
+                svc.jobs.enqueue("intimacy_eval",
+                                 {"session_id": session_id})
         except Exception:
             logger.exception("异步任务入队失败")
 

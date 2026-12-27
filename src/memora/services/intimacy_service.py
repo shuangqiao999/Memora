@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable
+from collections.abc import Callable
 
 from ..core import prompts
 from ..core.llm_client import LLMClient
