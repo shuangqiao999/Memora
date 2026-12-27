@@ -5,20 +5,36 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.8.0] - 2026-12-27
 
 ### 新增
-- GitHub Actions CI（pytest + ruff + 版本同步检查 + 前端构建）
-- `uv.lock` 跨平台依赖锁定（可复现构建/打包）
-- `scripts/bump_version.py` / `scripts/check_version_sync.py` 版本管理脚本
-- 后台任务表定期清理（jobs 无界增长治理）
-- 加密状态可视化（加密不可用时前端明确警示，不再静默降级）
-- 一键备份引导（设置页）
-- LLM 客户端重试/解析路径单元测试
-- 本地 API token 鉴权（桌面/冻结模式强制，开发模式豁免）
-- 检查更新（对比 GitHub Releases 最新版本）
-- 前端代码分割（图谱页懒加载，主包体积大幅下降）
-- mypy 类型检查接入核心模块
+- GitHub Actions CI：后端（uv 锁文件安装 + ruff 零容忍 + mypy + pytest + 版本同步检查）
+  与前端（npm ci + tsc + vite build）双门禁，仓库首页 CI badge
+- `uv.lock` 跨平台依赖锁定（`uv sync --extra dev --frozen` 可复现安装）
+- 版本管理脚本 `scripts/bump_version.py` / `scripts/check_version_sync.py`（6 处文件一次改齐/校验）
+- 后台任务表定期清理（done > 30 天 / dead > 90 天，worker 每日执行，治理无界增长）
+- 加密状态可视化：`GET /health` 携带加密状态，密钥不可用时窗口顶部红色警示横幅（不再静默明文降级）
+- 「隐私」页「数据备份」引导卡片（不做静默云备份，引导定期导出 JSON）
+- 本地 API token 鉴权：桌面/冻结模式强制 `X-Memora-Token` 头（启动随机生成、不落盘），
+  防止本机其他程序越权读写；health/接口文档与开发模式豁免
+- 「设置」页「关于与更新」：对比 GitHub Releases 最新版本，发现新版本显示下载地址（一键复制）
+- 前端代码分割：图谱页懒加载，首屏主包 1905KB → 315KB（gzip 97KB，降幅 83%）
+- mypy 类型检查接入核心模块（storage / crypto / llm_client 严格模式，CI 门禁）
+- `docs/RELEASE.md` 发布流程与代码签名集成文档（CI `sign` 占位 job 预留）
+
+### 变更
+- 前端依赖大版本升级：React 18 → 19、TypeScript 5.6 → 7.1、Vite 6 → 8.4、
+  Tailwind 3.4 → 4.3（postcss 改用 @tailwindcss/postcss，移除 autoprefixer 与 tailwind.config.js；
+  全量类名审计确认迁移无遗漏）
+- ruff lint 55 项告警清零，纳入 CI 零容忍门禁
+
+### 修复
+- `ProfileStore.create()` 返回值类型错误：update 成功路径原短路返回 True 而非 dict
+  （mypy 严格模式捕获；唯一调用方不读返回值，行为不变且更正确）
+
+### 测试
+- pytest 共 279 项：本版新增 llm_client 单元测试 28 项（httpx.MockTransport，
+  模块覆盖率 37% → 94%）与本地 API token 鉴权测试 11 项；总覆盖率 81% → 85%
 
 ## [0.7.1] - 2026-12-27
 
