@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    name: 后端（lint + 测试 + 版本同步）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: 按锁文件安装依赖（可复现）
+        run: uv sync --extra dev --frozen
+
+      - name: ruff 检查（零容忍门禁）
+        run: uv run ruff check src tests scripts
+
+      - name: pytest（全离线，234+ 项）
+        run: uv run pytest tests -q
+
+      - name: 版本号一致性检查（6 处文件）
+        run: uv run python scripts/check_version_sync.py
+
+  frontend:
+    name: 前端（类型检查 + 构建）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/memora
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/memora/package-lock.json
+
+      - name: npm ci（锁文件安装）
+        run: npm ci
+
+      - name: tsc + vite 构建
+        run: npm run build
