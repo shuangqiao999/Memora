@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { EmbeddingConfig, LLMConfig, ProviderDef, QQConfig } from "../types";
+import type { EmbeddingConfig, LLMConfig, PrivacySettings, ProviderDef, QQConfig, TTSVoice } from "../types";
 import { Badge, SectionTitle } from "../components";
 
 const RELEASES_URL =
@@ -19,9 +19,11 @@ function cmpVersion(a: string, b: string): number {
 
 interface Props {
   showToast: (kind: "ok" | "err", text: string) => void;
+  // v0.9.0：陪伴与语音设置改动后同步刷新全局设置（聊天页朗读音色等依赖它）
+  onSettingsChange: () => void;
 }
 
-export default function SettingsPage({ showToast }: Props) {
+export default function SettingsPage({ showToast, onSettingsChange }: Props) {
   const [providers, setProviders] = useState<ProviderDef[]>([]);
   const [cfg, setCfg] = useState<Omit<LLMConfig, "configured">>({
     provider: "", base_url: "", api_key: "", model: "",
@@ -51,6 +53,60 @@ export default function SettingsPage({ showToast }: Props) {
   const [qqTesting, setQqTesting] = useState(false);
   const [qqTestResult, setQqTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [qqSaving, setQqSaving] = useState(false);
+
+  // 陪伴与语音（v0.9.0）：主动关心 + 系统本地语音朗读
+  const [proactiveEnabled, setProactiveEnabled] = useState(false);
+  const [proactiveHours, setProactiveHours] = useState(6);
+  const [voices, setVoices] = useState<TTSVoice[]>([]);
+  const [ttsSupported, setTtsSupported] = useState(false);
+  const [ttsVoice, setTtsVoice] = useState("");
+  const [ttsTesting, setTtsTesting] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      // 陪伴与语音设置独立加载：失败不影响模型配置主流程
+      try {
+        const s = await api.getSettings();
+        setProactiveEnabled(!!s.proactive_enabled);
+        setProactiveHours(Number(s.proactive_interval_hours) || 6);
+        setTtsVoice(s.tts_voice || "");
+      } catch {
+        /* ignore */
+      }
+      try {
+        const v = await api.listTTSVoices();
+        setVoices(v.voices || []);
+        setTtsSupported(!!v.supported);
+      } catch {
+        /* ignore */
+      }
+    })();
+  }, []);
+
+  // 主动关心开关 / 间隔：改动即保存（本机设置，立即生效）
+  const patchProactive = async (patch: Partial<PrivacySettings>, okMsg: string) => {
+    try {
+      await api.patchSettings(patch);
+      showToast("ok", okMsg);
+      onSettingsChange();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const testSpeak = async () => {
+    setTtsTesting(true);
+    try {
+      const r = await api.speakTTS(
+        "你好，我是 Memora，这是系统本地的语音合成示例。", ttsVoice,
+      );
+      if (!r.ok) showToast("err", r.message);
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setTtsTesting(false);
+    }
+  };
 
   useEffect(() => {
     (async () => {
@@ -630,6 +686,112 @@ export default function SettingsPage({ showToast }: Props) {
               <p>· 获取凭据：<span className="text-slate-400">q.qq.com/bot</span> → 创建应用并开启机器人 → 「应用配置」里复制 App ID / App Secret；开发设置中需勾选「群聊并接收 @ 消息」「C2C 并接收私信消息」两个意图。</p>
               <p>· 使用方式：把机器人拉进 QQ 群后 <span className="text-slate-400">@机器人 + 内容</span>，或直接私聊机器人。每个群/每位用户对应一个独立会话，长期记忆照常积累。</p>
               <p>· 注意：机器人需能访问公网（WebSocket 长连接）；Memora 未运行时 QQ 机器人同步离线。群内回复为被动回复，受平台频控约束。</p>
+            </div>
+          </div>
+        </div>
+
+        {/* 陪伴与语音（v0.9.0）：主动关心 + 系统本地语音朗读 */}
+        <div className="card">
+          <SectionTitle
+            title="陪伴与语音"
+            desc="让 Memora 更主动一点，也更能「说」出来。两项都完全在本机运行，不依赖联网。"
+          />
+          <div className="space-y-4">
+            {/* 主动关心 */}
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="accent-amber-500"
+                  checked={proactiveEnabled}
+                  onChange={(e) => {
+                    setProactiveEnabled(e.target.checked);
+                    patchProactive(
+                      { proactive_enabled: e.target.checked },
+                      e.target.checked ? "已开启主动关心" : "已关闭主动关心",
+                    );
+                  }}
+                />
+                主动关心
+              </label>
+              <div className="text-[11px] text-slate-500 leading-relaxed pl-6">
+                开启后，如果你很久没聊天，AI 会在「主动关心」会话里主动问候你一句
+                （需要已配置模型服务；无痕会话与不记忆模式下不会触发）。
+              </div>
+              {proactiveEnabled && (
+                <div className="pl-6 flex items-center gap-2">
+                  <span className="text-xs text-slate-400">间隔</span>
+                  <select
+                    className="input !w-auto !py-1 text-xs"
+                    value={proactiveHours}
+                    onChange={(e) => {
+                      const h = Number(e.target.value);
+                      setProactiveHours(h);
+                      patchProactive(
+                        { proactive_interval_hours: h },
+                        `主动关心间隔已设为 ${h} 小时`,
+                      );
+                    }}
+                  >
+                    {[2, 4, 6, 12, 24, 48].map((h) => (
+                      <option key={h} value={h}>每 {h} 小时</option>
+                    ))}
+                  </select>
+                  <span className="text-[11px] text-slate-600">
+                    距上次聊天超过该时长且没有待办时，才会主动问候
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* 语音朗读音色 */}
+            <div className="space-y-2 border-t border-slate-800 pt-3">
+              <div className="flex items-center gap-2">
+                <span className="text-sm text-slate-300">语音朗读音色</span>
+                {ttsSupported ? (
+                  <Badge color="emerald">系统语音可用</Badge>
+                ) : (
+                  <Badge color="slate">未检测到系统语音</Badge>
+                )}
+              </div>
+              {ttsSupported ? (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <select
+                    className="input !w-auto !py-1 text-xs flex-1 min-w-40"
+                    value={ttsVoice}
+                    onChange={(e) => {
+                      setTtsVoice(e.target.value);
+                      patchProactive(
+                        { tts_voice: e.target.value },
+                        "音色已保存",
+                      );
+                    }}
+                  >
+                    <option value="">系统默认</option>
+                    {voices.map((v) => (
+                      <option key={v.name} value={v.name}>
+                        {v.name}（{v.culture}{v.gender ? ` · ${v.gender}` : ""}）
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    className="btn-ghost !py-1 text-xs"
+                    disabled={ttsTesting}
+                    onClick={testSpeak}
+                  >
+                    {ttsTesting ? "播放中…" : "🔊 试听"}
+                  </button>
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-500">
+                  当前系统未安装语音包，聊天页的朗读按钮不可用。
+                  Windows 可在「设置 → 时间和语言 → 语音」中添加语音包。
+                </div>
+              )}
+              <div className="text-[11px] text-slate-600 leading-relaxed">
+                朗读使用 Windows 系统自带语音（System.Speech），完全离线合成；
+                聊天中把鼠标移到 AI 回复上即可点 🔊 收听。
+              </div>
             </div>
           </div>
         </div>

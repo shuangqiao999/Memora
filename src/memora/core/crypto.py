@@ -26,9 +26,18 @@ _degraded = ""
 
 
 def init(data_dir: str | Path) -> None:
-    """应用启动时调用，指定密钥文件位置。"""
-    global _key_path
-    _key_path = Path(data_dir) / "secret.key"
+    """应用启动时调用，指定密钥文件位置。
+
+    密钥路径变化时丢弃缓存密钥（v0.9.0）：同一进程内先后服务不同
+    数据目录（测试/多实例）时，避免跨目录复用密钥导致串库。
+    """
+    global _key_path, _key, _warned, _degraded
+    new_path = Path(data_dir) / "secret.key"
+    if _key_path is not None and _key_path != new_path:
+        _key = None
+        _warned = False
+        _degraded = ""
+    _key_path = new_path
 
 
 def _get_key() -> bytes | None:

@@ -96,6 +96,14 @@ CREATE TABLE IF NOT EXISTS persona_versions (
 );
 CREATE INDEX IF NOT EXISTS idx_persona_versions ON persona_versions(user_id, version);
 
+CREATE TABLE IF NOT EXISTS persona_catalog (
+    persona_id TEXT PRIMARY KEY,
+    name       TEXT NOT NULL DEFAULT '',
+    is_active  INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     event_type  TEXT NOT NULL,
@@ -207,6 +215,9 @@ DEFAULT_SETTINGS: dict = {
     "persona_llm_suggest": True,   # 是否允许 AI 提议人格更新
     "graph_llm_edges": False,      # 图谱是否启用 LLM 关系边（消耗 token，默认关）
     "safety_llm_check": False,     # LLM 语义安检（消耗 token，默认关；关键词安检始终生效）
+    "proactive_enabled": False,    # 主动关心（v0.9.0：按间隔生成主动关怀消息，默认关）
+    "proactive_interval_hours": 8,  # 主动关心的最小间隔（小时）
+    "tts_voice": "",               # 语音朗读音色（v0.9.0：空 = 系统默认中文音色）
 }
 
 
@@ -292,6 +303,15 @@ class Database:
             conn.execute("ALTER TABLE user_profiles ADD COLUMN "
                          "pending_summary TEXT NOT NULL DEFAULT ''")
             logger.info("数据库迁移：user_profiles 新增 pending_summary 列")
+        # 多人格目录（v0.9.0）：旧库无 persona_catalog 行时，把既有的
+        # "local" 人格注册为「默认人格」并设为激活（幂等）
+        from datetime import datetime as _dt
+        now = _dt.now().isoformat(timespec="seconds")
+        conn.execute(
+            "INSERT OR IGNORE INTO persona_catalog "
+            "(persona_id, name, is_active, created_at, updated_at) "
+            "SELECT 'local', '默认人格', 1, ?, ? WHERE NOT EXISTS "
+            "(SELECT 1 FROM persona_catalog)", (now, now))
 
     def close(self) -> None:
         if self._conn:

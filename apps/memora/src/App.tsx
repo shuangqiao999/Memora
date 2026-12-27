@@ -242,7 +242,9 @@ export default function App() {
             showToast={showToast}
           />
         )}
-        {page === "settings" && <SettingsPage showToast={showToast} />}
+        {page === "settings" && (
+          <SettingsPage showToast={showToast} onSettingsChange={refreshSettings} />
+        )}
       </main>
 
       {/* ── 唤出导航按钮（导航收起时显示；左下角为各页空白区，不遮挡操作）── */}

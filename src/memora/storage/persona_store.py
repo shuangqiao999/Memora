@@ -104,6 +104,90 @@ class PersonaStore:
         with self._conn as conn:
             conn.execute("DELETE FROM persona_profiles")
             conn.execute("DELETE FROM persona_versions")
+            conn.execute("DELETE FROM persona_catalog")
+
+    # ── 多人格目录（v0.9.0）：persona_profiles.user_id 即 persona_id ──
+
+    def count_catalog(self) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM persona_catalog").fetchone()
+        return int(row["c"])
+
+    def list_catalog(self) -> list[dict]:
+        """全部人格（激活在前，其余按更新时间倒序），附待确认提议数。"""
+        rows = self._conn.execute(
+            "SELECT * FROM persona_catalog ORDER BY is_active DESC, "
+            "updated_at DESC").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["is_active"] = bool(d["is_active"])
+            prof = self.get_profile(d["persona_id"])
+            d["pending_count"] = len((prof or {}).get("pending") or [])
+            d.pop("updated_at", None)
+            out.append(d)
+        return out
+
+    def get_active_id(self) -> str:
+        """当前激活人格 ID；目录异常时兜底 "local"。"""
+        row = self._conn.execute(
+            "SELECT persona_id FROM persona_catalog WHERE is_active = 1 "
+            "LIMIT 1").fetchone()
+        if row:
+            return str(row["persona_id"])
+        # 无激活行（理论不发生）：把最早的人格设为激活并返回
+        first = self._conn.execute(
+            "SELECT persona_id FROM persona_catalog ORDER BY created_at "
+            "LIMIT 1").fetchone()
+        if first:
+            self.set_active(str(first["persona_id"]))
+            return str(first["persona_id"])
+        return "local"
+
+    def set_active(self, persona_id: str) -> bool:
+        """切换激活人格（事务内先清后设；目标不存在返回 False）。"""
+        now = _now()
+        with self._conn as conn:
+            hit = conn.execute(
+                "SELECT 1 FROM persona_catalog WHERE persona_id = ?",
+                (persona_id,)).fetchone()
+            if not hit:
+                return False
+            conn.execute("UPDATE persona_catalog SET is_active = 0")
+            conn.execute(
+                "UPDATE persona_catalog SET is_active = 1, updated_at = ? "
+                "WHERE persona_id = ?", (now, persona_id))
+        return True
+
+    def add_catalog_entry(self, persona_id: str, name: str) -> None:
+        now = _now()
+        with self._conn as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO persona_catalog "
+                "(persona_id, name, is_active, created_at, updated_at) "
+                "VALUES (?, ?, 0, ?, ?)", (persona_id, name, now, now))
+
+    def rename_catalog_entry(self, persona_id: str, name: str) -> bool:
+        with self._conn as conn:
+            cur = conn.execute(
+                "UPDATE persona_catalog SET name = ?, updated_at = ? "
+                "WHERE persona_id = ?", (name, _now(), persona_id))
+            return cur.rowcount > 0
+
+    def remove_catalog_entry(self, persona_id: str) -> bool:
+        with self._conn as conn:
+            cur = conn.execute(
+                "DELETE FROM persona_catalog WHERE persona_id = ?",
+                (persona_id,))
+            return cur.rowcount > 0
+
+    def delete_persona_data(self, persona_id: str) -> None:
+        """物理删除一个人格的文件与全部版本历史。"""
+        with self._conn as conn:
+            conn.execute("DELETE FROM persona_profiles WHERE user_id = ?",
+                         (persona_id,))
+            conn.execute("DELETE FROM persona_versions WHERE user_id = ?",
+                         (persona_id,))
 
     @staticmethod
     def _row_to_dict(row: Any) -> dict:

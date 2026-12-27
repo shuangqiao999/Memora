@@ -32,10 +32,12 @@ class Orchestrator:
         session_id: str,
         message: str,
         client_context: dict | None = None,
+        regenerate_message_id: str = "",
     ) -> AsyncIterator[dict]:
         svc = self._svc
         message = (message or "").strip()
-        if not message:
+        # 重新生成模式允许空消息（提问从原会话记录取回）
+        if not message and not regenerate_message_id:
             yield {"event": "error", "data": {"message": "消息不能为空"}}
             return
         trace_id = uuid.uuid4().hex[:12]
@@ -49,10 +51,45 @@ class Orchestrator:
             new_session = True
         # 无痕会话：本会话不读不写长期记忆（聊天记录仍正常保存）
         memory_off = bool(session.get("memory_disabled"))
+
+        # ── 0b. 重新生成模式（v0.9.0）：以最后一条用户提问重跑回复 ──
+        # 校验：目标必须是本会话最后一条 AI 回复（中间回复重跑会令其后
+        # 历史失真，直接拒绝）；软删除旧回复后复用原用户消息记录。
+        add_user_message = True
+        if regenerate_message_id:
+            old = svc.sessions.get_message_by_id(regenerate_message_id)
+            if not old or old.get("session_id") != session_id \
+                    or old.get("role") != "assistant":
+                yield {"event": "error",
+                       "data": {"message": "要重新生成的消息不存在"}}
+                return
+            recent = svc.sessions.get_recent_messages(session_id, 500)
+            assistants = [m for m in recent
+                          if m.get("role") == "assistant"]
+            if not assistants or \
+                    assistants[-1].get("message_id") != regenerate_message_id:
+                yield {"event": "error",
+                       "data": {"message": "只能重新生成最后一条回复"}}
+                return
+            users = [m for m in recent if m.get("role") == "user"]
+            if not users or not (users[-1].get("content") or "").strip():
+                yield {"event": "error",
+                       "data": {"message": "找不到可重新生成的提问"}}
+                return
+            message = users[-1]["content"]
+            user_msg = old  # 复用既有用户消息（审计与任务 payload 用）
+            svc.session_service.delete_message(regenerate_message_id)
+            add_user_message = False
+            svc.audit.add("message.regenerated", object_type="message",
+                          object_id=regenerate_message_id,
+                          detail={"session_id": session_id},
+                          trace_id=trace_id, actor="user")
+
         yield {"event": "meta",
                "data": {"session_id": session_id, "trace_id": trace_id,
                         "new_session": new_session,
-                        "memory_disabled": memory_off}}
+                        "memory_disabled": memory_off,
+                        "regenerated": bool(regenerate_message_id)}}
 
         # ── 1. 安全前置检查（设计书 §5.5-2）──
         safety = SafetyResult()
@@ -106,9 +143,10 @@ class Orchestrator:
                           object_id=session_id, detail={"hits": safety.hits},
                           trace_id=trace_id, actor="system")
 
-        # ── 2. 用户消息落库（加密）──
-        user_msg = svc.session_service.add_user_message(session_id, message,
-                                                        trace_id)
+        # ── 2. 用户消息落库（加密；重新生成模式复用原消息不重复落库）──
+        if add_user_message:
+            user_msg = svc.session_service.add_user_message(session_id, message,
+                                                            trace_id)
 
         # ── 3. 会话上下文 + 短期摘要 ──
         summary, context = svc.session_service.load_context(session_id)

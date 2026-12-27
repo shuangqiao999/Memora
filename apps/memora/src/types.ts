@@ -104,6 +104,22 @@ export interface PersonaProfile {
   version: number;
   locked_fields: string[];
   pending: PersonaSuggestion[];
+  // v0.9.0 多人格：当前激活人格的目录信息（/persona 附带）
+  identity?: ActiveIdentity;
+}
+
+// ── 多人格（v0.9.0）：目录条目 / 激活信息 ──
+export interface PersonaIdentity {
+  persona_id: string;
+  name: string;
+  is_active: boolean;
+  pending_count: number;
+}
+
+export interface ActiveIdentity {
+  id: string;
+  name: string;
+  pending_count: number;
 }
 
 export interface PersonaSuggestion {
@@ -136,6 +152,10 @@ export interface PrivacySettings {
   persona_llm_suggest: boolean;
   graph_llm_edges: boolean;
   safety_llm_check: boolean;
+  // v0.9.0：主动关心（按间隔生成主动关怀消息）与语音朗读音色
+  proactive_enabled: boolean;
+  proactive_interval_hours: number;
+  tts_voice: string;
 }
 
 export interface AuditEvent {
@@ -359,6 +379,39 @@ export interface ChatMetaEvent {
   trace_id: string;
   new_session: boolean;
   memory_disabled?: boolean;
+  // v0.9.0：本轮为「重新生成」（替换最后一条回复）
+  regenerated?: boolean;
+}
+
+// ── v0.9.0 新功能负载 ──
+
+// 全局消息搜索结果（跨会话原文检索）
+export interface MessageSearchResult {
+  message_id: string;
+  session_id: string;
+  session_title: string;
+  role: string;
+  content: string;
+  created_at: string;
+}
+
+// 系统本地语音包（Windows System.Speech，离线）
+export interface TTSVoice {
+  name: string;
+  culture: string;
+  gender: string;
+}
+
+// 备份导入报告（/data/import）
+export interface ImportReport {
+  settings: number;
+  sessions: { imported: number; skipped: number };
+  messages: { imported: number; skipped: number };
+  memories: { imported: number; skipped: number };
+  intimacy_evals: number;
+  persona: string;
+  user_profile: string;
+  audit_events: string;
 }
 export interface ChatDoneEvent {
   session_id: string;

@@ -120,6 +120,36 @@ class SessionService:
     def get_messages(self, session_id: str, limit: int = 200) -> list[dict]:
         return self._store.get_recent_messages(session_id, limit)
 
+    def export_markdown(self, session_id: str) -> str | None:
+        """把会话导出为 Markdown 文本（v0.9.0：纪念/分享回忆）。
+
+        含标题、时间、会话摘要与全部消息（用户/AI 交替）；会话不存在
+        返回 None。消息按时间正序，内容取解密后原文。
+        """
+        s = self.get(session_id)
+        if not s:
+            return None
+        messages = self._store.get_messages(session_id, limit=100000)
+        lines = [
+            f"# {s.get('title') or '未命名会话'}",
+            "",
+            f"- 创建时间：{s.get('created_at', '')}",
+            f"- 最近活动：{s.get('updated_at', '')}",
+            f"- 消息数：{len(messages)}",
+        ]
+        summary = self._store.get_summary(session_id)
+        if summary:
+            lines += ["", "## 会话摘要", "", summary]
+        lines += ["", "## 聊天内容", ""]
+        for m in messages:
+            role = "我" if m.get("role") == "user" else "AI"
+            lines.append(f"**{role}** · {m.get('created_at', '')}")
+            lines.append("")
+            lines.append(m.get("content", "") or "（空消息）")
+            lines.append("")
+        lines += ["---", "", "> 由 Memora 导出 · 数据仅存储在你的本机"]
+        return "\n".join(lines)
+
     # ── 上下文与摘要（设计书 §5.2 / §11.2：摘要异步化）──
 
     def load_context(self, session_id: str,

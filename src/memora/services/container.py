@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from ..config import config
 from ..core import crypto
@@ -164,7 +165,8 @@ class Services:
     # ── 隐私中心：导出与删除（设计书 §5.7）──
 
     def export_all(self) -> dict:
-        profile = self.personas.get_profile("local")
+        active_id = self.personas.get_active_id()
+        profile = self.personas.get_profile(active_id)
         return {
             "app": "Memora",
             # 明文导出声明（v0.5.0）：导出文件未加密，随文件携带提醒
@@ -177,14 +179,88 @@ class Services:
             "messages": self.sessions.all_messages_for_export(),
             "memories": self.memories.all_for_export(),
             "persona": profile.get("persona") if profile else None,
+            # 多人格全量导出（v0.9.0）：导入时按 is_active 恢复激活态；
+            # "persona" 键保留（激活人格），兼容旧版导入逻辑。
+            # 未落库的空壳目录条目（如从未编辑过的默认人格）不导出
+            "personas": [
+                {"persona_id": it["persona_id"], "name": it.get("name", ""),
+                 "is_active": it.get("is_active", False),
+                 "persona": prof["persona"]}
+                for it in self.personas.list_catalog()
+                if (prof := self.personas.get_profile(it["persona_id"]))
+                and prof.get("persona")
+            ],
             "persona_versions": [
                 {k: v for k, v in ver.items() if k != "persona"}
-                for ver in self.personas.list_versions("local", limit=200)
+                for ver in self.personas.list_versions(active_id, limit=200)
             ],
             "intimacy_evals": self.intimacies.list_recent(limit=500),
             "user_profile": self.profiles.all_for_export(),
             "audit_events": self.audit.list_events(limit=2000),
         }
+
+    def import_all(self, data: dict,
+                   settings_keys: dict | None = None) -> dict:
+        """从备份文件恢复数据（v0.9.0，与 export_all 互逆）。
+
+        合并语义（保护本地数据，绝不静默覆盖）：
+        - 设置：仅白名单键覆盖（routes 传入 _SETTINGS_KEYS）；
+        - 会话/消息/记忆：按 ID 合并，本地已存在的跳过（本地编辑优先）；
+          消息内容用本机密钥重新加密（导出文件为明文，密钥不随文件迁移）；
+        - 人格：导入为独立新人格并激活（不覆盖现有人格）；
+        - 亲密度历史：按 (created_at, score) 去重追加；
+        - 用户画像/审计事件：不导入（画像可由记忆重新生成；审计是本地
+          操作痕迹，不接受外部写入）。
+
+        返回各部分导入/跳过统计，供前端展示导入报告。
+        """
+        if not isinstance(data, dict) or data.get("app") != "Memora":
+            raise ValueError("不是有效的 Memora 备份文件"
+                             "（缺少 app=Memora 标识）")
+        report: dict[str, Any] = {}
+
+        # 设置（白名单 + 类型校验）
+        allowed = settings_keys or {}
+        n_set = 0
+        for key, value in (data.get("settings") or {}).items():
+            expected = allowed.get(key)
+            if expected is None or not isinstance(value, expected) \
+                    or (expected is int and isinstance(value, bool)):
+                continue
+            self.settings.set(key, value)
+            n_set += 1
+        report["settings"] = n_set
+
+        s_imp, s_skip = self.sessions.bulk_import_sessions(
+            data.get("sessions") or [])
+        m_imp, m_skip = self.sessions.bulk_import_messages(
+            data.get("messages") or [])
+        mem_imp, mem_skip = self.memories.bulk_import(
+            data.get("memories") or [])
+        int_n = self.intimacies.bulk_import(data.get("intimacy_evals") or [])
+        report["sessions"] = {"imported": s_imp, "skipped": s_skip}
+        report["messages"] = {"imported": m_imp, "skipped": m_skip}
+        report["memories"] = {"imported": mem_imp, "skipped": mem_skip}
+        report["intimacy_evals"] = int_n
+
+        # 人格 → 独立新人格（多人格全量保真；旧版备份回退单人格）
+        entries = data.get("personas")
+        if not isinstance(entries, list) or not entries:
+            legacy = data.get("persona")
+            entries = ([{"name": "导入的人格", "persona": legacy,
+                         "is_active": True}]
+                       if isinstance(legacy, dict) and legacy else [])
+        n_p = self.persona_service.import_identities(entries)
+        report["persona"] = f"imported({n_p})" if n_p else "skipped"
+        report["user_profile"] = "skipped"  # 见 docstring：不导入
+        report["audit_events"] = "skipped"
+
+        self.audit.add("data.imported", object_type="user",
+                       object_id="local", detail={
+                           "sessions": s_imp, "messages": m_imp,
+                           "memories": mem_imp, "persona": n_p})
+        logger.info("备份导入完成：%s", report)
+        return report
 
     def wipe_user_data(self) -> dict:
         """删除全部聊天数据、记忆、人格文件、用户画像与亲密度历史

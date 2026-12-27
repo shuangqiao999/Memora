@@ -33,6 +33,9 @@ _SETTINGS_KEYS = {
     "persona_llm_suggest": bool,
     "graph_llm_edges": bool,
     "safety_llm_check": bool,
+    "proactive_enabled": bool,       # 主动关心开关（v0.9.0）
+    "proactive_interval_hours": int,  # 主动关心间隔（小时）
+    "tts_voice": str,                 # 语音朗读音色（空 = 系统默认）
 }
 
 
@@ -46,6 +49,9 @@ class ChatRequest(BaseModel):
     session_id: str = ""
     message: str
     client_context: dict[str, Any] = Field(default_factory=dict)
+    # 重新生成（v0.9.0）：传入要替换的最后一条 AI 消息 ID；
+    # message 可为空（提问从原会话记录取回）
+    regenerate: str = ""
 
 
 class SessionCreateRequest(BaseModel):
@@ -126,6 +132,22 @@ class DeleteConfirmRequest(BaseModel):
 class SafetyReportRequest(BaseModel):
     content: str = ""
     reason: str = ""
+
+
+class IdentityCreateRequest(BaseModel):
+    """新建人格（v0.9.0 多人格）。"""
+    name: str = ""
+
+
+class IdentityPatchRequest(BaseModel):
+    """重命名人格。"""
+    name: str
+
+
+class TTSSpeakRequest(BaseModel):
+    """语音朗读（v0.9.0：Windows 本地 System.Speech，离线）。"""
+    text: str = ""
+    voice: str = ""  # 空 = 系统默认；仅接受已安装音色白名单
 
 
 # ── 健康与统计 ──
@@ -240,6 +262,29 @@ async def delete_message(session_id: str, message_id: str, request: Request):
     return {"ok": True}
 
 
+@router.get("/sessions/{session_id}/export")
+async def export_session_markdown(session_id: str, request: Request):
+    """会话导出为 Markdown（v0.9.0：纪念/分享回忆，纯文本离线）。"""
+    svc = _svc(request)
+    md = svc.session_service.export_markdown(session_id)
+    if md is None:
+        raise HTTPException(404, "会话不存在")
+    session = svc.session_service.get(session_id) or {}
+    safe_title = "".join(
+        c for c in (session.get("title") or "会话")
+        if c not in '\\/:*?"<>|').strip()[:40] or "会话"
+    filename = f"memora-{safe_title}-{datetime.now():%Y%m%d}.md"
+    svc.audit.add("session.exported", object_type="session",
+                  object_id=session_id)
+    # RFC 5987：中文文件名须百分号编码（HTTP 头仅 latin-1）
+    from urllib.parse import quote
+    return Response(
+        content=md.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition":
+                 f"attachment; filename*=UTF-8''{quote(filename)}"})
+
+
 @router.patch("/sessions/{session_id}/memory")
 async def set_session_memory(session_id: str, req: SessionMemoryRequest,
                              request: Request):
@@ -256,13 +301,15 @@ async def set_session_memory(session_id: str, req: SessionMemoryRequest,
 @router.post("/chat/stream")
 async def chat_stream(req: ChatRequest, request: Request):
     svc = _svc(request)
-    if not (req.message or "").strip():
+    # 重新生成模式允许空消息（提问从原会话记录取回，v0.9.0）
+    if not (req.message or "").strip() and not req.regenerate:
         raise HTTPException(400, "消息不能为空")
 
     async def gen():
         try:
             async for ev in svc.orchestrator.chat(
-                    req.session_id, req.message, req.client_context):
+                    req.session_id, req.message, req.client_context,
+                    regenerate_message_id=req.regenerate):
                 data = json.dumps(ev["data"], ensure_ascii=False)
                 yield f"event: {ev['event']}\ndata: {data}\n\n"
         except Exception as e:  # noqa: BLE001
@@ -383,12 +430,38 @@ async def resolve_conflict(memory_id: str, req: ResolveConflictRequest,
     return {"memory": m}
 
 
+# ── 全局消息搜索（v0.9.0：跨会话原文关键词检索）──
+
+@router.get("/messages/search")
+async def search_messages(
+        request: Request,
+        q: str = Query(default="", max_length=100),
+        limit: int = Query(default=50, ge=1, le=200)):
+    """跨全部会话的聊天原文搜索（大小写不敏感，最新在前）。
+
+    消息内容加密落库 → 后端解密后过滤（个人库规模成本可忽略），
+    结果附来源会话标题，前端点击可跳转会话。
+    """
+    svc = _svc(request)
+    if not q.strip():
+        return {"results": [], "count": 0}
+    rows = svc.sessions.search_messages(q, limit=limit)
+    return {"results": [
+        {"message_id": r["message_id"], "session_id": r["session_id"],
+         "session_title": r.get("session_title", ""), "role": r["role"],
+         "content": r["content"], "created_at": r["created_at"]}
+        for r in rows],
+        "count": len(rows)}
+
+
 # ── 人格（设计书 §10.3）──
 
 @router.get("/persona")
 async def get_persona(request: Request):
     svc = _svc(request)
     profile = svc.persona_service.get_or_create()
+    # v0.9.0 多人格：附当前激活人格的目录信息（id/name/提议数）
+    profile["identity"] = svc.persona_service.get_active_identity()
     return profile
 
 
@@ -455,6 +528,62 @@ async def reject_suggestion(suggestion_id: str, request: Request):
     if not svc.persona_service.reject_suggestion(suggestion_id):
         raise HTTPException(404, "提议不存在")
     return {"ok": True}
+
+
+# ── 多人格管理（v0.9.0）：目录 / 新建 / 重命名 / 切换 / 删除 ──
+
+@router.get("/persona/identities")
+async def list_persona_identities(request: Request):
+    """全部人格目录（激活在前）+ 当前激活 ID。"""
+    svc = _svc(request)
+    return {"identities": svc.persona_service.list_identities(),
+            "active_id": svc.personas.get_active_id()}
+
+
+@router.post("/persona/identities")
+async def create_persona_identity(req: IdentityCreateRequest,
+                                  request: Request):
+    """新建人格（默认模板）并立即激活；返回新人格档案视图。"""
+    svc = _svc(request)
+    try:
+        profile = svc.persona_service.create_identity(req.name)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"profile": profile,
+            "identity": svc.persona_service.get_active_identity()}
+
+
+@router.patch("/persona/identities/{persona_id}")
+async def rename_persona_identity(persona_id: str,
+                                  req: IdentityPatchRequest,
+                                  request: Request):
+    svc = _svc(request)
+    if not svc.persona_service.rename_identity(persona_id, req.name):
+        raise HTTPException(400, "名称无效或人格不存在")
+    return {"ok": True}
+
+
+@router.post("/persona/identities/{persona_id}/activate")
+async def activate_persona_identity(persona_id: str, request: Request):
+    """切换激活人格：聊天、人格卡、AI 提议全部跟随切换。"""
+    svc = _svc(request)
+    profile = svc.persona_service.activate_identity(persona_id)
+    if profile is None:
+        raise HTTPException(404, "人格不存在")
+    return {"profile": profile,
+            "identity": svc.persona_service.get_active_identity()}
+
+
+@router.delete("/persona/identities/{persona_id}")
+async def delete_persona_identity(persona_id: str, request: Request):
+    """删除人格（文件 + 版本历史，不可恢复）；最后一个人格不可删。"""
+    svc = _svc(request)
+    try:
+        if not svc.persona_service.delete_identity(persona_id):
+            raise HTTPException(404, "人格不存在")
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "active_id": svc.personas.get_active_id()}
 
 
 # ── 用户画像（v0.7.0：聚合已确认记忆生成候选，用户确认后注入）──
@@ -586,6 +715,25 @@ async def export_data(request: Request):
         content=payload.encode("utf-8"),
         media_type="application/json; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@router.post("/data/import")
+async def import_data(request: Request):
+    """从备份文件恢复数据（v0.9.0，与 /data/export 互逆）。
+
+    请求体为导出 JSON 原文（前端读文件后 POST）。合并语义：按 ID
+    合并不覆盖本地已有数据；人格导入为独立新人格。返回导入报告。
+    """
+    svc = _svc(request)
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(400, "文件不是有效的 JSON（请选择 Memora 导出的备份文件）") from None
+    try:
+        report = svc.import_all(data, settings_keys=_SETTINGS_KEYS)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "report": report}
 
 
 @router.post("/data/delete")
@@ -893,3 +1041,22 @@ async def list_remote_models(req: ModelListRequest, request: Request):
     except LLMError as e:
         raise HTTPException(400, str(e)) from e
     return {"ok": True, "models": models}
+
+
+# ── 语音朗读（v0.9.0：Windows System.Speech 本地合成，完全离线）──
+
+@router.get("/tts/voices")
+async def tts_voices():
+    """系统已安装语音包列表（空 = 无可用语音/非 Windows）。"""
+    from ..core import tts
+    voices = tts.list_voices()
+    return {"voices": voices, "available": bool(voices),
+            "supported": tts.supported()}
+
+
+@router.post("/tts/speak")
+def tts_speak(req: TTSSpeakRequest):
+    """朗读一段文本（同步端点：FastAPI 自动放线程池，不阻塞事件循环）。"""
+    from ..core import tts
+    ok, message = tts.speak(req.text, req.voice)
+    return {"ok": ok, "message": message}

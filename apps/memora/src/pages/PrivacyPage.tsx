@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import type { AuditEvent, DeadJob, PrivacySettings } from "../types";
+import type { AuditEvent, DeadJob, ImportReport, PrivacySettings } from "../types";
 import { Badge, SectionTitle, Toggle, formatTime } from "../components";
 
 interface Props {
@@ -14,7 +14,7 @@ const JOB_LABEL: Record<string, string> = {
   extract: "记忆抽取", summarize: "会话摘要", persona_eval: "人格评估",
   embed_memory: "记忆向量化", embed_backfill: "向量回填",
   graph_extract: "图谱关系抽取", intimacy_eval: "亲密度评估",
-  profile_generate: "用户画像生成",
+  profile_generate: "用户画像生成", proactive: "主动关心",
 };
 
 export default function PrivacyPage({
@@ -25,6 +25,10 @@ export default function PrivacyPage({
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [auditTotal, setAuditTotal] = useState(0);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
+  // v0.9.0：从备份文件导入（合并不覆盖）+ 导入报告展示
+  const [importReport, setImportReport] = useState<ImportReport | null>(null);
+  const [importing, setImporting] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [deleteText, setDeleteText] = useState("");
   const [deleting, setDeleting] = useState(false);
 
@@ -126,6 +130,38 @@ export default function PrivacyPage({
       loadAudit();
     } catch (e) {
       showToast("err", (e as Error).message);
+    }
+  };
+
+  // v0.9.0：从备份 JSON 导入（按 ID 合并，本地已有的不覆盖）
+  const pickImportFile = () => fileRef.current?.click();
+
+  const doImportFile = async (file: File) => {
+    setImporting(true);
+    try {
+      const text = await file.text();
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        showToast("err", "文件不是有效的 JSON，无法导入");
+        return;
+      }
+      if (!window.confirm(
+        "即将从备份文件导入数据（合并不覆盖）：本机已存在的会话/消息/记忆会跳过，"
+        + "人格将作为新的分人格导入。确定继续吗？",
+      )) {
+        return;
+      }
+      const res = await api.importData(data);
+      setImportReport(res.report);
+      showToast("ok", "备份导入完成，详见下方报告");
+      loadAudit();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setImporting(false);
+      if (fileRef.current) fileRef.current.value = "";
     }
   };
 
@@ -298,10 +334,28 @@ export default function PrivacyPage({
             title="数据导出与删除"
             desc="你的数据完全属于你：可整体导出为 JSON，也可一键彻底删除。"
           />
-          <div className="flex gap-2">
+          <div className="flex gap-2 flex-wrap">
             <button className="btn-ghost" onClick={doExport}>
               ⬇ 导出全部数据
             </button>
+            <button
+              className="btn-ghost"
+              disabled={importing}
+              onClick={pickImportFile}
+              title="选择之前导出的 JSON 备份文件，按 ID 合并导入（不覆盖本机数据）"
+            >
+              {importing ? "导入中…" : "⬆ 从备份导入"}
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) doImportFile(f);
+              }}
+            />
             <button
               className="btn-danger"
               onClick={() => {
@@ -315,8 +369,33 @@ export default function PrivacyPage({
           <div className="text-[11px] text-slate-600">
             导出内容：会话、消息（解密后明文，请妥善保管）、记忆、人格文件、用户画像、审计日志；
             文件开头附带明文警示声明（privacy_notice）。
+            导入为「合并不覆盖」：本机已存在的条目跳过，消息/记忆用本机密钥重新加密；
             删除操作不可恢复，仅保留一条删除审计记录。
           </div>
+          {/* 导入报告（v0.9.0） */}
+          {importReport && (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1.5">
+              <div className="text-xs font-medium text-slate-300">
+                最近一次导入报告
+                <button
+                  className="ml-2 text-slate-600 hover:text-slate-400 cursor-pointer"
+                  onClick={() => setImportReport(null)}
+                >
+                  收起 ✕
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-slate-400">
+                <div>会话：新增 {importReport.sessions.imported}，跳过 {importReport.sessions.skipped}</div>
+                <div>消息：新增 {importReport.messages.imported}，跳过 {importReport.messages.skipped}</div>
+                <div>记忆：新增 {importReport.memories.imported}，跳过 {importReport.memories.skipped}</div>
+                <div>亲密度记录：{importReport.intimacy_evals} 条</div>
+                <div>设置项：覆盖 {importReport.settings} 项</div>
+                <div>人格：{importReport.persona}</div>
+                <div>用户画像：{importReport.user_profile}（不导入）</div>
+                <div>审计日志：{importReport.audit_events}（不导入）</div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* 备份引导（v0.8.0，成熟度审查 P1：数据无自动备份 → 主动引导） */}
@@ -332,7 +411,7 @@ export default function PrivacyPage({
             </li>
             <li>
               备份方式：点下方按钮导出 JSON（含全部会话、记忆、人格与画像），
-              存到网盘或移动硬盘即可；恢复暂无自动导入，有需要可联系作者。
+              存到网盘或移动硬盘即可；换机或误删后用「从备份导入」合并恢复（不覆盖本机新数据）。
             </li>
             <li>建议频率：每 1~2 周一次，或每次大版本升级前。</li>
           </ul>

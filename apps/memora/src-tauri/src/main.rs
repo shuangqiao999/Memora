@@ -419,6 +419,135 @@ fn spawn_backend_page_navigator(handle: tauri::AppHandle) {
     });
 }
 
+/// v0.9.0：后端守护（watchdog）。
+///
+/// 周期健康探测：连续失败达到阈值 → 判定后端异常（崩溃或挂起）。
+/// 子进程已退出则直接重启；仍存活视为挂起，先强杀再重启（释放 8700）。
+/// 重启后轮询健康恢复，成功即把主窗口重新导航到后端页面（重新注入
+/// token）。连续重启不设上限会陷入崩溃风暴，故设最大连续重启次数，
+/// 其间需有一段「持续健康」时间才会重置计数；超限后停止重试并落日志。
+///
+/// 仅 release 生效：开发构建走 vite devUrl 且后端常为手动启动的
+/// uvicorn，不应被壳接管重启。
+#[cfg(not(debug_assertions))]
+const WATCHDOG_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(not(debug_assertions))]
+const WATCHDOG_FAIL_THRESHOLD: u32 = 3;
+#[cfg(not(debug_assertions))]
+const WATCHDOG_MAX_RESTARTS: u32 = 5;
+#[cfg(not(debug_assertions))]
+const WATCHDOG_HEALTHY_RESET: Duration = Duration::from_secs(120);
+
+/// 把主窗口导航到后端承载页面（含 token 注入）；成功返回 true。
+#[cfg(not(debug_assertions))]
+fn navigate_to_backend(handle: &tauri::AppHandle) -> bool {
+    let Some(window) = handle.get_webview_window("main") else {
+        launcher_log("警告: 未找到主窗口，跳过导航");
+        return false;
+    };
+    match format!("http://{}/", BACKEND_ADDR).parse::<tauri::Url>() {
+        Ok(url) => match window.navigate(url) {
+            Ok(()) => {
+                launcher_log("主窗口已重新导航到后端承载页面");
+                true
+            }
+            Err(e) => {
+                launcher_log(&format!("警告: 导航到后端页面失败: {}", e));
+                false
+            }
+        },
+        Err(e) => {
+            launcher_log(&format!("警告: 后端 URL 解析失败: {}", e));
+            false
+        }
+    }
+}
+
+/// 重启后端：清理挂起/退出的子进程 → 复用 launch_backend 的启动逻辑
+/// （路径解析、Job Object 绑定、BACKEND_CHILD 更新）→ 等健康恢复 → 导航。
+#[cfg(not(debug_assertions))]
+fn restart_backend(handle: &tauri::AppHandle) {
+    // 1) 旧子进程处置：已退出 → 无需清理；仍存活 → 视为挂起，强杀释放端口
+    let state = {
+        let mut guard = BACKEND_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(_)) => "已退出",
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    "挂起已强杀"
+                }
+                Err(_) => "状态未知已强杀",
+            },
+            None => "无子进程（复用路径或 exe 缺失）",
+        }
+    };
+    launcher_log(&format!("守护: 旧后端状态：{}", state));
+
+    // 2) 重新启动（launch_backend 自带路径解析 / 复用判断 / Job 绑定）
+    launch_backend();
+
+    // 3) 等待健康恢复（最多 60s），成功则重新导航主窗口
+    for _ in 0..120u32 {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Some(h) = probe_backend_health() {
+            if h.app == "Memora" {
+                launcher_log("守护: 后端已恢复健康，重新导航主窗口");
+                navigate_to_backend(handle);
+                return;
+            }
+        }
+    }
+    launcher_log("守护: 后端 60s 内未恢复健康，等待下一轮守护巡检");
+}
+
+#[cfg(not(debug_assertions))]
+fn spawn_backend_watchdog(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        launcher_log(&format!(
+            "后端守护已启动（每 {}s 探测，连续 {} 次失败触发重启，最多连续重启 {} 次）",
+            WATCHDOG_INTERVAL.as_secs(), WATCHDOG_FAIL_THRESHOLD,
+            WATCHDOG_MAX_RESTARTS));
+        let mut fails = 0u32;
+        let mut restarts = 0u32;
+        let mut healthy_since = std::time::Instant::now();
+        loop {
+            std::thread::sleep(WATCHDOG_INTERVAL);
+            let healthy = probe_backend_health()
+                .map(|h| h.app == "Memora")
+                .unwrap_or(false);
+            if healthy {
+                if fails > 0 {
+                    launcher_log("守护: 后端健康已恢复");
+                }
+                fails = 0;
+                // 持续健康满 reset 窗口 → 重置连续重启计数
+                if healthy_since.elapsed() >= WATCHDOG_HEALTHY_RESET {
+                    restarts = 0;
+                    healthy_since = std::time::Instant::now();
+                }
+                continue;
+            }
+            fails += 1;
+            if fails < WATCHDOG_FAIL_THRESHOLD {
+                continue;
+            }
+            fails = 0;
+            if restarts >= WATCHDOG_MAX_RESTARTS {
+                launcher_log("守护: 后端反复崩溃，已暂停自动重启（请手动重启应用排查）");
+                continue;
+            }
+            restarts += 1;
+            healthy_since = std::time::Instant::now();
+            launcher_log(&format!(
+                "守护: 后端连续 {} 次无响应，开始第 {} 次重启",
+                WATCHDOG_FAIL_THRESHOLD, restarts));
+            restart_backend(&handle);
+        }
+    });
+}
+
 fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -508,6 +637,9 @@ fn main() {
             // 开发构建走 vite devUrl（localhost:5173），跳过导航。
             #[cfg(not(debug_assertions))]
             spawn_backend_page_navigator(app.handle().clone());
+            // v0.9.0：后端守护——崩溃/挂起自动重启并重新导航（仅 release）
+            #[cfg(not(debug_assertions))]
+            spawn_backend_watchdog(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())

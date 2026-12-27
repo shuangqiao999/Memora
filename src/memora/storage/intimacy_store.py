@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .db import Database
@@ -53,6 +53,38 @@ class IntimacyStore:
         row = self._conn.execute(
             "SELECT COUNT(*) AS c FROM intimacy_evals").fetchone()
         return int(row["c"]) if row else 0
+
+    def bulk_import(self, rows: list[Any]) -> int:
+        """批量导入亲密度评估历史（v0.9.0 备份恢复）。
+
+        append-only 表无自然主键 → 按 (created_at, score) 去重，
+        重复导入同一份备份不会产生双份历史。返回实际导入条数。
+        """
+        n = 0
+        with self._conn as conn:
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                created = str(r.get("created_at") or "")
+                try:
+                    score = int(r.get("score") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not created:
+                    continue
+                dup = conn.execute(
+                    "SELECT 1 FROM intimacy_evals WHERE created_at = ? "
+                    "AND score = ?", (created, score)).fetchone()
+                if dup:
+                    continue
+                conn.execute(
+                    "INSERT INTO intimacy_evals (score, level, reason, "
+                    "session_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (score, str(r.get("level") or ""),
+                     str(r.get("reason") or "")[:200],
+                     str(r.get("session_id") or ""), created))
+                n += 1
+        return n
 
     def clear_all(self) -> None:
         with self._conn as conn:

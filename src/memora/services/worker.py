@@ -9,6 +9,7 @@
 - graph_extract：图谱 LLM 关系边抽取（可选双轨，幂等）
 - intimacy_eval：亲密度自动评估（LLM 按最近聊天内容打分 -100~+100）
 - profile_generate：用户画像聚合生成（v0.7.0，生成 pending 候选待确认）
+- proactive：主动关心消息生成（v0.9.0，按用户设定间隔触发）
 """
 from __future__ import annotations
 
@@ -18,11 +19,13 @@ import logging
 import time
 
 from ..config import config
+from . import proactive_service
 
 logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL = 2.0  # 秒
 _PURGE_INTERVAL_S = 24 * 3600  # 已完成任务清理周期：一天一次（v0.8.0）
+_PROACTIVE_CHECK_INTERVAL_S = 300  # 主动关心巡检周期：5 分钟（v0.9.0）
 
 
 async def worker_loop(svc, stop_event: asyncio.Event) -> None:
@@ -30,6 +33,8 @@ async def worker_loop(svc, stop_event: asyncio.Event) -> None:
     logger.info("后台任务 worker 已启动")
     # 已完成任务定期清理（v0.8.0）：基准回退一个周期 → 首轮（启动后）立即执行
     last_purge = time.monotonic() - _PURGE_INTERVAL_S
+    # 主动关心巡检（v0.9.0）：同样首轮即查（开启且到期则立即发第一条）
+    last_proactive = time.monotonic() - _PROACTIVE_CHECK_INTERVAL_S
     while not stop_event.is_set():
         if time.monotonic() - last_purge >= _PURGE_INTERVAL_S:
             try:
@@ -39,6 +44,13 @@ async def worker_loop(svc, stop_event: asyncio.Event) -> None:
             except Exception:
                 logger.exception("已完成任务清理失败（不影响任务调度）")
             last_purge = time.monotonic()
+        if time.monotonic() - last_proactive >= _PROACTIVE_CHECK_INTERVAL_S:
+            try:
+                if proactive_service.maybe_enqueue(svc):
+                    logger.info("主动关心任务已入队")
+            except Exception:
+                logger.exception("主动关心巡检失败（不影响任务调度）")
+            last_proactive = time.monotonic()
         job = None
         try:
             job = svc.jobs.claim_next()
@@ -84,6 +96,10 @@ async def _dispatch(svc, job: dict) -> None:
         # 用户画像生成（v0.7.0）：失败有界重试（fail 死信机制已就位），
         # 任何失败路径都不触碰已有 active 画像
         await svc.profile_service.run_generate()
+    elif kind == "proactive":
+        # 主动关心（v0.9.0）：LLM 失败向上抛 → 有界重试 → 死信，
+        # 绝不阻塞其他任务
+        await proactive_service.run(svc)
     else:
         logger.warning("未知任务类型：%s", kind)
 

@@ -1,9 +1,10 @@
 // ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
 import type {
-  AuditEvent, ChatDoneEvent, ChatMemoryRef, ChatMetaEvent, DeadJob,
-  EmbeddingConfig, IntimacyState,
-  LLMConfig, MemoryItem, MemoryGraph, MemoryStats, PersonaProfile,
-  PersonaSuggestion, PersonaVersion, PrivacySettings,
+  ActiveIdentity, AuditEvent, ChatDoneEvent, ChatMemoryRef, ChatMetaEvent,
+  DeadJob, EmbeddingConfig, ImportReport, IntimacyState,
+  LLMConfig, MemoryItem, MemoryGraph, MemoryStats, MessageSearchResult,
+  PersonaIdentity, PersonaProfile,
+  PersonaSuggestion, PersonaVersion, PrivacySettings, TTSVoice,
   UserProfileRow, UserProfileView, ProviderDef, QQConfig,
   SafetyResources, SessionItem, MessageItem, Stats,
 } from "./types";
@@ -83,6 +84,42 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ memory_disabled }),
     }),
+  // v0.9.0：会话导出为 Markdown（blob 下载；文件名按 RFC 5987 解析）
+  exportSessionMarkdown: async (sessionId: string) => {
+    const res = await fetch(
+      `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/export`,
+      { headers: { ...authHeaders() } });
+    if (!res.ok) {
+      let msg = `导出失败（HTTP ${res.status}）`;
+      try {
+        const data = await res.json();
+        if (data?.detail) msg = String(data.detail);
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get("Content-Disposition") || "";
+    let filename = "memora-session.md";
+    const star = disposition.match(/filename\*=UTF-8''([^;]+)/);
+    if (star) {
+      try { filename = decodeURIComponent(star[1]); } catch { /* 保持默认 */ }
+    } else {
+      const m = disposition.match(/filename="?([^"]+)"?/);
+      if (m) filename = m[1];
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+
+  // v0.9.0：全局消息搜索（跨全部会话原文关键词，最新在前）
+  searchMessages: (q: string, limit = 50) =>
+    req<{ results: MessageSearchResult[]; count: number }>(
+      `/messages/search?q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
 
   // 记忆
   listMemories: (params: { status?: string; type?: string; q?: string } = {}) => {
@@ -162,6 +199,32 @@ export const api = {
       method: "POST",
     }),
 
+  // ── 多人格管理（v0.9.0）：目录 / 新建 / 重命名 / 切换 / 删除 ──
+  listIdentities: () =>
+    req<{ identities: PersonaIdentity[]; active_id: string }>(
+      "/persona/identities",
+    ),
+  createIdentity: (name: string) =>
+    req<{ profile: PersonaProfile; identity: ActiveIdentity }>(
+      "/persona/identities",
+      { method: "POST", body: JSON.stringify({ name }) },
+    ),
+  renameIdentity: (id: string, name: string) =>
+    req<{ ok: boolean }>(`/persona/identities/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    }),
+  activateIdentity: (id: string) =>
+    req<{ profile: PersonaProfile; identity: ActiveIdentity }>(
+      `/persona/identities/${encodeURIComponent(id)}/activate`,
+      { method: "POST" },
+    ),
+  deleteIdentity: (id: string) =>
+    req<{ ok: boolean; active_id: string }>(
+      `/persona/identities/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+
   // 亲密度（只读：LLM 按最近聊天内容自动评估，不可手动修改）
   getIntimacy: () => req<IntimacyState>("/intimacy"),
 
@@ -218,6 +281,12 @@ export const api = {
     req<{ ok: boolean; wiped: Record<string, number> }>("/data/delete", {
       method: "POST",
       body: JSON.stringify({ confirm }),
+    }),
+  // v0.9.0：从备份文件恢复（导出 JSON 原文；按 ID 合并，不覆盖本地）
+  importData: (data: unknown) =>
+    req<{ ok: boolean; report: ImportReport }>("/data/import", {
+      method: "POST",
+      body: JSON.stringify(data),
     }),
   listAudit: (limit = 50) =>
     req<{ events: AuditEvent[]; total: number }>(`/audit?limit=${limit}`),
@@ -290,6 +359,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify(p),
     }),
+
+  // ── 语音朗读（v0.9.0：Windows 系统本地合成，完全离线）──
+  listTTSVoices: () =>
+    req<{ voices: TTSVoice[]; available: boolean; supported: boolean }>(
+      "/tts/voices",
+    ),
+  speakTTS: (text: string, voice = "") =>
+    req<{ ok: boolean; message: string }>("/tts/speak", {
+      method: "POST",
+      body: JSON.stringify({ text, voice }),
+    }),
 };
 
 // ── 聊天 SSE 流 ──
@@ -306,7 +386,12 @@ export interface ChatStreamHandlers {
 }
 
 export async function streamChat(
-  body: { session_id?: string; message: string; client_context?: Record<string, unknown> },
+  body: {
+    session_id?: string; message: string;
+    client_context?: Record<string, unknown>;
+    // v0.9.0 重新生成：传入要替换的最后一条 AI 消息 ID（message 可为空）
+    regenerate?: string;
+  },
   handlers: ChatStreamHandlers,
 ): Promise<void> {
   const res = await fetch(`${API_BASE}/chat/stream`, {

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import type { IntimacyState, PersonaProfile, PersonaVersion } from "../types";
+import type { IntimacyState, PersonaIdentity, PersonaProfile, PersonaVersion } from "../types";
 import { Badge, EmptyState, SectionTitle, formatTime } from "../components";
 import UserProfileCard from "./UserProfileCard";
 
@@ -38,6 +38,11 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
   const [expanded, setExpanded] = useState<string>("");
   const [saving, setSaving] = useState(false);
   const [intimacy, setIntimacy] = useState<IntimacyState | null>(null);
+  // v0.9.0：多人格目录（最多 8 个；切换/新建/重命名/删除）
+  const [identities, setIdentities] = useState<PersonaIdentity[]>([]);
+  const [activeId, setActiveId] = useState("");
+  const [newName, setNewName] = useState("");
+  const [idBusy, setIdBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -76,6 +81,21 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
   useEffect(() => {
     load();
   }, [load]);
+
+  // 多人格目录刷新（切换/新建/删除后都要重新拉）
+  const refreshIdentities = useCallback(async () => {
+    try {
+      const r = await api.listIdentities();
+      setIdentities(r.identities);
+      setActiveId(r.active_id);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshIdentities();
+  }, [refreshIdentities]);
 
   const persona = profile?.persona;
 
@@ -222,6 +242,78 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
     }
   };
 
+  // ── 多人格操作（v0.9.0）：新建 / 切换 / 重命名 / 删除 ──
+  const createIdentity = async () => {
+    const name = newName.trim();
+    if (!name) return;
+    if (identities.length >= 8) {
+      showToast("err", "最多只能创建 8 个人格");
+      return;
+    }
+    setIdBusy(true);
+    try {
+      const r = await api.createIdentity(name);
+      setNewName("");
+      showToast("ok", `已创建人格「${name}」并切换为当前使用`);
+      setActiveId(r.identity.id);
+      await load();
+      await refreshIdentities();
+      onChange();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setIdBusy(false);
+    }
+  };
+
+  const activateIdentity = async (id: string) => {
+    if (id === activeId || idBusy) return;
+    setIdBusy(true);
+    try {
+      await api.activateIdentity(id);
+      const target = identities.find((x) => x.persona_id === id);
+      showToast("ok", `已切换到「${target?.name || id}」`);
+      setActiveId(id);
+      await load();
+      onChange();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setIdBusy(false);
+    }
+  };
+
+  const renameIdentity = async (item: PersonaIdentity) => {
+    const name = window.prompt(`给「${item.name}」换个名字：`, item.name)?.trim();
+    if (!name || name === item.name) return;
+    try {
+      await api.renameIdentity(item.persona_id, name);
+      showToast("ok", `已重命名为「${name}」`);
+      await refreshIdentities();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const deleteIdentity = async (item: PersonaIdentity) => {
+    if (!window.confirm(
+      `删除人格「${item.name}」？它的人格设定将被移除（聊天记录和记忆不受影响）。此操作不可撤销。`,
+    )) return;
+    setIdBusy(true);
+    try {
+      const r = await api.deleteIdentity(item.persona_id);
+      showToast("ok", `已删除「${item.name}」`);
+      setActiveId(r.active_id);
+      await load();
+      await refreshIdentities();
+      onChange();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setIdBusy(false);
+    }
+  };
+
   if (!form || !persona) {
     return (
       <div className="flex-1 flex items-center justify-center">
@@ -300,6 +392,92 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
 
         {/* 用户画像块（v0.7.0：聚合已确认记忆，确认后注入） */}
         <UserProfileCard showToast={showToast} />
+
+        {/* 多人格管理（v0.9.0）：目录 / 切换 / 新建 / 重命名 / 删除 */}
+        <div className="card">
+          <SectionTitle
+            title="我的分人格"
+            desc={`最多 8 个，随时切换。每个分人格有独立的设定、记忆与亲密度。当前：${identities.find((x) => x.persona_id === activeId)?.name || "…"}（${identities.length}/8）`}
+          />
+          <div className="space-y-2">
+            {identities.map((item) => {
+              const active = item.persona_id === activeId;
+              return (
+                <div
+                  key={item.persona_id}
+                  className={`flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors ${
+                    active
+                      ? "border-amber-700/60 bg-amber-950/20"
+                      : "border-slate-800 bg-slate-950/50"
+                  }`}
+                >
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm text-slate-200 flex items-center gap-2">
+                      <span className="truncate">{item.name}</span>
+                      {active && <Badge color="amber">使用中</Badge>}
+                    </div>
+                    {item.pending_count > 0 && (
+                      <div className="text-[11px] text-amber-500/80 mt-0.5">
+                        有 {item.pending_count} 条待确认的 AI 提议
+                      </div>
+                    )}
+                  </div>
+                  {!active && (
+                    <button
+                      className="btn-primary !py-1 text-xs shrink-0"
+                      disabled={idBusy}
+                      onClick={() => activateIdentity(item.persona_id)}
+                    >
+                      切换
+                    </button>
+                  )}
+                  <button
+                    className="btn-ghost !py-1 text-xs shrink-0"
+                    disabled={idBusy}
+                    onClick={() => renameIdentity(item)}
+                  >
+                    重命名
+                  </button>
+                  {identities.length > 1 && (
+                    <button
+                      className="btn-ghost !py-1 text-xs shrink-0 !text-rose-400 hover:!text-rose-300"
+                      disabled={idBusy}
+                      onClick={() => deleteIdentity(item)}
+                    >
+                      删除
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            {/* 新建分人格 */}
+            <div className="flex items-center gap-2 pt-1">
+              <input
+                className="input flex-1 !py-1.5 text-xs"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") createIdentity();
+                }}
+                placeholder="新分人格的名字，例如：树洞模式 / 元气搭子"
+                maxLength={20}
+                disabled={idBusy || identities.length >= 8}
+              />
+              <button
+                className="btn-ghost !py-1.5 text-xs shrink-0"
+                disabled={idBusy || !newName.trim() || identities.length >= 8}
+                onClick={createIdentity}
+              >
+                ＋ 新建
+              </button>
+            </div>
+            {identities.length >= 8 && (
+              <div className="text-[11px] text-slate-600">
+                已达上限 8 个，删除一个后才能新建。
+              </div>
+            )}
+          </div>
+        </div>
 
         {/* 头部 */}
         <div className="card">

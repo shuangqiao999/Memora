@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..core import crypto
 
@@ -247,6 +247,102 @@ class SessionStore:
             d["summary"] = crypto.decrypt(d.pop("summary_enc", "") or "")
             out.append(d)
         return out
+
+    # ── 全局消息搜索（v0.9.0）──
+
+    def search_messages(self, q: str, limit: int = 50,
+                        max_scan: int = 20000) -> list[dict]:
+        """跨全部会话的原文关键词搜索（大小写不敏感，最新在前）。
+
+        消息内容字段级加密落库，SQL LIKE 无法作用于密文 → 取回解密后
+        在 Python 侧过滤（个人库规模，成本可忽略；扫描上限 max_scan
+        条最近消息兜底极端数据量）。附来源会话标题供前端跳转。
+        """
+        q = (q or "").strip().lower()
+        if not q:
+            return []
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE status != 'deleted' "
+            "ORDER BY id DESC LIMIT ?", (max_scan,)).fetchall()
+        titles = {str(r["id"]): (r["title"] or "") for r in
+                  self._conn.execute("SELECT id, title FROM sessions")}
+        out: list[dict] = []
+        for r in rows:
+            d = dict(r)
+            content = crypto.decrypt(d.pop("content_enc", ""))
+            if q in content.lower():
+                d["content"] = content
+                d["session_title"] = titles.get(str(d["session_id"]), "")
+                out.append(d)
+                if len(out) >= limit:
+                    break
+        return out
+
+    # ── 备份导入（v0.9.0）：按 ID 合并，已存在则跳过 ──
+
+    def bulk_import_sessions(self, rows: list[Any]) -> tuple[int, int]:
+        """批量导入会话（导出格式：summary 为明文）。返回 (导入, 跳过)。"""
+        imported = skipped = 0
+        with self._conn as conn:
+            for r in rows:
+                if not isinstance(r, dict):
+                    skipped += 1
+                    continue
+                sid = str(r.get("id") or "")
+                if not sid or conn.execute(
+                        "SELECT 1 FROM sessions WHERE id = ?",
+                        (sid,)).fetchone():
+                    skipped += 1
+                    continue
+                now = _now()
+                conn.execute(
+                    "INSERT INTO sessions (id, title, created_at, updated_at, "
+                    "summary_enc, summary_upto, emotion, relation_stage, "
+                    "intimacy, memory_disabled, extract_upto) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (sid, str(r.get("title") or "")[:100],
+                     str(r.get("created_at") or now),
+                     str(r.get("updated_at") or now),
+                     crypto.encrypt(str(r.get("summary") or "")),
+                     int(r.get("summary_upto") or 0),
+                     str(r.get("emotion") or ""),
+                     str(r.get("relation_stage") or "acquaintance"),
+                     int(r.get("intimacy") or 0),
+                     int(r.get("memory_disabled") or 0),
+                     int(r.get("extract_upto") or 0)))
+                imported += 1
+        return imported, skipped
+
+    def bulk_import_messages(self, rows: list[Any]) -> tuple[int, int]:
+        """批量导入消息（导出格式：content 为明文，导入时用本机密钥
+        重新加密）。孤儿消息（来源会话不存在）计入跳过。"""
+        imported = skipped = 0
+        with self._conn as conn:
+            for r in rows:
+                if not isinstance(r, dict):
+                    skipped += 1
+                    continue
+                mid = str(r.get("message_id") or "")
+                sid = str(r.get("session_id") or "")
+                if not mid or conn.execute(
+                        "SELECT 1 FROM messages WHERE message_id = ?",
+                        (mid,)).fetchone() \
+                        or not sid or not conn.execute(
+                        "SELECT 1 FROM sessions WHERE id = ?",
+                        (sid,)).fetchone():
+                    skipped += 1
+                    continue
+                conn.execute(
+                    "INSERT INTO messages (message_id, session_id, role, "
+                    "content_enc, sensitivity, status, trace_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'normal', ?, ?)",
+                    (mid, sid, str(r.get("role") or "user"),
+                     crypto.encrypt(str(r.get("content") or "")),
+                     str(r.get("sensitivity") or "normal"),
+                     str(r.get("trace_id") or ""),
+                     str(r.get("created_at") or _now())))
+                imported += 1
+        return imported, skipped
 
     def wipe_all(self) -> None:
         """删除全部会话与消息（保留用户/审计/设置）。"""

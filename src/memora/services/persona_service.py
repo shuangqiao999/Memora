@@ -107,9 +107,14 @@ class PersonaService:
         # relationship_state：关系语气由 LLM 按聊天内容评估的亲密度驱动
         self._intimacy = intimacy_provider
 
+    def _uid(self, user_id: str | None) -> str:
+        """v0.9.0 多人格：未显式指定时解析为当前激活人格 ID。"""
+        return user_id or self._store.get_active_id()
+
     # ── 读取与初始化 ──
 
-    def get_or_create(self, user_id: str = "local") -> dict:
+    def get_or_create(self, user_id: str | None = None) -> dict:
+        user_id = self._uid(user_id)
         profile = self._store.get_profile(user_id)
         if profile:
             return profile
@@ -265,8 +270,9 @@ class PersonaService:
 
     # ── 用户编辑 / 锁定 / 回滚 ──
 
-    def update_by_user(self, patch: dict, user_id: str = "local",
+    def update_by_user(self, patch: dict, user_id: str | None = None,
                        reason: str = "用户手动编辑") -> dict:
+        user_id = self._uid(user_id)
         profile = self.get_or_create(user_id)
         persona = copy.deepcopy(profile["persona"])
         old_persona = copy.deepcopy(persona)
@@ -297,7 +303,8 @@ class PersonaService:
         return {"persona": new_persona, "version": new_persona["version"],
                 "diff": diff}
 
-    def set_locks(self, fields: list[str], user_id: str = "local") -> dict:
+    def set_locks(self, fields: list[str], user_id: str | None = None) -> dict:
+        user_id = self._uid(user_id)
         profile = self.get_or_create(user_id)
         self._store.save_profile(profile["persona"], user_id=user_id,
                                  locked_fields=fields,
@@ -307,7 +314,8 @@ class PersonaService:
                         detail={"reason": "更新锁定字段", "locked": fields})
         return {"locked_fields": fields}
 
-    def rollback(self, version_id: str, user_id: str = "local") -> dict:
+    def rollback(self, version_id: str, user_id: str | None = None) -> dict:
+        user_id = self._uid(user_id)
         version = self._store.get_version(version_id)
         if not version or version.get("user_id", user_id) != user_id:
             raise ValueError("版本不存在")
@@ -331,14 +339,15 @@ class PersonaService:
                         detail={"to_version": old_persona.get("version")})
         return {"persona": restored, "diff": diff}
 
-    def list_versions(self, user_id: str = "local") -> list[dict]:
-        return self._store.list_versions(user_id)
+    def list_versions(self, user_id: str | None = None) -> list[dict]:
+        return self._store.list_versions(self._uid(user_id))
 
     # ── 安全标记（系统写入，不算人格变更）──
 
     def set_safety_flags(self, *, minor: bool | None = None,
                          dependency_risk: str | None = None,
-                         user_id: str = "local") -> None:
+                         user_id: str | None = None) -> None:
+        user_id = self._uid(user_id)
         profile = self.get_or_create(user_id)
         persona = profile["persona"]
         changed = False
@@ -361,8 +370,9 @@ class PersonaService:
     # ── 记忆摘要自动刷新（低影响，设计书 §7.2-4）──
 
     def refresh_memory_summary(self, confirmed_memories: list[dict],
-                               user_id: str = "local") -> bool:
+                               user_id: str | None = None) -> bool:
         """用最新已确认记忆刷新 memory_summary 节；有变化才写版本。"""
+        user_id = self._uid(user_id)
         profile = self.get_or_create(user_id)
         persona = profile["persona"]
         old = copy.deepcopy(persona)
@@ -397,8 +407,9 @@ class PersonaService:
     # ── AI 提议（中/高影响更新，设计书 §7.2）──
 
     async def suggest_updates(self, new_memories: list[dict],
-                              user_id: str = "local") -> list[dict]:
+                              user_id: str | None = None) -> list[dict]:
         """根据新增记忆生成人格更新提议（仅提议，不自动生效）。"""
+        user_id = self._uid(user_id)
         try:
             if not config.persona_llm_suggest:
                 return []
@@ -472,7 +483,8 @@ class PersonaService:
         return added
 
     def approve_suggestion(self, suggestion_id: str,
-                           user_id: str = "local") -> dict | None:
+                           user_id: str | None = None) -> dict | None:
+        user_id = self._uid(user_id)
         profile = self.get_or_create(user_id)
         pending = profile.get("pending") or []
         sug = next((s for s in pending if s.get("id") == suggestion_id), None)
@@ -495,7 +507,8 @@ class PersonaService:
         return result
 
     def reject_suggestion(self, suggestion_id: str,
-                          user_id: str = "local") -> bool:
+                          user_id: str | None = None) -> bool:
+        user_id = self._uid(user_id)
         profile = self.get_or_create(user_id)
         pending = profile.get("pending") or []
         new_pending = [s for s in pending if s.get("id") != suggestion_id]
@@ -507,3 +520,120 @@ class PersonaService:
         self._audit.add("persona.suggestion_rejected", object_type="persona",
                         object_id=suggestion_id)
         return True
+
+    # ── 多人格管理（v0.9.0）：目录 + 切换 + 增删改 ──
+
+    MAX_PERSONAS = 8
+
+    def list_identities(self) -> list[dict]:
+        """全部人格目录（激活在前），附待确认提议数。"""
+        return self._store.list_catalog()
+
+    def get_active_identity(self) -> dict:
+        """当前激活人格的目录信息（id/name）。"""
+        pid = self._store.get_active_id()
+        for it in self._store.list_catalog():
+            if it["persona_id"] == pid:
+                return {"id": pid, "name": it.get("name", ""),
+                        "pending_count": it.get("pending_count", 0)}
+        return {"id": pid, "name": "默认人格", "pending_count": 0}
+
+    def create_identity(self, name: str) -> dict:
+        """新建人格（默认模板）并立即激活；返回新人格的档案视图。"""
+        name = (name or "").strip()[:24] or "新人格"
+        if self._store.count_catalog() >= self.MAX_PERSONAS:
+            raise ValueError(f"最多支持 {self.MAX_PERSONAS} 个人格")
+        pid = uuid.uuid4().hex[:16]
+        persona = default_persona()
+        persona["persona_id"] = pid
+        persona["version"] = 1
+        self._store.save_profile(persona, user_id=pid)
+        self._store.add_version(persona, [], "初始人格文件",
+                                operator="user", user_id=pid)
+        self._store.add_catalog_entry(pid, name)
+        self._store.set_active(pid)
+        self._audit.add("persona.identity_created", object_type="persona",
+                        object_id=pid, detail={"name": name})
+        return self.get_or_create(pid)
+
+    def rename_identity(self, persona_id: str, name: str) -> bool:
+        name = (name or "").strip()[:24]
+        if not name:
+            return False
+        ok = self._store.rename_catalog_entry(persona_id, name)
+        if ok:
+            self._audit.add("persona.identity_renamed", object_type="persona",
+                            object_id=persona_id, detail={"name": name})
+        return ok
+
+    def activate_identity(self, persona_id: str) -> dict | None:
+        """切换激活人格（聊天/人格卡/提议全部跟随）；不存在返回 None。"""
+        if not self._store.set_active(persona_id):
+            return None
+        self._audit.add("persona.identity_activated", object_type="persona",
+                        object_id=persona_id)
+        return self.get_or_create(persona_id)
+
+    def delete_identity(self, persona_id: str) -> bool:
+        """删除人格（文件 + 版本 + 目录）；最后一个人格不可删。
+
+        删除的是激活人格时，自动激活剩余人格中更新时间最近的一个。
+        """
+        catalog = self._store.list_catalog()
+        if persona_id not in {it["persona_id"] for it in catalog}:
+            return False
+        if len(catalog) <= 1:
+            raise ValueError("至少保留一个人格，无法删除")
+        was_active = any(it["persona_id"] == persona_id and it["is_active"]
+                         for it in catalog)
+        self._store.delete_persona_data(persona_id)
+        self._store.remove_catalog_entry(persona_id)
+        if was_active:
+            remaining = [it for it in catalog
+                         if it["persona_id"] != persona_id]
+            if remaining:
+                self._store.set_active(remaining[0]["persona_id"])
+        self._audit.add("persona.identity_deleted", object_type="persona",
+                        object_id=persona_id)
+        return True
+
+    def import_identities(self, entries: list[dict]) -> int:
+        """从备份导入多个人格（v0.9.0）：全部建为独立新人格，不覆盖现有。
+
+        entries: [{name, persona, is_active}]；导入后激活备份中标记的
+        激活人格（缺失则激活第一个导入的）。返回导入个数。
+        """
+        if not isinstance(entries, list):
+            raise ValueError("人格导入数据无效")
+        imported_pids: list[str] = []
+        target_active: str | None = None
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            persona = e.get("persona")
+            if not isinstance(persona, dict) or not persona:
+                continue
+            pid = uuid.uuid4().hex[:16]
+            imported = copy.deepcopy(persona)
+            imported["persona_id"] = pid
+            imported["user_id"] = pid
+            try:
+                imported["version"] = max(1, int(imported.get("version", 1)))
+            except (TypeError, ValueError):
+                imported["version"] = 1
+            imported["updated_at"] = _now()
+            self._store.save_profile(imported, user_id=pid)
+            self._store.add_version(imported, [], "来自备份导入",
+                                    operator="system", user_id=pid)
+            name = str(e.get("name") or "").strip()[:24] or "导入的人格"
+            self._store.add_catalog_entry(pid, name)
+            if e.get("is_active") and target_active is None:
+                target_active = pid
+            imported_pids.append(pid)
+        if not imported_pids:
+            return 0
+        self._store.set_active(target_active or imported_pids[0])
+        self._audit.add("persona.imported", object_type="persona",
+                        object_id=",".join(imported_pids),
+                        detail={"count": len(imported_pids)})
+        return len(imported_pids)

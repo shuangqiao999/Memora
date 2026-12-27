@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, streamChat } from "../api";
 import type {
-  ChatMemoryRef, IntimacyState, MessageItem, PersonaProfile, PrivacySettings,
-  SafetyResources, SessionItem,
+  ChatMemoryRef, IntimacyState, MessageItem, MessageSearchResult,
+  PersonaProfile, PrivacySettings, SafetyResources, SessionItem,
 } from "../types";
 import { EmptyState, formatTime } from "../components";
 
@@ -22,6 +22,8 @@ interface DisplayMessage {
   content: string;
   created_at: string;
   local?: boolean;
+  // v0.9.0：服务端消息 ID（重新生成 / 朗读定位用；本地乐观消息为空）
+  message_id?: string;
 }
 
 const TONE_OPTIONS = [
@@ -65,6 +67,13 @@ export default function ChatPage({
   const [onbName, setOnbName] = useState("");
   const [onbAiName, setOnbAiName] = useState("小忆");
   const [onbTone, setOnbTone] = useState("warm");
+  // v0.9.0：全局搜索 / 语音朗读状态
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQ, setSearchQ] = useState("");
+  const [searchResults, setSearchResults] = useState<MessageSearchResult[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [speakingKey, setSpeakingKey] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -122,6 +131,7 @@ export default function ChatPage({
           role: m.role,
           content: m.content,
           created_at: m.created_at,
+          message_id: m.message_id,
         })),
       );
     } catch (e) {
@@ -175,24 +185,74 @@ export default function ChatPage({
     }
   };
 
-  const send = async () => {
+  // v0.9.0：会话导出 Markdown（纪念/分享回忆，纯本地文本）
+  const exportMarkdown = async () => {
+    if (!sessionId) return;
+    try {
+      await api.exportSessionMarkdown(sessionId);
+      showToast("ok", "会话已导出为 Markdown 文件");
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  // v0.9.0：朗读一条回复（Windows 系统本地语音，离线不联网）
+  const speak = async (m: DisplayMessage) => {
+    if (speakingKey || !m.content.trim()) return;
+    setSpeakingKey(m.key);
+    try {
+      const r = await api.speakTTS(m.content, settings?.tts_voice || "");
+      if (!r.ok) showToast("err", r.message);
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setSpeakingKey("");
+    }
+  };
+
+  // v0.9.0：全局消息搜索（弹窗内回车触发）
+  const doSearch = async () => {
+    const q = searchQ.trim();
+    if (!q) {
+      setSearchResults([]);
+      setSearched(false);
+      return;
+    }
+    setSearchLoading(true);
+    try {
+      const r = await api.searchMessages(q);
+      setSearchResults(r.results);
+      setSearched(true);
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setSearchLoading(false);
+    }
+  };
+
+  // 发送 / 重新生成共用流式管道（regenerateId 非空 = 重新生成最后回复）
+  const startStream = async (regenerateId = "") => {
     const text = input.trim();
-    if (!text || streaming) return;
-    setInput("");
+    if ((!text && !regenerateId) || streaming) return;
+    if (!regenerateId) {
+      setInput("");
+      setDraft("");
+    }
     setStreaming(true);
-    setDraft("");
     setMemoryCount(null);
     setMemoryRefs([]);
     setShowMemoryPanel(false);
     setNotice("");
-    const now = new Date().toISOString();
-    setMessages((prev) => [
-      ...prev,
-      { key: `local-u-${Date.now()}`, role: "user", content: text, created_at: now, local: true },
-    ]);
+    if (!regenerateId) {
+      const now = new Date().toISOString();
+      setMessages((prev) => [
+        ...prev,
+        { key: `local-u-${Date.now()}`, role: "user", content: text, created_at: now, local: true },
+      ]);
+    }
     try {
       await streamChat(
-        { session_id: sessionId, message: text },
+        { session_id: sessionId, message: text, regenerate: regenerateId },
         {
           onMeta: (e) => {
             if (e.new_session || !sessionId) setSessionId(e.session_id);
@@ -219,6 +279,7 @@ export default function ChatPage({
                     role: m.role,
                     content: m.content,
                     created_at: m.created_at,
+                    message_id: m.message_id,
                   })),
                 );
               } catch {
@@ -241,6 +302,11 @@ export default function ChatPage({
       setStreaming(false);
     }
   };
+
+  const send = () => startStream();
+
+  // v0.9.0：重新生成——以最后一条用户提问重跑回复，替换旧回复
+  const regenerate = (messageId: string) => startStream(messageId);
 
   const submitOnboarding = async () => {
     const patch: Record<string, unknown> = {
@@ -340,8 +406,26 @@ export default function ChatPage({
 
       {/* ── 聊天区 ── */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* 亲密度指示（AI 按聊天内容自动评估，每轮聊天后同步更新） */}
-        <div className="px-4 pt-2.5 flex justify-end">
+        {/* 工具栏：全局搜索 + 导出 Markdown（v0.9.0）| 亲密度指示 */}
+        <div className="px-4 pt-2.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => setShowSearch(true)}
+              title="在全部会话里搜索聊天内容（仅检索本机数据）"
+              className="px-2.5 py-1 rounded-full bg-slate-900/70 border border-slate-800 text-[11px] text-slate-400 hover:text-amber-300 hover:border-amber-800/60 cursor-pointer transition-colors"
+            >
+              🔍 搜索
+            </button>
+            {sessionId && (
+              <button
+                onClick={exportMarkdown}
+                title="把当前会话导出为 Markdown 文件，纪念或分享这段回忆"
+                className="px-2.5 py-1 rounded-full bg-slate-900/70 border border-slate-800 text-[11px] text-slate-400 hover:text-amber-300 hover:border-amber-800/60 cursor-pointer transition-colors"
+              >
+                📄 导出
+              </button>
+            )}
+          </div>
           <div
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/70 border border-slate-800 text-[11px] cursor-default"
             title={
@@ -443,10 +527,33 @@ export default function ChatPage({
                   </div>
                 </div>
               ) : (
-                <div className={`flex ${m.role === "user" ? "justify-end" : "justify-start"} gap-2.5`}>
+                <div className={`flex ${m.role === "user" ? "justify-end" : "justify-start"} gap-2.5 group`}>
                   {m.role === "assistant" && (
                     <div className="w-8 h-8 rounded-full bg-amber-900/40 border border-amber-800/50 flex items-center justify-center text-amber-400 text-sm shrink-0 mt-1">
                       {aiName.slice(0, 1)}
+                    </div>
+                  )}
+                  {/* v0.9.0：AI 回复操作（hover 显示）——朗读 + 重新生成 */}
+                  {m.role === "assistant" && (
+                    <div className="flex flex-col gap-1 pt-1.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <button
+                        onClick={() => speak(m)}
+                        disabled={speakingKey !== "" || !m.content.trim()}
+                        title="朗读这条回复（Windows 系统本地语音，完全离线）"
+                        className="w-6 h-6 rounded-md text-[11px] text-slate-500 hover:text-amber-300 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                      >
+                        {speakingKey === m.key ? "🔊" : "🔈"}
+                      </button>
+                      {!streaming && m.message_id &&
+                        !messages.slice(idx + 1).some((x) => x.role === "assistant") && (
+                        <button
+                          onClick={() => regenerate(m.message_id || "")}
+                          title="不满意？让 AI 重新生成这条回复"
+                          className="w-6 h-6 rounded-md text-[11px] text-slate-500 hover:text-amber-300 hover:bg-slate-800 cursor-pointer"
+                        >
+                          ↻
+                        </button>
+                      )}
                     </div>
                   )}
                   <div
@@ -631,6 +738,74 @@ export default function ChatPage({
               <button className="btn-primary" onClick={submitOnboarding}>
                 开始使用
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── 全局消息搜索弹窗（v0.9.0：跨全部会话检索，仅本机数据）── */}
+      {showSearch && (
+        <div
+          className="fixed inset-0 z-40 bg-black/60 flex items-start justify-center p-4 pt-20"
+          onClick={() => setShowSearch(false)}
+        >
+          <div
+            className="card w-full max-w-xl max-h-[70vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 pb-3 border-b border-slate-800">
+              <input
+                autoFocus
+                className="input flex-1"
+                value={searchQ}
+                onChange={(e) => setSearchQ(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") doSearch();
+                  if (e.key === "Escape") setShowSearch(false);
+                }}
+                placeholder="搜索全部聊天内容…（Enter 搜索，Esc 关闭）"
+              />
+              <button
+                className="btn-primary px-4"
+                disabled={searchLoading}
+                onClick={doSearch}
+              >
+                {searchLoading ? "搜索中…" : "搜索"}
+              </button>
+              <button
+                className="text-slate-500 hover:text-slate-300 px-2 cursor-pointer"
+                onClick={() => setShowSearch(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto mt-3 space-y-2">
+              {searched && searchResults.length === 0 && !searchLoading && (
+                <div className="text-center text-xs text-slate-600 py-8">
+                  没有找到包含「{searchQ.trim()}」的聊天记录
+                </div>
+              )}
+              {searchResults.map((r) => (
+                <button
+                  key={r.message_id}
+                  onClick={() => {
+                    setShowSearch(false);
+                    loadSession(r.session_id);
+                  }}
+                  className="w-full text-left rounded-lg border border-slate-800 bg-slate-900/60 hover:border-amber-800/60 px-3 py-2.5 cursor-pointer transition-colors"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-600">
+                    <span className="truncate">
+                      💬 {r.session_title || "未命名会话"} ·{" "}
+                      {r.role === "user" ? "我" : "AI"}
+                    </span>
+                    <span className="shrink-0">{formatTime(r.created_at)}</span>
+                  </div>
+                  <div className="text-xs text-slate-300 mt-1 line-clamp-3 whitespace-pre-wrap break-words">
+                    {r.content}
+                  </div>
+                </button>
+              ))}
             </div>
           </div>
         </div>

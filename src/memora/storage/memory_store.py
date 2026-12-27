@@ -245,6 +245,26 @@ class MemoryStore:
             "SELECT * FROM memories ORDER BY created_at").fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def bulk_import(self, rows: list[Any]) -> tuple[int, int]:
+        """批量导入记忆（v0.9.0 备份恢复）：按 ID 合并，已存在则跳过。
+
+        导出文件中的 content/detail 为明文，insert 会用本机密钥重新
+        加密落库；不覆盖本地已有同 ID 记忆（保护本地较新的编辑）。
+        """
+        imported = skipped = 0
+        for r in rows:
+            if not isinstance(r, dict):
+                skipped += 1
+                continue
+            mid = str(r.get("id") or "")
+            if not mid or not str(r.get("content") or "").strip() \
+                    or self.get(mid):
+                skipped += 1
+                continue
+            self.insert(r)
+            imported += 1
+        return imported, skipped
+
     def wipe_all(self) -> None:
         with self._conn as conn:
             conn.execute("DELETE FROM memories")

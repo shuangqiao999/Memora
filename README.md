@@ -18,12 +18,16 @@ Memora 是一款以**长期记忆**与**动态人格**为核心的情感陪伴�
 | 🕸️ 记忆图谱 | 3D 力导向可视化（react-force-graph-3d）：节点 = 已确认记忆（按类型着色、连接数定大小）；边分双轨——相似度边（Embedding 余弦 KNN，零成本）+ LLM 关系边（可选、持久化） |
 | 🔍 混合检索 | 字面打分 + sqlite-vec 向量索引，RRF 融合；KNN 自适应过采样（可见结果不足时倍增、10× 封顶）保证极端作用域占比下全局记忆仍被召回；向量化后台异步进行，未配置 Embedding 或服务不可用时**自动降级为纯字面检索**；聊天页可展开「检索解释面板」，逐条查看本轮记忆被召回的原因（字面命中/语义召回/双路融合） |
 | 🎭 人格文件 | 结构化关系配置（非模型参数）：稳定特质、用户偏好、边界、风格规则；**可编辑、可锁定、可版本化、可一键回滚**；AI 提议变更、用户采纳 |
+| 🎭 多人格 | 最多 **8 个分人格**，各自独立的人格设定、记忆、亲密度与 AI 提议；「人格」页新建 / 重命名 / 一键切换 / 删除（最后一个人格不可删，删除激活人格自动回落）；备份导入时的人格作为独立新人格导入、不覆盖现有设定 |
 | 💞 自动亲密度 | 每轮聊天后由 LLM 审查最近聊天内容打分（-100 ~ +100，**只看内容、与消息条数无关**），数值与关系状态文字存入数据库并**编译进系统提示词**（AI 语气随关系自然调整）；单次评估相对当前值最多变动 ±10、显示值取最近 3 次评估移动平均——关系渐进呈现、不随单轮跳变；人格页顶部与聊天页顶部同步展示；**只读、不可手动修改**；无痕会话与不记忆模式不评估 |
 | 👤 用户画像 | 「人格」页从「全局 + 已确认 + 非敏感」记忆中聚合生成画像（沟通偏好/常聊话题/关系节奏/明确边界/不喜欢的方式五类），**AI 只提议：候选不注入，你确认后才生效注入**；每条带来源记忆、可展开追溯，可编辑/关闭/删除；来源记忆被删除/禁用/改作用域/过期时自动失效（stale）停注入；生成结果经敏感词/诊断标签/绝对化推断二次过滤；**不做心理诊断与人格标签推断**、未成年人不生成、无痕会话与不记忆模式不读不写、危机模板优先、当前消息永远优先于画像；随整体导出一并导出、一键彻底删除一并清空 |
-| 🔒 用户可控 | 不记忆模式、无痕会话、留存期限、不记忆话题、逐条查看/编辑/禁用/删除记忆、整体导出（导出前明示明文警示）、一键彻底删除、审计日志（不记录记忆正文）；后台任务失败自动有界重试，超限转「死信」挂起，可在隐私页人工重试或丢弃（错误详情脱敏落库） |
+| 🔒 用户可控 | 不记忆模式、无痕会话、留存期限、不记忆话题、逐条查看/编辑/禁用/删除记忆、整体导出（导出前明示明文警示）、**从备份导入（按 ID 合并不覆盖，本机密钥重新加密）**、一键彻底删除、审计日志（不记录记忆正文）；后台任务失败自动有界重试，超限转「死信」挂起，可在隐私页人工重试或丢弃（错误详情脱敏落库） |
 | 🛡 安全兜底 | 中文危机关键词识别（高/中两档）、模板优先回复、心理援助热线转介（12356 等）、未成年人保护、依赖风险标记；可选 **LLM 语义安检**（识别换说法表达的危机信号，只升级不降级，失败自动回退关键词安检） |
 | 🔐 本地加密 | 消息内容与记忆正文/原话均 AES-256-GCM 字段级加密存储于本机 SQLite（WAL），密钥本地生成；运行日志统一对手机号/身份证号/银行卡号/邮箱等 PII 打码、QQ 消息正文不落日志；记忆页搜索为解密后内存过滤（1000 条 P95 < 300ms，实测基准测试覆盖）；密钥不可用时窗口顶部红色警示横幅提示（数据可能明文落库）并引导修复；「隐私」页提供「数据备份」引导卡片（定期导出 JSON，防硬盘故障/误删） |
 | 💬 多入口共用 | 桌面原生窗口 + QQ 官方机器人（群聊 @ / 私聊），人格、记忆、作用域与安全策略两端完全共用 |
+| 💌 主动关心 | 可选开启：距上次聊天超过设定时长（2~48 小时）且无待办任务时，AI 在专属「主动关心」会话里主动问候一句；无痕会话与不记忆模式不触发；LLM 故障自动有界重试、超限转死信，不丢消息 |
+| 🔊 语音朗读 | AI 回复一键朗读：Windows 系统自带语音（System.Speech）**完全离线合成**；音色可选、可试听；文本经编码传递防注入 |
+| 🔎 聊天体验 | 全局消息搜索（跨全部会话检索原文、点击直达会话）· 最后一条回复可**重新生成**（旧回复软删除不重复落库）· 会话可导出 **Markdown** 文件纪念分享 |
 | 🔌 模型可替换 | OpenAI 兼容适配层：DeepSeek / Kimi / 智谱 / 阿里云百炼 / 硅基流动 / 火山 / 千帆 / 混元 / OpenAI / Ollama / LM Studio / 自定义 |
 
 **非目标**（设计书 §1.3）：不做心理治疗或医疗诊断；不鼓励以 AI 替代真实人际关系；不将数据用于广告或售卖。
@@ -47,11 +51,12 @@ Python FastAPI 后端（模块化单体，绑定 127.0.0.1）
         │     ├── profile_service  用户画像（聚合生成/二次过滤/确认生效/失效）
         │     ├── session_service  会话/上下文/滚动摘要/留存清理/无痕会话
         │     ├── safety           危机识别/模板回复/转介资源/LLM 语义安检（可选）
-        │     ├── worker           后台任务（outbox + asyncio：抽取/摘要/人格/向量化/图谱/亲密度/画像）
-        │     └── container        服务容器（单一装配点）
+        │     ├── proactive_service 主动关心（按间隔巡检，专属会话问候）
+        │     ├── worker           后台任务（outbox + asyncio：抽取/摘要/人格/向量化/图谱/亲密度/画像/主动关心）
+        │     └── container        服务容器（单一装配点；含备份导入/导出合并语义）
         ├── storage/      SQLite 存储层（字段级加密透明化）+ sqlite-vec 向量索引
-        │                 （sessions/messages/memories/persona/用户画像/关系边/任务/审计/设置）
-        └── core/         providers（模型适配）/ llm_client / embeddings / crypto / rules / prompts / logmask（日志脱敏）
+        │                 （sessions/messages/memories/persona/分人格目录/用户画像/关系边/任务/审计/设置）
+        └── core/         providers（模型适配）/ llm_client / embeddings / crypto / rules / prompts / tts（系统语音）/ logmask（日志脱敏）
 ```
 
 聊天主流程（设计书 §9）：
@@ -161,7 +166,7 @@ Rename-Item apps\memora\src-tauri\resources\memora-backend\Memora.exe memora-bac
 
 # 5. 构建桌面安装程序（NSIS）
 cd apps\memora; npm run tauri -- build
-# 产物：src-tauri\target\release\bundle\nsis\Memora_0.8.1_x64-setup.exe
+# 产物：src-tauri\target\release\bundle\nsis\Memora_0.9.0_x64-setup.exe
 ```
 
 便携版（免安装）：把 `src-tauri\target\release\memora.exe`、`packaging\使用说明.txt` 与 `memora-backend\` 目录（第 4 步产物）放在同一目录压缩为 zip 即可。
@@ -170,6 +175,7 @@ cd apps\memora; npm run tauri -- build
 - 双击桌面图标「Memora 记忆伴侣」直接打开原生窗口，无需浏览器、无控制台黑窗；
 - 点 × 最小化到系统托盘，托盘菜单可「显示窗口 / 退出」；
 - 本地服务由壳以 sidecar 方式静默拉起；壳退出时经 Windows Job Object 自动回收后端（杜绝孤儿进程占用 8700）；
+- 正式构建内置**后端健康看门狗**：每 15 秒探测本地服务，连续 3 次失败自动重启（最多连续 5 次防风暴），界面自动重新连接；诊断见 launcher.log；
 - 重复启动自动聚焦已有窗口（单实例）；启动诊断日志在 `%LOCALAPPDATA%\Memora\logs\launcher.log`；
 - 「设置」页「关于与更新」卡片可检查 GitHub Releases 上的新版本：已是最新则提示；发现新版本显示版本号与下载地址（一键复制）；升级不丢失数据（数据库与加密密钥保留在 `%LOCALAPPDATA%\Memora`）；
 - 用户数据保存在 `%LOCALAPPDATA%\Memora\`（可用 `MEMORA_DATA_DIR` 覆盖）；
@@ -179,7 +185,7 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 279 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client
+pytest                 # 337 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格）/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client/备份导入/全局搜索/重新生成/主动关心/TTS/Markdown 导出
 ruff check src tests scripts   # lint 零容忍门禁（CI 同步执行）
 mypy                        # 类型检查（storage / crypto / llm_client 严格模式，CI 同步执行）
 ```
@@ -188,16 +194,18 @@ mypy                        # 类型检查（storage / crypto / llm_client 严�
 
 | 分组 | 端点 |
 |------|------|
-| 会话 | `GET/POST /sessions` · `GET/DELETE /sessions/{id}`（DELETE 支持 `?delete_memories=true` 级联）· `DELETE /sessions/{id}/messages/{mid}` · `PATCH /sessions/{id}/memory`（无痕开关） |
-| 聊天 | `POST /chat/stream`（SSE：meta/memory/delta/notice/done 事件） |
+| 会话 | `GET/POST /sessions` · `GET/DELETE /sessions/{id}`（DELETE 支持 `?delete_memories=true` 级联）· `DELETE /sessions/{id}/messages/{mid}` · `PATCH /sessions/{id}/memory`（无痕开关）· `GET /sessions/{id}/export`（导出 Markdown） |
+| 聊天 | `POST /chat/stream`（SSE：meta/memory/delta/notice/done 事件；支持 `regenerate` 重新生成最后一条回复） |
+| 消息搜索 | `GET /messages/search?q=&limit=`（跨全部会话原文检索，附来源会话标题） |
 | 记忆 | `GET /memories`（「仅本会话」记忆附来源会话标题）· `PATCH /memories/{id}`（内容/作用域）· `POST /memories/{id}/confirm` · `POST /memories/{id}/disable` · `DELETE /memories/{id}` · `POST /memories/{id}/restore` · `POST /memories/{id}/purge` · `POST /memories/{id}/resolve-conflict`（merge/overwrite/coexist）· `POST /memory/reindex` |
 | 图谱 | `GET /graph` · `POST /graph/rebuild-relations` |
-| 人格 | `GET/PATCH /persona` · `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` |
+| 人格 | `GET/PATCH /persona`（附当前激活分人格信息）· `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` · `GET/POST /persona/identities`（分人格目录/新建）· `PATCH /persona/identities/{id}`（重命名）· `POST /persona/identities/{id}/activate`（切换）· `DELETE /persona/identities/{id}`（删除，最后一个人格拒删） |
 | 亲密度 | `GET /intimacy`（当前值，只读）· `GET /intimacy/history`（评估历史）——LLM 按最近聊天内容自动评估，无写入接口 |
 | 用户画像 | `GET /profile`（画像 + 分项 + 来源追溯）· `POST /profile/generate`（生成候选）· `POST /profile/confirm`（确认生效）· `PATCH /profile`（编辑摘要/分项/删除分项）· `POST /profile/disable`（关闭停注入）· `DELETE /profile`（物理删除） |
-| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics）· `GET /audit` · `POST /data/export` · `POST /data/delete` |
+| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / tts_voice 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/delete` |
 | 模型配置 | `GET /config/providers` · `GET/POST /config/llm` · `POST /config/llm/test` · `GET/POST /config/embedding` · `POST /config/embedding/test` · `POST /config/models` |
 | QQ 机器人 | `GET/POST /config/qq` · `POST /config/qq/test` |
+| 语音朗读 | `GET /tts/voices`（系统语音包列表）· `POST /tts/speak`（System.Speech 本地合成，离线） |
 | 其他 | `GET /health` · `GET /stats`（附 `jobs_pending`/`jobs_dead` 计数）· `GET /safety/resources` · `POST /safety/report` |
 | 后台任务 | `GET /jobs/dead`（死信列表）· `POST /jobs/{id}/retry`（人工重试）· `DELETE /jobs/{id}`（丢弃死信） |
 
@@ -212,7 +220,7 @@ mypy                        # 类型检查（storage / crypto / llm_client 严�
 - 数据流向披露（完整清单见下表）：每轮检索命中的记忆内容会注入系统提示词，发送给你配置的**聊天模型**；开启语义检索时，记忆正文还会发送到 **Embedding 服务**做向量化（向量与原文仅存本机）。
 - 「不记忆话题」指含相关话题的记忆卡片**不入库**；开启「模型辅助抽取」时对话原文仍会发送给模型做抽取，过滤发生在抽取结果入库前。
 - 导出文件为明文 JSON（含聊天记录、记忆内容、人格档案、用户画像与亲密度历史）：文件开头附带 `privacy_notice` 明文警示声明，前端导出前弹确认框提醒（请妥善保管）；「一键彻底删除」会同时清空用户画像（含版本历史）。
-- 「隐私」页提供：留存期限设置、不记忆话题、审计日志、整体导出、一键彻底删除，以及「数据备份」引导卡片（Memora 不做静默云备份——所有数据只在你手里，建议定期导出 JSON 防硬盘故障/误删）。
+- 「隐私」页提供：留存期限设置、不记忆话题、审计日志、整体导出、**从备份导入（按 ID 合并不覆盖，本机密钥重新加密）**、一键彻底删除，以及「数据备份」引导卡片（Memora 不做静默云备份——所有数据只在你手里，建议定期导出 JSON 防硬盘故障/误删）。
 - 卸载默认不删除数据；仅卸载向导勾选「删除应用数据」或手动删除数据目录才会清除。
 
 ### 数据流向表（全部外发路径）
@@ -225,13 +233,14 @@ mypy                        # 类型检查（storage / crypto / llm_client 严�
 | 4 | 会话摘要 | 消息数达阈值 | 近期对话 transcript | 配置的**聊天模型**服务商 |
 | 5 | 人格更新提议 | 开启「AI 人格提议」 | 新记忆（≤8 条：类型/正文/置信度）+ 人格摘录（特质/偏好/边界） | 配置的**聊天模型**服务商 |
 | 6 | 亲密度评估 | 每轮聊天后（无痕/不记忆模式除外） | 最近聊天窗口 transcript | 配置的**聊天模型**服务商 |
-| 7 | 用户画像生成 | 人格页手动点「生成画像」 | 过滤后的「全局 + 已确认 + 非敏感」记忆条目（≤40 条，不含原始聊天） | 配置的**聊天模型**服务商 |
-| 8 | 图谱关系边 | 开启「LLM 关系边」 | 记忆卡片正文（新记忆 ≤64 条 + 候选池摘要） | 配置的**聊天模型**服务商 |
-| 9 | 语义检索向量化 | 配置 Embedding 服务 | 检索查询（每轮）+ 记忆正文（回填/编辑/确认时） | **Embedding 服务**（向量仅存本机） |
-| 10 | QQ 机器人 | 启用 QQ 接入 | 聊天消息与回复 | **腾讯 QQ 开放平台**服务器（botpy 中转） |
-| 11 | 更新检查 | 「设置」页手动点「检查更新」 | 仅请求 GitHub Releases 最新版本号（不含任何用户数据；GitHub 可见网络地址） | **GitHub** |
+| 7 | 主动关心 | 开启「主动关心」且到达间隔（无痕/不记忆模式除外） | 会话摘要上下文 | 配置的**聊天模型**服务商 |
+| 8 | 用户画像生成 | 人格页手动点「生成画像」 | 过滤后的「全局 + 已确认 + 非敏感」记忆条目（≤40 条，不含原始聊天） | 配置的**聊天模型**服务商 |
+| 9 | 图谱关系边 | 开启「LLM 关系边」 | 记忆卡片正文（新记忆 ≤64 条 + 候选池摘要） | 配置的**聊天模型**服务商 |
+| 10 | 语义检索向量化 | 配置 Embedding 服务 | 检索查询（每轮）+ 记忆正文（回填/编辑/确认时） | **Embedding 服务**（向量仅存本机） |
+| 11 | QQ 机器人 | 启用 QQ 接入 | 聊天消息与回复 | **腾讯 QQ 开放平台**服务器（botpy 中转） |
+| 12 | 更新检查 | 「设置」页手动点「检查更新」 | 仅请求 GitHub Releases 最新版本号（不含任何用户数据；GitHub 可见网络地址） | **GitHub** |
 
-> 说明：未配置模型/Embedding 时，第 1~9 条外发路径全部静默跳过（纯本地运行，无数据出本机；QQ 接入除外）。Embedding「连接测试」仅发送固定文本，不含用户数据。
+> 说明：未配置模型/Embedding 时，第 1~10 条外发路径全部静默跳过（纯本地运行，无数据出本机；QQ 接入除外）。语音朗读使用 Windows 系统本地语音，不外发任何数据。Embedding「连接测试」仅发送固定文本，不含用户数据。
 
 ## 目录结构
 
@@ -255,14 +264,14 @@ Memora/
 ├── apps/memora/             React 前端（Vite + Tailwind，全中文）
 │   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理）
 ├── packaging/               打包脚本（PyInstaller spec、图标生成、使用说明）
-└── tests/                   pytest 测试（279 项）
+└── tests/                   pytest 测试（337 项）
 ```
 
 ## 路线图（设计书 §15）
 
 - **阶段 1（当前 MVP）**：聊天、记忆卡片、人格文件、隐私控制、危机识别 ✅
 - **阶段 2 信任增强**：混合检索（语义检索）✅ · 记忆图谱 ✅ · 记忆作用域与无痕会话 ✅ · QQ 机器人 ✅ · 记忆冲突处理（合并/覆盖/并存裁决）✅ · 检索解释（召回原因可查）✅ · 候选分层运营（临期优先/批量管理）✅ · 任务死信人工处置 ✅ · 记忆质量离线基线 ✅ · 用户画像（聚合已确认记忆、确认后生效）✅；人格版本 diff 可视化、导出删除自动化（规划中）
-- **阶段 3 体验增强**：关系节奏、情绪基线、主动关怀（可控）、多模型路由
+- **阶段 3 体验增强**：关系节奏 ✅（自动亲密度）· 主动关怀（可控）✅ · 多模型路由（规划中）
 - **阶段 4 规模化**：多租户与合规审计（Tauri 桌面壳已完成 ✅；向量检索已并入阶段 2 完成 ✅）
 
 ## 免责声明
