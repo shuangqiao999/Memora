@@ -5,6 +5,10 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .db import Database
 
 PERSONA_SECTIONS = (
     "stable_traits", "user_preferences",
@@ -18,7 +22,7 @@ def _now() -> str:
 
 class PersonaStore:
 
-    def __init__(self, db) -> None:
+    def __init__(self, db: Database) -> None:
         self._db = db
 
     @property
@@ -102,7 +106,7 @@ class PersonaStore:
             conn.execute("DELETE FROM persona_versions")
 
     @staticmethod
-    def _row_to_dict(row) -> dict:
+    def _row_to_dict(row: Any) -> dict:
         d = dict(row)
         try:
             d["persona"] = json.loads(d.pop("persona_json"))
@@ -123,7 +127,7 @@ def compute_diff(old: dict, new: dict, path: str = "") -> list[dict]:
     """递归比较两份人格文件，输出扁平 diff 列表 [{path, old, new}]。"""
     diffs: list[dict] = []
 
-    def _walk(a, b, p):
+    def _walk(a: Any, b: Any, p: str) -> None:
         if isinstance(a, dict) and isinstance(b, dict):
             for k in sorted(set(a) | set(b)):
                 _walk(a.get(k), b.get(k), f"{p}.{k}" if p else k)
@@ -142,7 +146,7 @@ def apply_patch(persona: dict, patch: dict) -> dict:
     import copy
     result = copy.deepcopy(persona)
 
-    def _set_by_path(obj: dict, path: str, value) -> None:
+    def _set_by_path(obj: dict, path: str, value: Any) -> None:
         parts = path.split(".")
         cur = obj
         for part in parts[:-1]:
@@ -164,7 +168,7 @@ def apply_patch(persona: dict, patch: dict) -> dict:
     return result
 
 
-def get_by_path(obj: dict, path: str):
+def get_by_path(obj: dict, path: str) -> Any:
     cur = obj
     for part in path.split("."):
         if not isinstance(cur, dict) or part not in cur:
@@ -173,7 +177,7 @@ def get_by_path(obj: dict, path: str):
     return cur
 
 
-def set_by_path(obj: dict, path: str, value) -> None:
+def set_by_path(obj: dict, path: str, value: Any) -> None:
     parts = path.split(".")
     cur = obj
     for part in parts[:-1]:

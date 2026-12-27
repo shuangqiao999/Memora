@@ -9,6 +9,10 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .db import Database
 
 
 def _now() -> str:
@@ -17,7 +21,7 @@ def _now() -> str:
 
 class RelationStore:
 
-    def __init__(self, db) -> None:
+    def __init__(self, db: Database) -> None:
         self._db = db
 
     @property

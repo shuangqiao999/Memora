@@ -17,6 +17,10 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .db import Database
 
 PROFILE_STATUSES = ("off", "insufficient", "pending", "active", "stale")
 # 画像分项类别（spec：沟通偏好/常聊话题/关系节奏/明确边界/不喜欢的方式）
@@ -42,7 +46,7 @@ def _now() -> str:
 
 class ProfileStore:
 
-    def __init__(self, db) -> None:
+    def __init__(self, db: Database) -> None:
         self._db = db
 
     @property
@@ -57,16 +61,19 @@ class ProfileStore:
             (profile_id,)).fetchone()
         return self._row_to_dict(row) if row else None
 
-    def create(self, profile_id: str = "local", **fields) -> dict:
+    def create(self, profile_id: str = "local", **fields: Any) -> dict:
         """新建画像行（默认 off）；已存在则更新给定字段。"""
         now = _now()
         with self._conn as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO user_profiles (id, updated_at) "
                 "VALUES (?, ?)", (profile_id, now))
-        return self.update(profile_id, **fields) or self.get(profile_id) or {}
+        # 先写入字段，再返回当前行（原表达式 `update() or get() or {}`
+        # 在 update 成功时短路返回 True 而非 dict，mypy 捕获的潜在 bug）
+        self.update(profile_id, **fields)
+        return self.get(profile_id) or {}
 
-    def update(self, profile_id: str, **fields) -> bool:
+    def update(self, profile_id: str, **fields: Any) -> bool:
         allowed = {"status", "summary", "pending_summary", "version",
                    "auto_enabled", "edited_by_user", "generated_at",
                    "confirmed_at", "stale_at", "disabled_at"}
@@ -88,7 +95,7 @@ class ProfileStore:
                 params)
             return cur.rowcount > 0
 
-    def set_status(self, profile_id: str, status: str, **extra) -> bool:
+    def set_status(self, profile_id: str, status: str, **extra: Any) -> bool:
         if status not in PROFILE_STATUSES:
             return False
         return self.update(profile_id, status=status, **extra)
@@ -135,7 +142,7 @@ class ProfileStore:
             (item_id,)).fetchone()
         return self._item_to_dict(row) if row else None
 
-    def update_item(self, item_id: str, **fields) -> bool:
+    def update_item(self, item_id: str, **fields: Any) -> bool:
         allowed = {"category", "text", "source_memory_ids", "confidence",
                    "status"}
         sets, params = [], []
@@ -258,14 +265,14 @@ class ProfileStore:
     # ── 行转换 ──
 
     @staticmethod
-    def _row_to_dict(row) -> dict:
+    def _row_to_dict(row: Any) -> dict:
         d = dict(row)
         d["auto_enabled"] = bool(d.get("auto_enabled"))
         d["edited_by_user"] = bool(d.get("edited_by_user"))
         return d
 
     @staticmethod
-    def _item_to_dict(row) -> dict:
+    def _item_to_dict(row: Any) -> dict:
         d = dict(row)
         try:
             d["source_memory_ids"] = json.loads(

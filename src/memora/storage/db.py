@@ -213,7 +213,7 @@ DEFAULT_SETTINGS: dict = {
 class Database:
     """SQLite 连接管理 + 建表。WAL + NORMAL 同步，短事务安全。"""
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: sqlite3.Connection | None = None

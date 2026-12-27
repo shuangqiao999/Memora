@@ -4,8 +4,12 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 from .db import DEFAULT_SETTINGS
+
+if TYPE_CHECKING:
+    from .db import Database
 
 
 def _now() -> str:
@@ -14,7 +18,7 @@ def _now() -> str:
 
 class SettingsStore:
 
-    def __init__(self, db) -> None:
+    def __init__(self, db: Database) -> None:
         self._db = db
         self._seed_defaults()
 
@@ -30,7 +34,7 @@ class SettingsStore:
                     "VALUES (?, ?, ?)",
                     (key, json.dumps(value), _now()))
 
-    def get(self, key: str, default=None):
+    def get(self, key: str, default: Any = None) -> Any:
         row = self._conn.execute(
             "SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
         if not row:
@@ -40,7 +44,7 @@ class SettingsStore:
         except Exception:
             return default
 
-    def set(self, key: str, value) -> None:
+    def set(self, key: str, value: Any) -> None:
         with self._conn as conn:
             conn.execute(
                 "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) "

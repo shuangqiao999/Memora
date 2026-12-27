@@ -4,8 +4,12 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 from ..core import crypto
+
+if TYPE_CHECKING:
+    from .db import Database
 
 
 def _now() -> str:
@@ -14,7 +18,7 @@ def _now() -> str:
 
 class SessionStore:
 
-    def __init__(self, db) -> None:
+    def __init__(self, db: Database) -> None:
         self._db = db
 
     @property

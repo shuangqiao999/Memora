@@ -27,6 +27,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.9.0",
+    "mypy>=1.13",
 ]
 
 [project.scripts]
@@ -54,3 +55,21 @@ quote-style = "double"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.11"
+# 渐进严格（成熟度审查 P2.10）：先覆盖数据/安全/LLM 核心模块，
+# 其余模块后续逐步纳入；CI 以本配置为门禁
+files = [
+    "src/memora/storage",
+    "src/memora/core/crypto.py",
+    "src/memora/core/llm_client.py",
+]
+ignore_missing_imports = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+strict_equality = true
+no_implicit_optional = true

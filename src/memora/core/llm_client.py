@@ -57,7 +57,7 @@ def parse_json_block(text: str) -> Any:
     return None
 
 
-def _extract_model_ids(data) -> list[str] | None:
+def _extract_model_ids(data: Any) -> list[str] | None:
     """从多种响应结构宽松提取模型名；无法识别返回 None。
 
     兼容：OpenAI {"data":[{"id"|"name"}]}、Ollama 原生 {"models":[{"name"}]}、

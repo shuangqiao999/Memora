@@ -23,6 +23,9 @@ jobs:
       - name: ruff 检查（零容忍门禁）
         run: uv run ruff check src tests scripts
 
+      - name: mypy 类型检查（storage / crypto / llm_client 严格模式）
+        run: uv run mypy
+
       - name: pytest（全离线，234+ 项）
         run: uv run pytest tests -q
 

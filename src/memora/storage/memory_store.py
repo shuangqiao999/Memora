@@ -10,9 +10,12 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..core import crypto
+
+if TYPE_CHECKING:
+    from .db import Database
 
 MEMORY_TYPES = ("fact", "preference", "event", "emotion", "relationship", "boundary")
 MEMORY_STATUS = ("candidate", "confirmed", "disabled", "deleted", "expired")
@@ -26,7 +29,7 @@ def _now() -> str:
 
 class MemoryStore:
 
-    def __init__(self, db) -> None:
+    def __init__(self, db: Database) -> None:
         self._db = db
 
     @property
@@ -134,7 +137,7 @@ class MemoryStore:
             out.append(d)
         return out
 
-    def update(self, memory_id: str, **fields) -> bool:
+    def update(self, memory_id: str, **fields: Any) -> bool:
         allowed = {"content", "detail", "type", "confidence", "sensitivity",
                    "status", "requires_confirmation", "locked", "expires_at",
                    "source_message_ids", "scope", "source", "conflict_with"}
@@ -272,7 +275,7 @@ class MemoryStore:
         return n
 
     @staticmethod
-    def _row_to_dict(row) -> dict:
+    def _row_to_dict(row: Any) -> dict:
         d = dict(row)
         # 字段级解密（明文直通，兼容未迁移的历史数据）
         d["content"] = crypto.decrypt(d.get("content") or "")

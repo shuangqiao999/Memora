@@ -12,6 +12,10 @@ from __future__ import annotations
 import contextlib
 import logging
 import sqlite3
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .db import Database
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +24,7 @@ _TABLE = "memory_vec"
 
 class VectorStore:
 
-    def __init__(self, db) -> None:
+    def __init__(self, db: Database) -> None:
         self._db = db
         self.available = False
         self.load_error = ""
@@ -130,7 +134,7 @@ class VectorStore:
             logger.exception("向量写入失败：%s", memory_id)
             return False
 
-    def delete(self, memory_ids) -> int:
+    def delete(self, memory_ids: list[str]) -> int:
         if not self.available:
             return 0
         n = 0

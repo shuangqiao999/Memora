@@ -4,6 +4,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .db import Database
 
 EVENT_LABELS = {
     "message.created": "消息已创建",
@@ -41,7 +45,7 @@ def _now() -> str:
 
 class AuditStore:
 
-    def __init__(self, db) -> None:
+    def __init__(self, db: Database) -> None:
         self._db = db
 
     @property
@@ -82,7 +86,10 @@ class AuditStore:
                 d["detail"] = json.loads(d.pop("detail_json") or "{}")
             except Exception:
                 d["detail"] = {}
-            d["label"] = EVENT_LABELS.get(d.get("event_type"), d.get("event_type"))
+            # event_type 来自 NOT NULL 列，必为 str；显式 str() 收敛
+            # Optional 类型供 mypy（原 d.get 返回 Any | None 不匹配 dict.get 键型）
+            event_type = str(d.get("event_type") or "")
+            d["label"] = EVENT_LABELS.get(event_type, event_type)
             out.append(d)
         return out
 
