@@ -137,12 +137,19 @@ def test_speak_missing_powershell_is_soft_failure(monkeypatch):
     assert ok is False and "组件" in msg
 
 
-def test_api_voices_endpoint(client):
+def test_api_voices_endpoint(client, monkeypatch):
+    # 替换真实 powershell 调用为替身：验证端点接线（跨平台确定性，
+    # 不依赖宿主是否装有语音包；_creationflags 的 Windows 专属值
+    # 在 Linux CI 上也不会触达 subprocess.run）
+    out = FakePS(stdout=b"Huihui|zh-CN|Female\n")
+    monkeypatch.setattr(tts, "_run_ps", lambda script, timeout=30.0: out)
     r = client.get("/api/v1/tts/voices")
     assert r.status_code == 200
     body = r.json()
     assert "voices" in body and "supported" in body
     assert isinstance(body["voices"], list)
+    assert body["voices"] == [{"name": "Huihui", "culture": "zh-CN",
+                               "gender": "Female"}]
 
 
 def test_api_speak_endpoint_empty_text_is_safe(client):
