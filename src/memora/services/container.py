@@ -85,7 +85,8 @@ class Services:
             self.profiles, self.memories, self.audit, self.get_llm,
             settings_store=self.settings, job_store=self.jobs,
             persona_provider=lambda: self.personas.get_profile("local"),
-            llm_configured=self.llm_configured)
+            llm_configured=self.llm_configured,
+            vector_store=self.vectors)
         self.orchestrator = Orchestrator(self)
 
         # 记忆变更 → 人格 memory_summary 重算（v0.5.0）+ 用户画像失效检查

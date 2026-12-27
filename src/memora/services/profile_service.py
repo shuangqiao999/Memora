@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from datetime import datetime
 from ..core import prompts
 from ..core import rules as core_rules
 from ..core.llm_client import LLMClient, LLMError
+from ..core.source_selection import plan_selection, select_representatives
 from ..storage.profile_store import (
     CATEGORY_NAMES,
     MAX_INJECTION_CHARS,
@@ -74,6 +76,7 @@ class ProfileService:
         job_store=None,
         persona_provider: Callable[[], dict | None] | None = None,
         llm_configured: Callable[[], bool] | None = None,
+        vector_store=None,
     ) -> None:
         self._store = store
         self._memories = memory_store
@@ -83,6 +86,7 @@ class ProfileService:
         self._jobs = job_store
         self._persona = persona_provider
         self._llm_configured = llm_configured
+        self._vectors = vector_store
 
     # ── 来源记忆（唯一数据源：全局 + 已确认 + 未过期 + 非敏感）──
 
@@ -116,6 +120,27 @@ class ProfileService:
                 continue
             out.append(m)
         return out
+
+    async def _select_sources(self, sources: list[dict]) -> list[dict]:
+        """从候选记忆中挑出喂给模型的代表集（v0.11.1 远期方案）。
+
+        数量 ≤ MAX_PROMPT_SOURCES 时原样返回；否则质量预筛 → 读向量 →
+        MMR 多样性代表选择。重计算丢线程池（asyncio.to_thread），避免阻塞
+        worker 事件循环；embedding 不可用时自动降级为质量排序（见
+        core.source_selection）。
+        """
+        if len(sources) <= MAX_PROMPT_SOURCES:
+            return sources
+        now = datetime.now()
+        pool, ranked = plan_selection(sources, MAX_PROMPT_SOURCES, now)
+        vectors: dict[str, list[float]] = {}
+        if self._vectors is not None:
+            for m in pool:
+                v = self._vectors.fetch_vector(m["id"])
+                if v:
+                    vectors[m["id"]] = v
+        return await asyncio.to_thread(
+            select_representatives, pool, vectors, ranked, MAX_PROMPT_SOURCES)
 
     # ── 手动生成入口（路由调用；worker 异步执行实际生成）──
 
@@ -172,10 +197,9 @@ class ProfileService:
         if client is None:
             return {"ok": False, "skipped": "llm_not_configured"}
 
-        # ── 调模型（低温、固定 JSON schema）──
-        lines = []
-        for m in sources[:MAX_PROMPT_SOURCES]:
-            lines.append(f"[{m['id']}] {m.get('content', '')}")
+        # ── 挑代表记忆（多样性选择，记忆多时不全量塞）→ 调模型（低温、固定 JSON schema）──
+        selected = await self._select_sources(sources)
+        lines = [f"[{m['id']}] {m.get('content', '')}" for m in selected]
         try:
             result = await client.chat_json(
                 [{"role": "user",

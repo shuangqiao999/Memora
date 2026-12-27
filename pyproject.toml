@@ -71,6 +71,7 @@ files = [
     "src/memora/core/llm_client.py",
     "src/memora/core/vision.py",
     "src/memora/core/asr.py",
+    "src/memora/core/source_selection.py",
 ]
 ignore_missing_imports = true
 check_untyped_defs = true

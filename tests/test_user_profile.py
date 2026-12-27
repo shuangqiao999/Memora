@@ -359,6 +359,57 @@ async def test_run_generate_bad_output_leaves_no_trace(svc):
     assert svc.profiles.list_items() == []
 
 
+# ── 来源记忆多样性选择（v0.11.1 远期方案：记忆多时不全量塞）──
+
+
+async def test_run_generate_selects_subset_when_many_memories(svc):
+    """记忆数超上限 → run_generate 不全量塞，只喂挑选后的子集（≤ 上限）。
+
+    测试环境向量索引为空 → 走质量排序降级路径，仍须正确截断到上限。
+    """
+    from memora.services.profile_service import MAX_PROMPT_SOURCES
+    ids = seed(svc, MAX_PROMPT_SOURCES + 20)  # 60 条 > 上限 40
+    fake = wire_llm(svc, good_output(ids))
+    r = await svc.profile_service.run_generate()
+    assert r["ok"] is True
+    prompt = fake.calls[0][0]["content"]
+    # 提示词中出现的种子记忆 id 数 == 上限（选择生效，而非 60 条全塞）
+    appeared = sum(1 for mid in ids if mid in prompt)
+    assert appeared == MAX_PROMPT_SOURCES
+
+
+async def test_run_generate_mmr_covers_clusters(svc):
+    """embedding 在场 → MMR 多样性代表选择：代表须覆盖各主题簇，不挤一簇。"""
+    from memora.services.profile_service import MAX_PROMPT_SOURCES
+    ids = seed(svc, 75)  # 3 簇 × 25
+    assert len(ids) == 75
+    # 簇 i 的 25 条 → 正交方向 i（簇内加微小抖动区分成员）
+    mapping: dict[str, list[float]] = {}
+    for ci in range(3):
+        for j in range(25):
+            vec = [0.0, 0.0, 0.0]
+            vec[ci] = 1.0
+            vec[(ci + 1) % 3] = 0.001 * j
+            mapping[ids[ci * 25 + j]] = vec
+
+    class FakeVecStore:
+        def fetch_vector(self, mid):  # noqa: ANN001 — 测试替身
+            return mapping.get(mid)
+
+    svc.profile_service._vectors = FakeVecStore()  # type: ignore[method-assign]
+    fake = wire_llm(svc, good_output(ids))
+    r = await svc.profile_service.run_generate()
+    assert r["ok"] is True
+    prompt = fake.calls[0][0]["content"]
+    # 三个主题簇都被代表覆盖（多样性生效）
+    for ci in range(3):
+        cluster_ids = ids[ci * 25:(ci + 1) * 25]
+        assert any(mid in prompt for mid in cluster_ids), f"簇 {ci} 未被覆盖"
+    # 且选择生效：恰好上限条，非 75 全塞
+    appeared = sum(1 for mid in ids if mid in prompt)
+    assert appeared == MAX_PROMPT_SOURCES
+
+
 # ── 来源记忆变化 → 自动失效（stale）──
 
 
