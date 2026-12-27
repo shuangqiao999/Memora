@@ -232,6 +232,24 @@ export default function PrivacyPage({
             />
           </SettingRow>
           <SettingRow
+            label="本地语音识别"
+            desc={
+              "开启后：聊天框的麦克风按钮可语音听写（识别完全在本机完成，" +
+              "录音不出这台电脑）；QQ 机器人收到没有文字转写的语音时，" +
+              "也会尝试下载后在本机识别。关闭后麦克风按钮停用、QQ 语音将被忽略。"
+            }
+          >
+            <Toggle
+              checked={form.asr_enabled}
+              onChange={(v) =>
+                patch(
+                  { asr_enabled: v },
+                  v ? "本地语音识别已开启" : "本地语音识别已关闭",
+                )
+              }
+            />
+          </SettingRow>
+          <SettingRow
             label="自动确认新记忆"
             desc={
               "开启后，新抽取的非敏感记忆直接生效、不再逐条手动确认（省去点击）。" +

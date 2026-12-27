@@ -219,6 +219,7 @@ DEFAULT_SETTINGS: dict = {
     "proactive_interval_hours": 8,  # 主动关心的最小间隔（小时）
     "tts_voice": "",               # 语音朗读音色（v0.9.0：空 = 系统默认中文音色）
     "vision_enabled": True,        # 图片理解（v0.10.0：图片转文字描述后进入对话；桌面/QQ 共用，默认开）
+    "asr_enabled": True,           # 本地语音识别（v0.11.0：sherpa-onnx 全离线；桌面麦克风输入与 QQ 语音兜底共用，默认开）
 }
 
 

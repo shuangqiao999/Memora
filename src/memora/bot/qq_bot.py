@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from ..core import vision
+from ..core import asr, vision
 from ..core.providers import _load_raw, _save_raw
 
 logger = logging.getLogger(__name__)
@@ -73,8 +73,18 @@ def extract_attachments(message) -> list[dict]:
             "size": _safe_int(_att_field(att, "size", 0)),
             "filename": str(_att_field(att, "filename", "")).strip(),
             "asr_refer_text": str(_att_field(att, "asr_refer_text", "")).strip(),
+            # 语音专用：平台把 SILK 等转好的 WAV 链接（协议相对地址补 https）
+            "voice_wav_url": _normalize_url(
+                str(_att_field(att, "voice_wav_url", "")).strip()),
         })
     return out
+
+
+def _normalize_url(url: str) -> str:
+    """协议相对地址（//host/path）补 https:；其余原样返回。"""
+    if url.startswith("//"):
+        return "https:" + url
+    return url
 
 
 def _is_image(content_type: str) -> bool:
@@ -451,14 +461,10 @@ class QQBotRunner:
                 if text:
                     notes.append(f"[用户发送了一段语音] 平台转写：{text}")
                 else:
-                    # 平台只转写「多数」语音（官方文档），偶发为空属正常。
-                    # 用系统指令引导 AI 自然请用户补文字——若注记写得像用户
-                    # 原话，模型会跟着语无伦次（v0.10.0 实测反馈）。
-                    logger.info("QQ 语音附件无平台转写（asr_refer_text 为空），"
-                                "降级为请用户用文字补充")
-                    notes.append("[系统提示] 用户发来一条语音，但平台没有提供"
-                                 "文字转写，你听不到内容。请自然地告诉用户：你"
-                                 "收不到这条语音的文字，麻烦用文字再发一次。")
+                    # 平台只转写「多数」语音（官方文档），偶发为空属正常；
+                    # v0.11.0：先尝试本地 sherpa-onnx 识别兜底（下载平台
+                    # 已转好的 WAV、纯本机识别），仍失败才用系统指令请用户补文字。
+                    notes.append(await self._voice_local_note(att))
             elif ct.startswith("video/"):
                 notes.append("[系统提示] 用户发来一个视频，你目前无法观看视频。"
                              "请告诉用户你暂时看不了视频，请用文字描述或打字"
@@ -468,6 +474,39 @@ class QQBotRunner:
                              "处理文件。请告诉用户暂不支持处理文件，请用文字"
                              "交流。")
         return notes
+
+    async def _voice_local_note(self, att: dict) -> str:
+        """语音无平台转写 → 本地 sherpa-onnx 识别兜底（v0.11.0）。
+
+        只下载平台已转好的 WAV（voice_wav_url；语音本就上传在 QQ 服务器，
+        不新增外发路径），识别完全在本机 CPU 完成。受 asr_enabled 开关
+        约束；组件未安装 / 模型缺失 / 下载失败 / 识别失败都降级为
+        系统指令注记（请用户用文字补充），绝不阻断消息。
+        """
+        fallback = ("[系统提示] 用户发来一条语音，但你拿不到这条语音的"
+                    "文字内容。请自然地告诉用户：你收不到这条语音的文字，"
+                    "麻烦用文字再发一次。")
+        if not self._svc.settings.get("asr_enabled", True):
+            logger.info("QQ 语音无平台转写且本地识别已关闭，请用户补文字")
+            return fallback
+        if not asr.available():
+            logger.info("QQ 语音无平台转写且本地识别组件不可用，请用户补文字")
+            return fallback
+        url = att.get("voice_wav_url", "")
+        if not url:
+            logger.info("QQ 语音附件无转写且无 WAV 链接，请用户补文字")
+            return fallback
+        ok, data, err = await asr.download_audio(url)
+        if not ok:
+            logger.info("QQ 语音下载失败（%s），请用户补文字", err)
+            return fallback
+        # 识别是阻塞 CPU 工作 → 线程池，不阻塞机器人事件循环
+        ok2, text = await asyncio.to_thread(asr.transcribe_wav, data)
+        if ok2:
+            logger.info("QQ 语音本地识别成功（%d 字）", len(text))
+            return f"[用户发送了一段语音] 本地转写：{text}"
+        logger.info("QQ 语音本地识别失败（%s），请用户补文字", text)
+        return fallback
 
     async def _image_note(self, att: dict, client) -> str:
         """单张图片 → 聊天注记。任何失败都降级为友好注记，不阻断消息。"""

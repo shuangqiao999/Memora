@@ -5,6 +5,7 @@ import type {
   PersonaProfile, PrivacySettings, SafetyResources, SessionItem,
 } from "../types";
 import { EmptyState, formatTime } from "../components";
+import { MicRecorder } from "../recorder";
 
 interface Props {
   settings: PrivacySettings | null;
@@ -77,11 +78,91 @@ export default function ChatPage({
   // v0.10.0：图片附件（data URL 发送；原图不落盘，转文字描述后进入对话）
   const [imageData, setImageData] = useState("");
   const [imagePreview, setImagePreview] = useState("");
+  // v0.11.0：麦克风语音听写（本地 sherpa-onnx 识别，录音不出本机）
+  const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  // null = 探测中；{available, enabled} = /asr/status 结果
+  const [asrStatus, setAsrStatus] = useState<{ available: boolean; enabled: boolean } | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const recorderRef = useRef<MicRecorder | null>(null);
 
   const visionEnabled = settings?.vision_enabled !== false;
+  const asrReady = asrStatus !== null && asrStatus.available && asrStatus.enabled;
+
+  // 语音识别状态探测（页面进入时一次；设置变更后 settings 刷新即重探测）
+  useEffect(() => {
+    let alive = true;
+    api.getAsrStatus()
+      .then((s) => { if (alive) setAsrStatus(s); })
+      .catch(() => { if (alive) setAsrStatus({ available: false, enabled: false }); });
+    return () => { alive = false; };
+  }, [settings?.asr_enabled]);
+
+  // 组件卸载兜底释放麦克风
+  useEffect(() => () => recorderRef.current?.dispose(), []);
+
+  // 停止录音 → 上传本机识别 → 文本填入输入框（不自动发送，可编辑）。
+  // prewav：超时自动停止时 MicRecorder 已编码好的 WAV（此时 stop 已调过）。
+  const stopAndTranscribe = async (prewav?: Blob | null) => {
+    const rec = recorderRef.current;
+    if (!rec) return;
+    setRecording(false);
+    setTranscribing(true);
+    try {
+      const wav = prewav !== undefined ? prewav : await rec.stop();
+      if (!wav) {
+        showToast("err", "没有录到声音，请再试一次");
+        return;
+      }
+      const r = await api.transcribeAudio(wav);
+      if (r.ok && r.text) {
+        setInput((old) => (old.trim() ? `${old.trim()} ${r.text}` : r.text!));
+        textareaRef.current?.focus();
+      } else {
+        showToast("err", r.message || "没有听清内容，请再说一次");
+      }
+    } catch (e) {
+      const msg = (e as Error).message || "";
+      if (/Permission|NotAllowed|denied/i.test(msg)) {
+        showToast("err", "麦克风权限被拒绝，请在系统设置中允许 Memora 使用麦克风");
+      } else if (/device|No mic|NotFound/i.test(msg)) {
+        showToast("err", "未检测到麦克风设备");
+      } else {
+        showToast("err", `语音识别失败：${msg}`);
+      }
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  // 麦克风开关
+  const toggleMic = async () => {
+    if (transcribing) return;
+    if (!recorderRef.current) recorderRef.current = new MicRecorder();
+    const rec = recorderRef.current;
+    if (rec.recording) {
+      await stopAndTranscribe();
+      return;
+    }
+    try {
+      await rec.start((wav) => {
+        // 超时自动停止：同样走识别流程（音频不丢）
+        void stopAndTranscribe(wav);
+      });
+      setRecording(true);
+    } catch (e) {
+      const msg = (e as Error).message || "";
+      if (/Permission|NotAllowed|denied/i.test(msg)) {
+        showToast("err", "麦克风权限被拒绝，请在系统设置中允许 Memora 使用麦克风");
+      } else if (/device|No mic|NotFound/i.test(msg)) {
+        showToast("err", "未检测到麦克风设备");
+      } else {
+        showToast("err", `无法开始录音：${msg}`);
+      }
+    }
+  };
 
   const aiName = persona?.persona?.stable_traits?.ai_name || "小忆";
   const memoryEnabled = settings?.memory_enabled !== false;
@@ -746,6 +827,28 @@ export default function ChatPage({
               className="h-[38px] px-3 rounded-lg border border-slate-800 bg-slate-900 text-slate-400 hover:text-amber-300 hover:border-amber-800/60 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
               🖼️
+            </button>
+            <button
+              onClick={toggleMic}
+              disabled={streaming || transcribing || !asrReady}
+              title={
+                transcribing
+                  ? "正在识别…"
+                  : recording
+                    ? "停止录音并识别（文字将填入输入框）"
+                    : asrStatus === null
+                      ? "检测语音组件中…"
+                      : asrStatus.available
+                        ? "语音输入（本机识别，录音不出这台电脑）"
+                        : "语音组件不可用：请确认已安装语音识别模型"
+              }
+              className={`h-[38px] px-3 rounded-lg border cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                recording
+                  ? "border-rose-700 bg-rose-950/40 text-rose-300 animate-pulse"
+                  : "border-slate-800 bg-slate-900 text-slate-400 hover:text-emerald-300 hover:border-emerald-800/60"
+              }`}
+            >
+              {transcribing ? "⏳" : recording ? "⏹" : "🎤"}
             </button>
             <textarea
               ref={textareaRef}

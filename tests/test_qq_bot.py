@@ -443,7 +443,8 @@ def test_extract_attachments_dict_and_object():
     assert len(atts) == 2
     assert atts[0]["content_type"] == "voice"
     assert atts[1] == {"content_type": "image/png", "url": "https://x/y.png",
-                       "size": 2048, "filename": "y.png", "asr_refer_text": ""}
+                       "size": 2048, "filename": "y.png", "asr_refer_text": "",
+                       "voice_wav_url": ""}
     # 无 attachments 属性 → 空列表（旧行为不回归）
     assert qq_bot.extract_attachments(object()) == []
 
@@ -561,17 +562,131 @@ async def test_media_notes_voice_with_asr(tmp_path):
 
 
 async def test_media_notes_voice_without_asr(tmp_path):
-    """平台偶发不给转写：注记为系统指令（引导 AI 自然请用户补文字），
-    不是用户原话口吻——避免模型跟着语无伦次（v0.10.0 实测反馈）。"""
+    """平台偶发不给转写且本地识别不可用：注记为系统指令（引导 AI 自然
+    请用户补文字），不是用户原话口吻——避免模型跟着语无伦次。"""
     s = _svc(tmp_path, "mq8")
     try:
         r = qq_bot.QQBotRunner(s)
         notes = await r._media_notes([_att("voice")])
         assert notes[0].startswith("[系统提示]")
-        assert "没有提供" in notes[0] and "文字转写" in notes[0]
-        assert "用文字" in notes[0]
+        assert "收不到" in notes[0] and "用文字" in notes[0]
     finally:
         s.close()
+
+
+# ── v0.11.0：语音无平台转写 → 本地 sherpa-onnx 识别兜底 ──
+
+def _patch_local_asr(monkeypatch, *, available=True, download_ok=True,
+                     text="想找人聊聊", transcribe_ok=True):
+    """替换 asr 模块的可用性探测 / 下载 / 识别；返回调用记录。"""
+    calls: dict = {"download": [], "transcribe": 0}
+
+    async def _dl(url, timeout=30.0):
+        calls["download"].append(url)
+        if download_ok:
+            return True, b"RIFFxxxxWAVE", ""
+        return False, b"", "语音下载失败（网络错误）"
+
+    def _tr(_data):
+        calls["transcribe"] += 1
+        return (transcribe_ok,
+                text if transcribe_ok else "没有听清内容，请再说一次")
+
+    monkeypatch.setattr(qq_bot.asr, "available", lambda: available)
+    monkeypatch.setattr(qq_bot.asr, "download_audio", _dl)
+    monkeypatch.setattr(qq_bot.asr, "transcribe_wav", _tr)
+    return calls
+
+
+async def test_media_notes_voice_local_asr_success(tmp_path, monkeypatch):
+    """平台转写缺失 + 本地识别可用 → 注入本地转写文本。"""
+    s = _svc(tmp_path, "mq13")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch)
+        notes = await r._media_notes(
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav")])
+        assert notes == ["[用户发送了一段语音] 本地转写：想找人聊聊"]
+        assert calls["download"] == ["https://cdn.qq.com/v.wav"]
+        assert calls["transcribe"] == 1
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_local_asr_disabled(tmp_path, monkeypatch):
+    """asr_enabled=False → 不下载不识别，直接指令注记。"""
+    s = _svc(tmp_path, "mq14")
+    try:
+        s.settings.set("asr_enabled", False)
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch)
+        notes = await r._media_notes(
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav")])
+        assert notes[0].startswith("[系统提示]")
+        assert calls["download"] == [] and calls["transcribe"] == 0
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_local_asr_unavailable(tmp_path, monkeypatch):
+    """组件/模型不可用 → 指令注记，不触网。"""
+    s = _svc(tmp_path, "mq15")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch, available=False)
+        notes = await r._media_notes(
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav")])
+        assert notes[0].startswith("[系统提示]")
+        assert calls["download"] == []
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_local_asr_no_wav_url(tmp_path, monkeypatch):
+    """无转写也无 WAV 链接 → 指令注记（不硬下载）。"""
+    s = _svc(tmp_path, "mq16")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch)
+        notes = await r._media_notes([_att("voice")])
+        assert notes[0].startswith("[系统提示]")
+        assert calls["download"] == []
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_local_asr_download_fail(tmp_path, monkeypatch):
+    s = _svc(tmp_path, "mq17")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch, download_ok=False)
+        notes = await r._media_notes(
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav")])
+        assert notes[0].startswith("[系统提示]")
+        assert calls["transcribe"] == 0
+    finally:
+        s.close()
+
+
+async def test_media_notes_voice_local_asr_transcribe_fail(tmp_path, monkeypatch):
+    s = _svc(tmp_path, "mq18")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        calls = _patch_local_asr(monkeypatch, transcribe_ok=False)
+        notes = await r._media_notes(
+            [_att("voice", voice_wav_url="https://cdn.qq.com/v.wav")])
+        assert notes[0].startswith("[系统提示]")
+        assert calls["transcribe"] == 1
+    finally:
+        s.close()
+
+
+def test_extract_attachments_voice_wav_url_normalized():
+    """协议相对的 voice_wav_url 补 https:（QQ CDN 常见 // 开头）。"""
+    att = _att("voice", voice_wav_url="//cdn.qq.com/v.wav")
+    msg = _FakeMediaMessage(attachments=[att])
+    out = qq_bot.extract_attachments(msg)
+    assert out[0]["voice_wav_url"] == "https://cdn.qq.com/v.wav"
 
 
 async def test_media_notes_video_and_file(tmp_path):

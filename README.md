@@ -27,7 +27,8 @@ Memora 是一款以**长期记忆**与**动态人格**为核心的情感陪伴�
 | 💬 多入口共用 | 桌面原生窗口 + QQ 官方机器人（群聊 @ / 私聊），人格、记忆、作用域与安全策略两端完全共用 |
 | 💌 主动关心 | 可选开启：距上次聊天超过设定时长（2~48 小时）且无待办任务时，AI 在专属「主动关心」会话里主动问候一句；无痕会话与不记忆模式不触发；LLM 故障自动有界重试、超限转死信，不丢消息 |
 | 🔊 语音朗读 | AI 回复一键朗读：Windows 系统自带语音（System.Speech）**完全离线合成**；音色可选、可试听；文本经编码传递防注入 |
-| 🖼️ 图片理解 | 桌面聊天页与 QQ 机器人都能发图片：图片先由**聊天模型转成文字描述**再进入对话（安检/记忆/人格照常生效），**原图不保存**；QQ 语音消息直接使用平台原生转写文本（不下载音频、不新增外发路径）；「隐私与设置」有总开关，关闭后图片被忽略并明示告知 |
+| 🎤 语音输入 | 聊天页麦克风按钮语音听写：sherpa-onnx **本地离线识别**（模型随安装包分发，录音不出这台电脑），转写文本填入输入框可编辑后发送；QQ 语音消息无平台转写时自动**下载后本地识别兜底**（仍不新增外发路径）；「隐私与设置」有总开关 |
+| 🖼️ 图片理解 | 桌面聊天页与 QQ 机器人都能发图片：图片先由**聊天模型转成文字描述**再进入对话（安检/记忆/人格照常生效），**原图不保存**；QQ 语音消息优先使用平台原生转写文本（不下载音频、不新增外发路径）；「隐私与设置」有总开关，关闭后图片被忽略并明示告知 |
 | 🔎 聊天体验 | 全局消息搜索（跨全部会话检索原文、点击直达会话）· 最后一条回复可**重新生成**（旧回复软删除不重复落库）· 会话可导出 **Markdown** 文件纪念分享 |
 | 🔌 模型可替换 | OpenAI 兼容适配层：DeepSeek / Kimi / 智谱 / 阿里云百炼 / 硅基流动 / 火山 / 千帆 / 混元 / OpenAI / Ollama / LM Studio / 自定义 |
 
@@ -57,7 +58,7 @@ Python FastAPI 后端（模块化单体，绑定 127.0.0.1）
         │     └── container        服务容器（单一装配点；含备份导入/导出合并语义）
         ├── storage/      SQLite 存储层（字段级加密透明化）+ sqlite-vec 向量索引
         │                 （sessions/messages/memories/persona/分人格目录/用户画像/关系边/任务/审计/设置）
-        └── core/         providers（模型适配）/ llm_client / embeddings / crypto / rules / prompts / tts（系统语音）/ logmask（日志脱敏）
+        └── core/         providers（模型适配）/ llm_client / embeddings / crypto / rules / prompts / tts（系统语音）/ asr（sherpa-onnx 本地语音识别）/ logmask（日志脱敏）
 ```
 
 聊天主流程（设计书 §9）：
@@ -135,7 +136,8 @@ python run.py          # 直接访问 http://127.0.0.1:8700
 
 - 会话映射确定化：每个群 / 每个私聊用户对应一个独立会话（`qqg_`/`qqc_` + 哈希），记忆与上下文长期延续；
 - 人格、记忆、作用域、安全策略与桌面端完全共用；长回复按 1500 字自动分片发送；
-- **图片与语音消息（v0.10.0）**：用户发来的图片自动下载并由聊天模型转成文字描述后进入对话（原图不保存，受「图片理解」开关约束，单条消息最多理解 3 张、8MB 上限）；语音消息直接使用 QQ 平台原生转写文本（`asr_refer_text`，不下载音频）；视频/文件明示暂不支持——绝不静默忽略；
+- **图片与语音消息（v0.10.0）**：用户发来的图片自动下载并由聊天模型转成文字描述后进入对话（原图不保存，受「图片理解」开关约束，单条消息最多理解 3 张、8MB 上限）；语音消息优先使用 QQ 平台原生转写文本（`asr_refer_text`，不下载音频）；视频/文件明示暂不支持——绝不静默忽略；
+- **QQ 语音本地识别兜底（v0.11.0）**：平台偶发不给转写时，自动下载平台已转好的 WAV（`voice_wav_url`，语音本就上传在 QQ 服务器，不新增外发路径）→ 本机 sherpa-onnx 离线识别 → 转写文本注入对话；受「本地语音识别」开关约束，任何环节失败都降级为请用户用文字补充；
 - botpy 为延迟导入依赖：未安装只影响 QQ 功能，主程序照常运行；
 - 机器人需能访问公网；Memora 没运行时机器人同步离线。
 
@@ -158,15 +160,18 @@ cd apps\memora; npm install; npm run build; cd ..\..
 # 2. 生成桌面图标（首次）
 python packaging\make_app_icons.py
 
-# 3. PyInstaller 构建后端 → dist-package\Memora\
+# 3. 下载语音识别模型（v0.11.0，~78MB；已下载则自动跳过）
+python packaging\fetch_asr_model.py
+
+# 4. PyInstaller 构建后端 → dist-package\Memora\
 pyinstaller packaging\Memora.spec --noconfirm --distpath dist-package
 
-# 4. 后端复制进 Tauri 资源目录（改名 memora-backend.exe）
+# 5. 后端复制进 Tauri 资源目录（改名 memora-backend.exe）
 New-Item -ItemType Directory -Force apps\memora\src-tauri\resources\memora-backend
 Copy-Item dist-package\Memora\* apps\memora\src-tauri\resources\memora-backend\ -Recurse -Force
 Rename-Item apps\memora\src-tauri\resources\memora-backend\Memora.exe memora-backend.exe
 
-# 5. 构建桌面安装程序（NSIS）
+# 6. 构建桌面安装程序（NSIS）
 cd apps\memora; npm run tauri -- build
 # 产物：src-tauri\target\release\bundle\nsis\Memora_0.9.0_x64-setup.exe
 ```
@@ -187,9 +192,9 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 385 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格）/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client/备份导入/全局搜索/重新生成/主动关心/TTS/Markdown 导出/图片理解
+pytest                 # 416 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格）/亲密度（含平滑限幅）/用户画像/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件与本地识别兜底）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client/备份导入/全局搜索/重新生成/主动关心/TTS/Markdown 导出/图片理解/本地语音识别
 ruff check src tests scripts   # lint 零容忍门禁（CI 同步执行）
-mypy                        # 类型检查（storage / crypto / llm_client / vision 严格模式，CI 同步执行）
+mypy                        # 类型检查（storage / crypto / llm_client / vision / asr 严格模式，CI 同步执行）
 ```
 
 ## API 一览（/api/v1）
@@ -204,10 +209,11 @@ mypy                        # 类型检查（storage / crypto / llm_client / vis
 | 人格 | `GET/PATCH /persona`（附当前激活分人格信息）· `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` · `GET/POST /persona/identities`（分人格目录/新建）· `PATCH /persona/identities/{id}`（重命名）· `POST /persona/identities/{id}/activate`（切换）· `DELETE /persona/identities/{id}`（删除，最后一个人格拒删） |
 | 亲密度 | `GET /intimacy`（当前值，只读）· `GET /intimacy/history`（评估历史）——LLM 按最近聊天内容自动评估，无写入接口 |
 | 用户画像 | `GET /profile`（画像 + 分项 + 来源追溯）· `POST /profile/generate`（生成候选）· `POST /profile/confirm`（确认生效）· `PATCH /profile`（编辑摘要/分项/删除分项）· `POST /profile/disable`（关闭停注入）· `DELETE /profile`（物理删除） |
-| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / tts_voice / vision_enabled 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/delete` |
+| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / tts_voice / vision_enabled / asr_enabled 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/delete` |
 | 模型配置 | `GET /config/providers` · `GET/POST /config/llm` · `POST /config/llm/test` · `GET/POST /config/embedding` · `POST /config/embedding/test` · `POST /config/models` |
 | QQ 机器人 | `GET/POST /config/qq` · `POST /config/qq/test` |
 | 语音朗读 | `GET /tts/voices`（系统语音包列表）· `POST /tts/speak`（System.Speech 本地合成，离线） |
+| 语音识别 | `GET /asr/status`（组件与模型是否就绪）· `POST /asr`（WAV 原始字节 → 识别文本；sherpa-onnx 本机识别，录音不出本机） |
 | 其他 | `GET /health` · `GET /stats`（附 `jobs_pending`/`jobs_dead` 计数）· `GET /safety/resources` · `POST /safety/report` |
 | 后台任务 | `GET /jobs/dead`（死信列表）· `POST /jobs/{id}/retry`（人工重试）· `DELETE /jobs/{id}`（丢弃死信） |
 
@@ -243,7 +249,7 @@ mypy                        # 类型检查（storage / crypto / llm_client / vis
 | 12 | QQ 机器人 | 启用 QQ 接入 | 聊天消息与回复（含图片附件的下载链接请求） | **腾讯 QQ 开放平台**服务器（botpy 中转） |
 | 13 | 更新检查 | 「设置」页手动点「检查更新」 | 仅请求 GitHub Releases 最新版本号（不含任何用户数据；GitHub 可见网络地址） | **GitHub** |
 
-> 说明：未配置模型/Embedding 时，第 1~11 条外发路径全部静默跳过（纯本地运行，无数据出本机；QQ 接入除外）。语音朗读使用 Windows 系统本地语音，不外发任何数据。QQ 语音消息使用平台原生转写文本（`asr_refer_text`），不下载音频、不产生新的外发路径。Embedding「连接测试」仅发送固定文本，不含用户数据。
+> 说明：未配置模型/Embedding 时，第 1~11 条外发路径全部静默跳过（纯本地运行，无数据出本机；QQ 接入除外）。语音朗读使用 Windows 系统本地语音，不外发任何数据。语音听写（🎤）与 QQ 语音本地识别兜底均由 sherpa-onnx 在**本机离线完成**——录音/音频文件不出这台电脑、不产生新的外发路径（QQ 兜底仅从 QQ 服务器下载平台已转好的语音 WAV，属既有数据路径）。Embedding「连接测试」仅发送固定文本，不含用户数据。
 
 ## 目录结构
 
@@ -274,7 +280,7 @@ Memora/
 
 - **阶段 1（当前 MVP）**：聊天、记忆卡片、人格文件、隐私控制、危机识别 ✅
 - **阶段 2 信任增强**：混合检索（语义检索）✅ · 记忆图谱 ✅ · 记忆作用域与无痕会话 ✅ · QQ 机器人 ✅ · 记忆冲突处理（合并/覆盖/并存裁决）✅ · 检索解释（召回原因可查）✅ · 候选分层运营（临期优先/批量管理）✅ · 任务死信人工处置 ✅ · 记忆质量离线基线 ✅ · 用户画像（聚合已确认记忆、确认后生效）✅；人格版本 diff 可视化、导出删除自动化（规划中）
-- **阶段 3 体验增强**：关系节奏 ✅（自动亲密度）· 主动关怀（可控）✅ · 图片理解（桌面 + QQ，原图不保存）✅ · QQ 语音转写接入 ✅ · 多模型路由（规划中）· 桌面端语音输入（规划中）
+- **阶段 3 体验增强**：关系节奏 ✅（自动亲密度）· 主动关怀（可控）✅ · 图片理解（桌面 + QQ，原图不保存）✅ · QQ 语音转写接入 ✅ · 桌面端语音输入（本地离线识别）✅ · QQ 语音本地识别兜底 ✅ · 多模型路由（规划中）
 - **阶段 4 规模化**：多租户与合规审计（Tauri 桌面壳已完成 ✅；向量检索已并入阶段 2 完成 ✅）
 
 ## 免责声明

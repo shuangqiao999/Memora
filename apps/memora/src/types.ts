@@ -158,6 +158,8 @@ export interface PrivacySettings {
   tts_voice: string;
   // v0.10.0：图片理解（图片转文字描述后进入对话；桌面与 QQ 共用）
   vision_enabled: boolean;
+  // v0.11.0：本地语音识别（sherpa-onnx 全离线；麦克风听写与 QQ 语音兜底）
+  asr_enabled: boolean;
 }
 
 export interface AuditEvent {

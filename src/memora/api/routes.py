@@ -37,6 +37,7 @@ _SETTINGS_KEYS = {
     "proactive_interval_hours": int,  # 主动关心间隔（小时）
     "tts_voice": str,                 # 语音朗读音色（空 = 系统默认）
     "vision_enabled": bool,           # 图片理解开关（v0.10.0：桌面/QQ 共用）
+    "asr_enabled": bool,              # 本地语音识别开关（v0.11.0：桌面/QQ 共用）
 }
 
 
@@ -1067,3 +1068,36 @@ def tts_speak(req: TTSSpeakRequest):
     from ..core import tts
     ok, message = tts.speak(req.text, req.voice)
     return {"ok": ok, "message": message}
+
+
+# ── 本地语音识别（v0.11.0：sherpa-onnx 全离线；桌面麦克风输入 / QQ 语音兜底共用）──
+
+@router.get("/asr/status")
+async def asr_status(request: Request):
+    """功能状态：available = 组件与模型就绪；enabled = 用户未关闭。"""
+    svc = _svc(request)
+    from ..core import asr
+    return {"available": asr.available(),
+            "enabled": bool(svc.settings.get("asr_enabled", True))}
+
+
+@router.post("/asr")
+async def asr_transcribe(request: Request):
+    """WAV 原始字节 → 识别文本。
+
+    请求体为 16bit PCM WAV（单声道/立体声）；大小上限由 asr 模块校验
+    （10MB）。识别是阻塞 CPU 工作 → 放线程池，不阻塞事件循环。
+    失败绝不抛异常：返回 ok=False + 友好原因。
+    """
+    import asyncio
+
+    svc = _svc(request)
+    from ..core import asr
+    if not svc.settings.get("asr_enabled", True):
+        return {"ok": False,
+                "message": "本地语音识别已关闭，可在「隐私与设置」中开启"}
+    body = await request.body()
+    ok, text = await asyncio.to_thread(asr.transcribe_wav, body)
+    if ok:
+        return {"ok": True, "text": text}
+    return {"ok": False, "message": text}

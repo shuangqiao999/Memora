@@ -37,6 +37,11 @@ Set-Location apps\memora; npm.cmd run build; Set-Location ..\..
 ### 4. 打包（Windows）
 
 ```powershell
+# 0) 语音识别依赖与模型（v0.11.0 起；缺 sherpa-onnx 或模型时打出的包
+#    无语音功能但其余照常，spec 会打印警告）
+python -m pip install sherpa-onnx          # 装进全局 python（PyInstaller 用它）
+python packaging\fetch_asr_model.py        # 下载 Paraformer 模型（~78MB，幂等）
+
 # 1) 前端构建（产物 apps/memora/dist 由 Memora.spec 自动打进后端包）
 Set-Location apps\memora; npm.cmd run build; Set-Location ..\..
 
@@ -47,7 +52,9 @@ python -m PyInstaller packaging\Memora.spec --noconfirm --distpath dist-package
 Remove-Item apps\memora\src-tauri\resources\memora-backend\* -Recurse -Force
 Copy-Item dist-package\Memora\* -Destination apps\memora\src-tauri\resources\memora-backend\ -Recurse
 Rename-Item apps\memora\src-tauri\resources\memora-backend\Memora.exe memora-backend.exe
-# 核对文件数一致（复制前 dist-package\Memora 与复制后资源目录，801=801）
+# 核对文件数一致（复制前 dist-package\Memora 与复制后资源目录）
+# v0.11.0 起产物应包含 _internal\sherpa_onnx\lib\*.dll|pyd 与
+# _internal\models\asr\{model.int8.onnx,tokens.txt}（缺 = 第 0 步没做）
 
 # 4) Tauri 打 NSIS 安装包
 Set-Location apps\memora; npm.cmd run tauri -- build; Set-Location ..\..

@@ -612,6 +612,19 @@ fn main() {
     launch_backend();
 
     let app = tauri::Builder::default()
+        // v0.11.0：放行 WebView 麦克风权限（语音听写）。Tauri 2 默认不放行，
+        // getUserMedia 会被 WebView2 直接拒绝；此处只放行麦克风（本地离线
+        // 识别，音频不出本机），其余权限维持平台默认。
+        .on_permission_request(|_webview, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+            match kind {
+                PermissionKind::Microphone => {
+                    launcher_log("已放行 WebView 麦克风权限请求");
+                    PermissionResponse::Allow
+                }
+                _ => PermissionResponse::Default,
+            }
+        })
         // 单实例：重复启动的新实例自动关闭，并聚焦已存在的窗口
         .plugin(tauri_plugin_single_instance::init(|app_handle, _args, _cwd| {
             launcher_log("检测到重复启动：新实例已关闭，聚焦现有窗口");

@@ -370,6 +370,30 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ text, voice }),
     }),
+
+  // ── 本地语音识别（v0.11.0：sherpa-onnx 全离线；音频只发本机后端）──
+  getAsrStatus: () =>
+    req<{ available: boolean; enabled: boolean }>("/asr/status"),
+  // 原始 WAV 字节上传（非 JSON，不能走 req 助手）
+  transcribeAudio: (wav: Blob) =>
+    fetch(`${API_BASE}/asr`, {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav", ...authHeaders() },
+      body: wav,
+    }).then(async (res) => {
+      if (!res.ok) {
+        let msg = `语音识别失败（HTTP ${res.status}）`;
+        try {
+          const d = await res.json();
+          if (d?.detail) msg = String(d.detail);
+        } catch {
+          /* 忽略解析失败 */
+        }
+        throw new Error(msg);
+      }
+      return res.json() as Promise<
+        { ok: boolean; text?: string; message?: string }>;
+    }),
 };
 
 // ── 聊天 SSE 流 ──
