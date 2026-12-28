@@ -157,6 +157,10 @@ export interface PrivacySettings {
   proactive_interval_hours: number;
   // v0.15.0：主动关心指定投递会话 ID（空 = 自动取最近聊天会话）
   proactive_target: string;
+  // v0.15.0：静默时段（期间主动关心与托盘通知顺延到时段结束）
+  quiet_hours_enabled: boolean;
+  quiet_hours_start: string;
+  quiet_hours_end: string;
   tts_voice: string;
   // v0.10.0：图片理解（图片转文字描述后进入对话；桌面与 QQ 共用）
   vision_enabled: boolean;
@@ -232,6 +236,20 @@ export interface SafetyResources {
   emergency: string[];
   hotlines: CrisisResource[];
   disclaimer?: string;
+}
+
+// 重要日子（v0.15.0）：生日/纪念日/一次性日子，主动关心临近时自然带上
+export interface ImportantDate {
+  id: string;
+  label: string;
+  date: string;          // YYYY-MM-DD（每年重复时年份仅作基准）
+  recurring: number;     // 1 = 每年按月日提醒；0 = 一次性
+  note: string;
+  created_at: string;
+  updated_at: string;
+  // upcoming 端点附带的计算字段
+  next_date?: string;    // 下次发生日 YYYY-MM-DD
+  days_until?: number;   // 距今天数（0 = 今天）
 }
 
 export interface MemoryStats {

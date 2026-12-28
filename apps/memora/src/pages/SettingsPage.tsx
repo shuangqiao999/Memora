@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { EmbeddingConfig, LLMConfig, PrivacySettings, ProviderDef, QQConfig, SessionItem, TTSVoice } from "../types";
+import type { EmbeddingConfig, ImportantDate, LLMConfig, PrivacySettings, ProviderDef, QQConfig, SessionItem, TTSVoice } from "../types";
 import { Badge, SectionTitle } from "../components";
 
 const RELEASES_URL =
   "https://github.com/shuangqiao999/Memora/releases/latest";
+
+// v0.15.0：静默时段时间选项（每 30 分钟一档）
+const TIME_OPTIONS = Array.from({ length: 48 }, (_, i) =>
+  `${String(Math.floor(i / 2)).padStart(2, "0")}:${i % 2 ? "30" : "00"}`);
 
 /** 语义化版本比较：a > b 返回正数（忽略 v 前缀，缺位按 0）。 */
 function cmpVersion(a: string, b: string): number {
@@ -60,10 +64,112 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
   // v0.15.0：主动关心指定投递会话（空 = 自动取最近聊天会话）
   const [proactiveTarget, setProactiveTarget] = useState("");
   const [targetSessions, setTargetSessions] = useState<SessionItem[]>([]);
+  // v0.15.0：静默时段（期间主动关心与通知顺延）
+  const [quietEnabled, setQuietEnabled] = useState(false);
+  const [quietStart, setQuietStart] = useState("23:00");
+  const [quietEnd, setQuietEnd] = useState("07:00");
+  // v0.15.0：重要日子（生日/纪念日/考试）——临近时主动关心问候自然带上
+  const [importantDates, setImportantDates] = useState<ImportantDate[]>([]);
+  const [datesUpcoming, setDatesUpcoming] = useState<Record<string, ImportantDate>>({});
+  const [dateFormOpen, setDateFormOpen] = useState(false);
+  const [editingDateId, setEditingDateId] = useState<string | null>(null);
+  const [dLabel, setDLabel] = useState("");
+  const [dDate, setDDate] = useState("");
+  const [dRecurring, setDRecurring] = useState(true);
+  const [dNote, setDNote] = useState("");
+  const [datesBusy, setDatesBusy] = useState(false);
   const [voices, setVoices] = useState<TTSVoice[]>([]);
   const [ttsSupported, setTtsSupported] = useState(false);
   const [ttsVoice, setTtsVoice] = useState("");
   const [ttsTesting, setTtsTesting] = useState(false);
+
+  // v0.15.0：重要日子加载——全量列表 + 未来一年临近度（下次发生日/距今天数
+  // 由后端计算，前端不重复实现闰年回退等规则）；失败静默不阻塞其他设置
+  const loadDates = async () => {
+    try {
+      const [all, up] = await Promise.all([
+        api.listDates(),
+        api.upcomingDates(365),
+      ]);
+      setImportantDates(all);
+      setDatesUpcoming(Object.fromEntries(up.map((d) => [d.id, d])));
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // v0.15.0：重要日子增改删（登记 → 主动关心 7 天窗口内自然带入问候）
+  const clearDateForm = () => {
+    setEditingDateId(null);
+    setDLabel("");
+    setDDate("");
+    setDRecurring(true);
+    setDNote("");
+  };
+
+  const startEditDate = (d: ImportantDate) => {
+    setEditingDateId(d.id);
+    setDLabel(d.label);
+    setDDate(d.date);
+    setDRecurring(!!d.recurring);
+    setDNote(d.note || "");
+    setDateFormOpen(true);
+  };
+
+  const saveDate = async () => {
+    if (!dLabel.trim() || !dDate) {
+      showToast("err", "请填写名称和日期");
+      return;
+    }
+    setDatesBusy(true);
+    try {
+      if (editingDateId) {
+        await api.patchDate(editingDateId, {
+          label: dLabel.trim(),
+          date: dDate,
+          recurring: dRecurring,
+          note: dNote.trim(),
+        });
+        showToast("ok", "重要日子已更新");
+      } else {
+        await api.createDate({
+          label: dLabel.trim(),
+          date: dDate,
+          recurring: dRecurring,
+          note: dNote.trim(),
+        });
+        showToast("ok", "重要日子已登记");
+      }
+      clearDateForm();
+      setDateFormOpen(false);
+      await loadDates();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setDatesBusy(false);
+    }
+  };
+
+  const removeDate = async (d: ImportantDate) => {
+    try {
+      await api.deleteDate(d.id);
+      showToast("ok", `已删除「${d.label}」`);
+      if (editingDateId === d.id) {
+        clearDateForm();
+        setDateFormOpen(false);
+      }
+      await loadDates();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  // 按「下次发生日」升序排列；过期的一次性日子（不在 upcoming 里）排最后
+  const sortedDates = [...importantDates].sort((a, b) => {
+    const na = datesUpcoming[a.id]?.next_date || "9999-99-99";
+    const nb = datesUpcoming[b.id]?.next_date || "9999-99-99";
+    return na.localeCompare(nb);
+  });
 
   useEffect(() => {
     (async () => {
@@ -73,6 +179,9 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
         setProactiveEnabled(!!s.proactive_enabled);
         setProactiveHours(Number(s.proactive_interval_hours) || 6);
         setProactiveTarget(s.proactive_target || "");
+        setQuietEnabled(!!s.quiet_hours_enabled);
+        setQuietStart(s.quiet_hours_start || "23:00");
+        setQuietEnd(s.quiet_hours_end || "07:00");
         setTtsVoice(s.tts_voice || "");
       } catch {
         /* ignore */
@@ -90,6 +199,8 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
       } catch {
         /* ignore */
       }
+      // v0.15.0：重要日子与临近度
+      loadDates();
     })();
   }, []);
 
@@ -802,6 +913,189 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
                     「机器人主动在群聊内发言」，且受平台频控（每周期一条），
                     发送失败不重发
                   </span>
+                </div>
+              )}
+              {proactiveEnabled && (
+                <div className="pl-6 flex items-center gap-2 flex-wrap">
+                  <label className="flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="accent-amber-500"
+                      checked={quietEnabled}
+                      onChange={(e) => {
+                        setQuietEnabled(e.target.checked);
+                        patchProactive(
+                          { quiet_hours_enabled: e.target.checked },
+                          e.target.checked
+                            ? "已开启静默时段" : "已关闭静默时段",
+                        );
+                      }}
+                    />
+                    静默时段
+                  </label>
+                  {quietEnabled && (
+                    <>
+                      <select
+                        className="input !w-auto !py-1 text-xs"
+                        value={quietStart}
+                        onChange={(e) => {
+                          setQuietStart(e.target.value);
+                          patchProactive(
+                            { quiet_hours_start: e.target.value },
+                            `静默时段开始设为 ${e.target.value}`,
+                          );
+                        }}
+                      >
+                        {TIME_OPTIONS.map((t) => (
+                          <option key={t} value={t}>{t}</option>
+                        ))}
+                      </select>
+                      <span className="text-xs text-slate-500">至</span>
+                      <select
+                        className="input !w-auto !py-1 text-xs"
+                        value={quietEnd}
+                        onChange={(e) => {
+                          setQuietEnd(e.target.value);
+                          patchProactive(
+                            { quiet_hours_end: e.target.value },
+                            `静默时段结束设为 ${e.target.value}`,
+                          );
+                        }}
+                      >
+                        {TIME_OPTIONS.map((t) => (
+                          <option key={t} value={t}>{t}</option>
+                        ))}
+                      </select>
+                    </>
+                  )}
+                  <span className="text-[11px] text-slate-600">
+                    期间主动关心与托盘通知顺延到时段结束（不丢失）；支持跨午夜
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* 重要日子（v0.15.0）：生日/纪念日/考试登记，临近时主动关心
+                问候自然带上祝贺或加油；纯本机数据 */}
+            <div className="space-y-2 border-t border-slate-800 pt-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <span className="text-sm text-slate-300">重要日子</span>
+                  <div className="text-[11px] text-slate-500 leading-relaxed mt-0.5">
+                    登记的生日、纪念日、考试，会在临近时（7 天内）被主动关心
+                    自然带上；「每年重复」按月日提醒（含 2 月 29 日平年回退），
+                    一次性日子过期不再提醒。数据仅存本机。
+                  </div>
+                </div>
+                {!dateFormOpen && (
+                  <button
+                    className="btn-ghost !py-1 text-xs shrink-0"
+                    onClick={() => { clearDateForm(); setDateFormOpen(true); }}
+                  >
+                    ＋ 登记
+                  </button>
+                )}
+              </div>
+              {dateFormOpen && (
+                <div className="rounded-lg border border-slate-800 bg-slate-900/40 p-3 space-y-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <input
+                      className="input !w-auto flex-1 min-w-32 !py-1 text-xs"
+                      placeholder="名称，如：小雨的生日"
+                      value={dLabel}
+                      maxLength={40}
+                      onChange={(e) => setDLabel(e.target.value)}
+                    />
+                    <input
+                      type="date"
+                      className="input !w-auto !py-1 text-xs"
+                      value={dDate}
+                      onChange={(e) => setDDate(e.target.value)}
+                    />
+                    <label className="flex items-center gap-1 text-xs text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="accent-amber-500"
+                        checked={dRecurring}
+                        onChange={(e) => setDRecurring(e.target.checked)}
+                      />
+                      每年重复
+                    </label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      className="input !w-auto flex-1 !py-1 text-xs"
+                      placeholder="备注（可选，如：喜欢吃草莓蛋糕）"
+                      value={dNote}
+                      maxLength={200}
+                      onChange={(e) => setDNote(e.target.value)}
+                    />
+                    <button
+                      className="btn-primary !py-1 text-xs"
+                      disabled={datesBusy}
+                      onClick={saveDate}
+                    >
+                      {editingDateId ? "保存" : "登记"}
+                    </button>
+                    <button
+                      className="btn-ghost !py-1 text-xs"
+                      onClick={() => { clearDateForm(); setDateFormOpen(false); }}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+              {sortedDates.length === 0 && !dateFormOpen && (
+                <div className="text-[11px] text-slate-600">
+                  还没有登记重要日子。
+                </div>
+              )}
+              {sortedDates.length > 0 && (
+                <div className="space-y-1">
+                  {sortedDates.map((d) => {
+                    const up = datesUpcoming[d.id];
+                    const days = up?.days_until ?? -1;
+                    return (
+                      <div
+                        key={d.id}
+                        className="flex items-center gap-2 rounded-lg bg-slate-900/40 border border-slate-800/60 px-2.5 py-1.5"
+                        title={up ? `下次：${up.next_date}` : "已过期"}
+                      >
+                        <span className="text-xs text-slate-300 flex-1 min-w-0 truncate">
+                          {d.label}
+                        </span>
+                        {up ? (
+                          <span
+                            className={`text-[11px] shrink-0 ${
+                              days <= 1 ? "text-amber-300" : "text-slate-500"
+                            }`}
+                          >
+                            {days === 0 ? "今天" : days === 1 ? "明天" : `${days} 天后`}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-slate-600 shrink-0">
+                            已过期
+                          </span>
+                        )}
+                        <span className="text-[11px] text-slate-600 shrink-0">
+                          {d.recurring ? "每年" : "一次性"}
+                        </span>
+                        <button
+                          className="text-[11px] text-slate-500 hover:text-amber-300 cursor-pointer shrink-0"
+                          onClick={() => startEditDate(d)}
+                        >
+                          编辑
+                        </button>
+                        <button
+                          className="text-[11px] text-slate-500 hover:text-rose-300 cursor-pointer shrink-0"
+                          onClick={() => removeDate(d)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

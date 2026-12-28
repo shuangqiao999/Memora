@@ -36,6 +36,9 @@ _SETTINGS_KEYS = {
     "proactive_enabled": bool,       # 主动关心开关（v0.9.0）
     "proactive_interval_hours": int,  # 主动关心间隔（小时）
     "proactive_target": str,          # 主动关心指定投递会话（v0.15.0：空 = 自动）
+    "quiet_hours_enabled": bool,      # 静默时段开关（v0.15.0）
+    "quiet_hours_start": str,         # 静默开始 HH:MM
+    "quiet_hours_end": str,           # 静默结束 HH:MM
     "tts_voice": str,                 # 语音朗读音色（空 = 系统默认）
     "vision_enabled": bool,           # 图片理解开关（v0.10.0：桌面/QQ 共用）
     "asr_enabled": bool,              # 本地语音识别开关（v0.11.0：桌面/QQ 共用）
@@ -156,6 +159,22 @@ class TTSSpeakRequest(BaseModel):
     voice: str = ""  # 空 = 系统默认；仅接受已安装音色白名单
 
 
+class ImportantDateRequest(BaseModel):
+    """登记重要日子（v0.15.0：主动关心重要日子感知）。"""
+    label: str
+    date: str  # YYYY-MM-DD
+    recurring: bool = True  # True = 每年按月日提醒；False = 一次性
+    note: str = ""
+
+
+class ImportantDatePatchRequest(BaseModel):
+    """部分更新重要日子；未提供的字段保持不变。"""
+    label: str | None = None
+    date: str | None = None
+    recurring: bool | None = None
+    note: str | None = None
+
+
 # ── 健康与统计 ──
 
 @router.get("/health")
@@ -190,6 +209,67 @@ async def tokens_usage(request: Request, days: int = 30):
     """用量总览：总计 + 按场景 + 按天（近 N 天）+ 最近明细。"""
     svc = _svc(request)
     return svc.tokens.summary(days=max(1, min(days, 365)))
+
+
+# ── 重要日子（v0.15.0）：主动关心重要日子感知 ──
+
+@router.get("/dates")
+async def list_important_dates(request: Request):
+    svc = _svc(request)
+    return {"dates": svc.important_dates.list_all()}
+
+
+@router.get("/dates/upcoming")
+async def upcoming_important_dates(request: Request,
+                                   days: int = Query(default=7, ge=0, le=90)):
+    """未来 N 天内（含今天）将发生的重要日子，附下次发生日与距今天数。"""
+    svc = _svc(request)
+    return {"dates": svc.important_dates.upcoming(days)}
+
+
+@router.post("/dates")
+async def create_important_date(req: ImportantDateRequest, request: Request):
+    svc = _svc(request)
+    if not (req.label or "").strip():
+        raise HTTPException(400, "重要日子名称不能为空")
+    try:
+        item = svc.important_dates.add(req.label, req.date, req.recurring,
+                                       req.note)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    svc.audit.add("dates.created", object_type="important_date",
+                  object_id=str(item.get("id", "")), actor="user")
+    return {"date": item}
+
+
+@router.patch("/dates/{date_id}")
+async def update_important_date(date_id: str,
+                                req: ImportantDatePatchRequest,
+                                request: Request):
+    svc = _svc(request)
+    if req.label is not None and not (req.label or "").strip():
+        raise HTTPException(400, "重要日子名称不能为空")
+    try:
+        item = svc.important_dates.update(
+            date_id, label=req.label, date_str=req.date,
+            recurring=req.recurring, note=req.note)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if item is None:
+        raise HTTPException(404, "重要日子不存在")
+    svc.audit.add("dates.updated", object_type="important_date",
+                  object_id=date_id, actor="user")
+    return {"date": item}
+
+
+@router.delete("/dates/{date_id}")
+async def delete_important_date(date_id: str, request: Request):
+    svc = _svc(request)
+    if not svc.important_dates.delete(date_id):
+        raise HTTPException(404, "重要日子不存在")
+    svc.audit.add("dates.deleted", object_type="important_date",
+                  object_id=date_id, actor="user")
+    return {"ok": True}
 
 
 # ── 后台任务死信（v0.6.0）：重试超限的 outbox 任务人工处置 ──

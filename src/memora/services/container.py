@@ -19,6 +19,7 @@ from ..core.providers import (
 from ..storage.audit_store import AuditStore
 from ..storage.db import Database
 from ..storage.graph_store import RelationStore
+from ..storage.important_date_store import ImportantDateStore
 from ..storage.intimacy_store import IntimacyStore
 from ..storage.job_store import JobStore
 from ..storage.memory_store import MemoryStore
@@ -63,6 +64,7 @@ class Services:
         self.intimacies = IntimacyStore(self.db)
         self.profiles = ProfileStore(self.db)
         self.tokens = TokenStore(self.db)  # Token 用量统计（v0.14.0）
+        self.important_dates = ImportantDateStore(self.db)  # 重要日子（v0.15.0）
 
         # 激活人格提供器（v0.12.0 多人格隔离）：存储层未显式传
         # persona_id 的读写默认按当前激活人格过滤/归属；显式 None 为

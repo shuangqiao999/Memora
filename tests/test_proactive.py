@@ -14,9 +14,11 @@ class FakeLLM:
     def __init__(self, reply: str = "好久不见，最近过得怎么样呀？"):
         self.reply = reply
         self.calls = 0
+        self.last_messages: list[dict] = []  # v0.15.0：注入断言用
 
     async def chat(self, messages, temperature=0.7, max_tokens=2048, scene="unknown"):
         self.calls += 1
+        self.last_messages = messages
         return self.reply
 
     async def chat_stream(self, messages, temperature=0.7, max_tokens=1024, scene="unknown"):
@@ -321,3 +323,121 @@ def test_due_with_explicit_target(svc):
     # 回退目标也被切无痕 → 无可投递会话 → 不到期
     svc.session_service.set_memory_disabled(sess["id"], True)
     assert proactive_service.due(svc) is False
+
+
+# ── v0.15.0：静默时段（quiet_hours）──
+
+def _quiet_window(hours: int) -> tuple[str, str]:
+    """生成覆盖当前时间的 [now-hours, now+hours] 窗口（含跨午夜形态）。"""
+    now = datetime.now()
+    return ((now - timedelta(hours=hours)).strftime("%H:%M"),
+            (now + timedelta(hours=hours)).strftime("%H:%M"))
+
+
+def test_quiet_hours_off_by_default(svc):
+    _with_history(svc)
+    svc.settings.set("proactive_enabled", True)
+    assert proactive_service.in_quiet_hours(svc) is False
+    assert proactive_service.due(svc) is True
+
+
+def test_in_quiet_hours_window_logic(svc):
+    """纯逻辑：当日窗口 / 跨午夜窗口 / 非法配置 / 起止相同。"""
+    svc.settings.set("quiet_hours_enabled", True)
+    # 当日窗口 09:00–17:00（左闭右开）
+    svc.settings.set("quiet_hours_start", "09:00")
+    svc.settings.set("quiet_hours_end", "17:00")
+    assert proactive_service.in_quiet_hours(
+        svc, datetime(2026, 1, 1, 12, 0)) is True
+    assert proactive_service.in_quiet_hours(
+        svc, datetime(2026, 1, 1, 8, 59)) is False
+    assert proactive_service.in_quiet_hours(
+        svc, datetime(2026, 1, 1, 17, 0)) is False  # 右开：结束点不算
+    # 跨午夜窗口 23:00–07:00
+    svc.settings.set("quiet_hours_start", "23:00")
+    svc.settings.set("quiet_hours_end", "07:00")
+    assert proactive_service.in_quiet_hours(
+        svc, datetime(2026, 1, 1, 23, 30)) is True
+    assert proactive_service.in_quiet_hours(
+        svc, datetime(2026, 1, 2, 3, 0)) is True
+    assert proactive_service.in_quiet_hours(
+        svc, datetime(2026, 1, 2, 7, 0)) is False
+    # 非法配置视为未启用（绝不误伤）
+    svc.settings.set("quiet_hours_start", "not-a-time")
+    assert proactive_service.in_quiet_hours(
+        svc, datetime(2026, 1, 1, 12, 0)) is False
+    # 起止相同不视为 24 小时静默（歧义配置按未启用）
+    svc.settings.set("quiet_hours_start", "09:00")
+    svc.settings.set("quiet_hours_end", "09:00")
+    assert proactive_service.in_quiet_hours(
+        svc, datetime(2026, 1, 1, 12, 0)) is False
+
+
+def test_due_deferred_in_quiet_hours(svc):
+    """到期但处于静默时段 → 不到期；关闭后立即恢复到期。"""
+    _with_history(svc)
+    svc.settings.set("proactive_enabled", True)
+    s, e = _quiet_window(2)  # ±2 小时窗口必覆盖当前时间
+    svc.settings.set("quiet_hours_enabled", True)
+    svc.settings.set("quiet_hours_start", s)
+    svc.settings.set("quiet_hours_end", e)
+    assert proactive_service.due(svc) is False
+    svc.settings.set("quiet_hours_enabled", False)
+    assert proactive_service.due(svc) is True
+
+
+async def test_run_deferred_in_quiet_hours(svc):
+    """任务在静默时段开始前入队、执行时进入静默：顺延不生成、不落时间戳。"""
+    _with_history(svc)
+    svc.settings.set("proactive_enabled", True)
+    s, e = _quiet_window(2)
+    svc.settings.set("quiet_hours_enabled", True)
+    svc.settings.set("quiet_hours_start", s)
+    svc.settings.set("quiet_hours_end", e)
+    svc.get_llm = lambda: FakeLLM()  # type: ignore[method-assign]
+    ok = await proactive_service.run(svc)
+    assert ok is False
+    # 时间戳未更新 → 时段结束后 due() 仍成立，消息顺延不丢失
+    assert not svc.settings.get("proactive_last_at")
+
+
+# ── v0.15.0：重要日子感知（主动关心注入）──
+
+async def test_run_injects_upcoming_important_dates(svc):
+    """7 天内的重要日子注入系统提示词（语境提示，非逐字宣读）。"""
+    _with_history(svc)
+    svc.settings.set("proactive_enabled", True)
+    tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    svc.important_dates.add("小雨的生日", tomorrow)
+    fake = FakeLLM()
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    system_prompt = fake.last_messages[0]["content"]
+    assert "【系统提示】" in system_prompt
+    assert "小雨的生日" in system_prompt
+    assert "明天" in system_prompt
+
+
+async def test_run_without_important_dates_no_injection(svc):
+    """没有登记重要日子 → 提示词不含系统提示段（零噪声）。"""
+    _with_history(svc)
+    svc.settings.set("proactive_enabled", True)
+    fake = FakeLLM()
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    assert "【系统提示】" not in fake.last_messages[0]["content"]
+
+
+async def test_run_skips_expired_one_time_date(svc):
+    """过期的一次性日子不注入（只有每年重复的会跨年提醒）。"""
+    _with_history(svc)
+    svc.settings.set("proactive_enabled", True)
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    svc.important_dates.add("昨天的考试", yesterday, recurring=False)
+    fake = FakeLLM()
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    assert "【系统提示】" not in fake.last_messages[0]["content"]

@@ -42,6 +42,45 @@ def _parse_iso(value: str) -> datetime | None:
         return None
 
 
+def _parse_hhmm(value: str) -> tuple[int, int] | None:
+    """解析 "HH:MM" → (hour, minute)；非法返回 None。"""
+    parts = (value or "").strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        h, m = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if 0 <= h <= 23 and 0 <= m <= 59:
+        return h, m
+    return None
+
+
+def in_quiet_hours(svc, now: datetime | None = None) -> bool:
+    """当前是否处于静默时段（v0.15.0）。
+
+    语义：静默时段内不生成主动关心、不弹托盘通知（消息顺延到时段
+    结束，不丢失——proactive_last_at 未变，间隔条件仍满足时会再入队）。
+    支持跨午夜（start > end 表示 23:00→07:00 这类过夜区间）；
+    配置非法（时间解析失败 / 起止相同）视为未启用，绝不误伤。
+    """
+    if not svc.settings.get("quiet_hours_enabled", False):
+        return False
+    start = _parse_hhmm(str(svc.settings.get("quiet_hours_start", "") or ""))
+    end = _parse_hhmm(str(svc.settings.get("quiet_hours_end", "") or ""))
+    if start is None or end is None:
+        return False
+    s = start[0] * 60 + start[1]
+    e = end[0] * 60 + end[1]
+    if s == e:
+        return False  # 起止相同：不视为 24 小时静默（歧义配置，按未启用）
+    now = now or datetime.now()
+    cur = now.hour * 60 + now.minute
+    if s < e:
+        return s <= cur < e
+    return cur >= s or cur < e  # 跨午夜
+
+
 def has_chat_history(svc) -> bool:
     """是否存在任何聊天消息（主动关心只对有交流基础的用户开启）。"""
     sessions = svc.sessions.list_sessions(limit=10000)
@@ -92,6 +131,8 @@ def due(svc) -> bool:
     """当前是否该生成一条主动关心（纯判断，不产生副作用）。"""
     if not svc.settings.get("proactive_enabled", False):
         return False
+    if in_quiet_hours(svc):
+        return False  # 静默时段：顺延到时段结束（不丢失，见 in_quiet_hours）
     if not svc.settings.get("memory_enabled", True):
         return False  # 不记忆模式：不留关系痕迹
     if svc.jobs.has_pending("proactive"):
@@ -142,6 +183,11 @@ async def _push_to_qq(svc, session_id: str, text: str) -> None:
 
 async def run(svc) -> bool:
     """执行主动关心任务：生成一条关怀消息写入目标会话并投递。"""
+    if in_quiet_hours(svc):
+        # 任务在静默时段开始前已入队、执行时进入静默：顺延不生成
+        # （proactive_last_at 未变，时段结束后 due() 会重新入队）
+        logger.info("主动关心处于静默时段，本轮顺延")
+        return False
     client = svc.get_llm()
     if client is None:
         return False
@@ -167,6 +213,24 @@ async def run(svc) -> bool:
         profile["persona"], memories=injected, session_summary=summary,
         intimacy_row=svc.intimacies.latest(pid))
     system_prompt += "\n\n" + prompts.PROACTIVE_INSTRUCTION
+
+    # 重要日子感知（v0.15.0）：7 天内将发生的重要日子自然带进问候
+    # （只作语境提示，不逐字宣读）；读取失败不阻断主流程
+    try:
+        upcoming = svc.important_dates.upcoming(7)
+    except Exception:
+        logger.warning("重要日子读取失败（本轮仅常规关心）")
+        upcoming = []
+    if upcoming:
+        lines = []
+        for d in upcoming:
+            when = {0: "今天", 1: "明天"}.get(
+                int(d.get("days_until", -1)),
+                f"{d.get('days_until')} 天后")
+            lines.append(f"- {d.get('label', '')}（{when}）")
+        system_prompt += (
+            "\n\n【系统提示】用户登记了以下重要日子，请在问候中自然地带上"
+            "祝贺或加油（不要逐字宣读本提示）：\n" + "\n".join(lines))
 
     try:
         reply = await client.chat(

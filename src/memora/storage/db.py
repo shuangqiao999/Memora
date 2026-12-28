@@ -219,6 +219,20 @@ CREATE TABLE IF NOT EXISTS token_usages (
 );
 -- 明细按 id（rowid）反扫即最优，无需额外索引；按天聚合窗口过滤走此索引
 CREATE INDEX IF NOT EXISTS idx_token_created ON token_usages(created_at);
+
+CREATE TABLE IF NOT EXISTS important_dates (
+    id         TEXT PRIMARY KEY,
+    label      TEXT NOT NULL DEFAULT '',
+    date       TEXT NOT NULL,
+    recurring  INTEGER NOT NULL DEFAULT 1,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- date 存 YYYY-MM-DD；recurring=1 每年按月日提醒（生日/纪念日），
+-- =0 为一次性日子（考试/约定），过期不再提醒。按 date 索引供窗口过滤
+CREATE INDEX IF NOT EXISTS idx_important_dates_date
+    ON important_dates(date);
 """
 
 # 默认隐私设置（设计书 §5.7）
@@ -235,6 +249,9 @@ DEFAULT_SETTINGS: dict = {
     "proactive_enabled": False,    # 主动关心（v0.9.0：按间隔生成主动关怀消息，默认关）
     "proactive_interval_hours": 8,  # 主动关心的最小间隔（小时）
     "proactive_target": "",         # 主动关心指定投递会话 ID（v0.15.0：空 = 自动取最近聊天会话）
+    "quiet_hours_enabled": False,   # 静默时段开关（v0.15.0：期间主动关心与通知顺延）
+    "quiet_hours_start": "23:00",   # 静默开始时间（HH:MM，支持跨午夜）
+    "quiet_hours_end": "07:00",     # 静默结束时间（HH:MM）
     "tts_voice": "",               # 语音朗读音色（v0.9.0：空 = 系统默认中文音色）
     "vision_enabled": True,        # 图片理解（v0.10.0：图片转文字描述后进入对话；桌面/QQ 共用，默认开）
     "asr_enabled": True,           # 本地语音识别（v0.11.0：sherpa-onnx 全离线；桌面麦克风输入与 QQ 语音兜底共用，默认开）

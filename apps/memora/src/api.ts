@@ -1,7 +1,7 @@
 // ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
 import type {
   ActiveIdentity, AuditEvent, ChatDoneEvent, ChatMemoryRef, ChatMetaEvent,
-  DeadJob, EmbeddingConfig, ImportReport, IntimacyState,
+  DeadJob, EmbeddingConfig, ImportReport, ImportantDate, IntimacyState,
   LLMConfig, MemoryItem, MemoryGraph, MemoryStats, MessageSearchResult,
   PersonaIdentity, PersonaProfile,
   PersonaSuggestion, PersonaVersion, PrivacySettings, TTSVoice, TokenUsage,
@@ -295,6 +295,32 @@ export const api = {
 
   // 安全
   getSafetyResources: () => req<SafetyResources>("/safety/resources"),
+
+  // 重要日子（v0.15.0）
+  listDates: () =>
+    req<{ dates: ImportantDate[] }>("/dates").then((r) => r.dates),
+  upcomingDates: (days = 7) =>
+    req<{ dates: ImportantDate[] }>(`/dates/upcoming?days=${days}`)
+      .then((r) => r.dates),
+  createDate: (p: {
+    label: string; date: string; recurring?: boolean; note?: string;
+  }) =>
+    req<{ date: ImportantDate }>("/dates", {
+      method: "POST",
+      body: JSON.stringify(p),
+    }).then((r) => r.date),
+  patchDate: (
+    id: string,
+    p: Partial<{ label: string; date: string; recurring: boolean; note: string }>,
+  ) =>
+    req<{ date: ImportantDate }>(`/dates/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(p),
+    }).then((r) => r.date),
+  deleteDate: (id: string) =>
+    req<{ ok: boolean }>(`/dates/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 
   // 模型配置
   listProviders: () =>
