@@ -14,13 +14,19 @@
 !macro NSIS_HOOK_PREUNINSTALL
   ${IfNot} ${Silent}
     ${If} $PassiveMode != 1
-      MessageBox MB_YESNO|MB_ICONQUESTION \
-        "是否删除 Memora 的运行期数据（聊天记录、设置、密钥、日志）？$\n$\n选择「是」将彻底删除 %LOCALAPPDATA%\Memora，且不可恢复。" \
-        /SD IDNO IDYES MemoraHookDeleteData IDNO MemoraHookKeepData IDCANCEL MemoraHookKeepData
-      Goto MemoraHookKeepData
-      MemoraHookDeleteData:
-        StrCpy $DeleteAppDataCheckboxState 1
-      MemoraHookKeepData:
+      ; /DELETEAPPDATA 已显式置位 → 维持原语义不再询问（否则用户选
+      ; 「否」后 POSTUNINSTALL 仍会照删，语义矛盾）
+      ${If} $DeleteAppDataCheckboxState != 1
+        ; MessageBox 最多 8 个参数：mode + 文本 + /SD + 两对返回检查。
+        ; IDCANCEL 不挂检查标签——弹窗关闭时沿下一行 Goto 走保留分支。
+        MessageBox MB_YESNO|MB_ICONQUESTION \
+          "是否删除 Memora 的运行期数据（聊天记录、设置、密钥、日志）？$\n$\n选择「是」将彻底删除 %LOCALAPPDATA%\Memora，且不可恢复。" \
+          /SD IDNO IDYES MemoraHookDeleteData IDNO MemoraHookKeepData
+        Goto MemoraHookKeepData
+        MemoraHookDeleteData:
+          StrCpy $DeleteAppDataCheckboxState 1
+        MemoraHookKeepData:
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 !macroend
