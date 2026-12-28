@@ -5,7 +5,7 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.14.0] - 2026-12-28
 
 ### 新增
 - **「用量」页（Token 消耗统计）**：左侧栏「设置」下方新增「用量」页，
