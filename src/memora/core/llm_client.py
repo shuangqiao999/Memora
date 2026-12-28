@@ -7,7 +7,7 @@ import json
 import logging
 import random
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -82,6 +82,36 @@ def _extract_model_ids(data: Any) -> list[str] | None:
     return ids
 
 
+def parse_usage(usage: Any) -> dict[str, int] | None:
+    """从 OpenAI 兼容响应的 usage 字段提取 token 用量。
+
+    兼容思考模型的细分字段 completion_tokens_details.reasoning_tokens
+    （OpenAI 约定；顶层 reasoning_tokens 作回退）。usage 缺失或全零
+    返回 None——调用方据此决定不记账。
+    """
+    if not isinstance(usage, dict):
+        return None
+
+    def _int(value: Any) -> int:
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    prompt = _int(usage.get("prompt_tokens"))
+    completion = _int(usage.get("completion_tokens"))
+    total = _int(usage.get("total_tokens")) or prompt + completion
+    details = usage.get("completion_tokens_details")
+    reasoning = (_int(details.get("reasoning_tokens"))
+                 if isinstance(details, dict) else 0)
+    if not reasoning:
+        reasoning = _int(usage.get("reasoning_tokens"))
+    if not (prompt or completion or total):
+        return None
+    return {"prompt_tokens": prompt, "completion_tokens": completion,
+            "total_tokens": total, "reasoning_tokens": reasoning}
+
+
 async def fetch_model_list(base_url: str, api_key: str = "",
                            timeout: float = 10.0) -> list[str]:
     """从模型服务拉取可用模型列表（设置页「拉取模型列表」用）。
@@ -138,6 +168,8 @@ class LLMClient:
         model: str = "",
         timeout: float | None = None,
         max_retries: int | None = None,
+        record_usage: Callable[
+            [str, str, int, int, int, int], None] | None = None,
     ):
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
@@ -146,6 +178,9 @@ class LLMClient:
         self.max_retries = (
             max_retries if max_retries is not None else config.llm_max_retries
         )
+        # 用量记录钩子（容器注入 TokenStore.record）：
+        # (scene, model, prompt, completion, total, reasoning)
+        self._record_usage = record_usage
 
     # ── 内部工具 ──
 
@@ -217,6 +252,21 @@ class LLMClient:
             content = "".join(parts)
         return str(content)
 
+    def _record(self, scene: str, usage: Any) -> None:
+        """把本次调用的 token 用量交给记录器（容器注入）；失败只记日志。"""
+        if self._record_usage is None:
+            return
+        parsed = parse_usage(usage)
+        if not parsed:
+            return
+        try:
+            self._record_usage(scene, self.model, parsed["prompt_tokens"],
+                               parsed["completion_tokens"],
+                               parsed["total_tokens"],
+                               parsed["reasoning_tokens"])
+        except Exception:  # noqa: BLE001 — 记账失败绝不影响对话主流程
+            logger.warning("Token 用量记录失败", exc_info=True)
+
     # ── 公开接口 ──
 
     async def chat(
@@ -224,6 +274,7 @@ class LLMClient:
         messages: list[dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: int = 2048,
+        scene: str = "unknown",
     ) -> str:
         payload = {
             "model": self.model,
@@ -234,6 +285,8 @@ class LLMClient:
         }
         async with httpx.AsyncClient() as client:
             data = await self._post(client, payload)
+        # 先记账再提取内容：响应结构异常时服务端已消耗的 token 也要计入
+        self._record(scene, data.get("usage") if isinstance(data, dict) else None)
         return self._extract_content(data)
 
     async def chat_stream(
@@ -241,15 +294,45 @@ class LLMClient:
         messages: list[dict[str, Any]],
         temperature: float = 0.7,
         max_tokens: int = 2048,
+        scene: str = "unknown",
     ) -> AsyncIterator[str]:
-        """流式输出，逐块 yield 文本增量。"""
-        payload = {
+        """流式输出，逐块 yield 文本增量。
+
+        附带 stream_options.include_usage 以获取流末尾 chunk 的用量
+        （OpenAI 兼容约定）；服务器不识别该字段而返回 400/422 时，
+        自动降级为不带该字段重试一次（此时尚未输出任何内容，安全）。
+        """
+        base: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
         }
+        holder: dict[str, Any] = {}
+        streamed = False
+        for with_usage in (True, False):
+            payload = dict(base)
+            if with_usage:
+                payload["stream_options"] = {"include_usage": True}
+            try:
+                async for piece in self._stream_impl(payload, holder):
+                    streamed = True
+                    yield piece
+                break
+            except LLMError as e:
+                # 流开始前的拒绝可能是服务器不识别 stream_options：
+                # 降级去掉该字段重试一次；已开始输出后不可重试（会重复）
+                if with_usage and not streamed and e.status in (400, 422):
+                    logger.info("流式请求被拒（HTTP %d），"
+                                "去掉 stream_options 重试", e.status)
+                    continue
+                raise
+        self._record(scene, holder.get("usage"))
+
+    async def _stream_impl(
+        self, payload: dict[str, Any], holder: dict[str, Any],
+    ) -> AsyncIterator[str]:
         url = f"{self.base_url}/chat/completions"
         async with (
             _ensure_sem(),
@@ -273,6 +356,12 @@ class LLMClient:
                     chunk = json.loads(data_str)
                 except Exception:
                     continue
+                if not isinstance(chunk, dict):
+                    continue
+                # 用量 chunk 通常在流末尾（choices 为空数组）
+                usage = parse_usage(chunk.get("usage"))
+                if usage:
+                    holder["usage"] = usage
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -286,6 +375,7 @@ class LLMClient:
         messages: list[dict[str, Any]],
         temperature: float = 0.1,
         max_tokens: int = 2048,
+        scene: str = "unknown",
     ) -> Any:
         """要求模型输出 JSON 并解析；解析失败重试一次。
 
@@ -294,14 +384,15 @@ class LLMClient:
         3 倍预算（上限 6144）原样重试一次；仍无结果再走纠正重试。
         （实测教训：画像生成 800 预算下 26 条记忆 → 空输出 → 静默失败）
         """
+        # 每次内部重试都是真实 API 调用 → chat() 内逐次记账（scene 透传）
         text = await self.chat(messages, temperature=temperature,
-                               max_tokens=max_tokens)
+                               max_tokens=max_tokens, scene=scene)
         result = parse_json_block(text)
         if result is None and not (text or "").strip():
             big = min(max_tokens * 3, 6144)
             if big > max_tokens:
                 text = await self.chat(messages, temperature=temperature,
-                                       max_tokens=big)
+                                       max_tokens=big, scene=scene)
                 result = parse_json_block(text)
         if result is None:
             retry_msgs = messages + [
@@ -309,7 +400,8 @@ class LLMClient:
                 {"role": "user", "content": "上一次输出无法解析为 JSON。"
                                            "请只输出合法 JSON，不要任何解释或围栏。"},
             ]
-            text = await self.chat(retry_msgs, temperature=0.0, max_tokens=max_tokens)
+            text = await self.chat(retry_msgs, temperature=0.0,
+                                   max_tokens=max_tokens, scene=scene)
             result = parse_json_block(text)
         return result
 
@@ -320,7 +412,7 @@ class LLMClient:
         try:
             reply = await self.chat(
                 [{"role": "user", "content": "你好，请回复「连接成功」"}],
-                temperature=0.0, max_tokens=32,
+                temperature=0.0, max_tokens=32, scene="test",
             )
             return True, f"连接成功。模型回复：{reply[:60]}"
         except LLMError as e:

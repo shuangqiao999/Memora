@@ -304,6 +304,37 @@ export interface Stats {
   settings: PrivacySettings;
 }
 
+// Token 用量统计（v0.14.0）：每次模型调用一行的聚合视图
+export interface TokenUsageTotals {
+  calls: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  reasoning_tokens: number;
+}
+
+export interface TokenUsageScene extends TokenUsageTotals {
+  scene: string;
+}
+
+export interface TokenUsageDay extends TokenUsageTotals {
+  date: string;
+}
+
+export interface TokenUsageRow extends TokenUsageTotals {
+  id: number;
+  scene: string;
+  model: string;
+  created_at: string;
+}
+
+export interface TokenUsage {
+  totals: TokenUsageTotals;
+  scenes: TokenUsageScene[];
+  daily: TokenUsageDay[];
+  recent: TokenUsageRow[];
+}
+
 // 后台任务死信（v0.6.0）：重试超限挂起的 outbox 任务
 export interface DeadJob {
   id: string;

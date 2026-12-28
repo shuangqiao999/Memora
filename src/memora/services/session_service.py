@@ -207,7 +207,7 @@ class SessionService:
         try:
             summary = await client.chat(
                 [{"role": "user", "content": prompt_text}],
-                temperature=0.2, max_tokens=512)
+                temperature=0.2, max_tokens=512, scene="summary")
         except LLMError as e:
             logger.warning("会话摘要生成失败（会话 %s）：%s", session_id, e)
             return False

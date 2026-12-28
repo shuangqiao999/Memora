@@ -25,7 +25,7 @@ class FakeEmbedder:
         }
         self.default = [0.0, 0.0, 0.0, 0.0, 1.0]
 
-    async def embed(self, texts):
+    async def embed(self, texts, scene="unknown"):
         return [self.vectors.get(t, self.default) for t in texts]
 
     async def test_connection(self):

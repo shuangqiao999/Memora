@@ -279,7 +279,8 @@ class Orchestrator:
         pieces: list[str] = []
         try:
             async for piece in client.chat_stream(llm_messages, temperature=0.8,
-                                                  max_tokens=1024):
+                                                  max_tokens=1024,
+                                                  scene="chat"):
                 pieces.append(piece)
                 yield {"event": "delta", "data": {"text": piece}}
         except LLMError as e:

@@ -25,13 +25,13 @@ class _FakeVisionClient:
         self.raise_error = raise_error
         self.calls: list[dict] = []
 
-    async def chat(self, messages, temperature=0.7, max_tokens=2048) -> str:
+    async def chat(self, messages, temperature=0.7, max_tokens=2048, scene="unknown") -> str:
         self.calls.append(messages)
         if self.raise_error is not None:
             raise self.raise_error
         return self.reply
 
-    async def chat_stream(self, messages, temperature=0.7, max_tokens=2048):
+    async def chat_stream(self, messages, temperature=0.7, max_tokens=2048, scene="unknown"):
         yield self.reply
 
 

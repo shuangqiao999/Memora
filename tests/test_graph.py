@@ -27,7 +27,7 @@ class FakeEmbedder:
         }
         self.default = [0.0, 0.0, 1.0]
 
-    async def embed(self, texts):
+    async def embed(self, texts, scene="unknown"):
         return [self.vectors.get(t, self.default) for t in texts]
 
     async def test_connection(self):
@@ -41,7 +41,7 @@ class FakeLLM:
         self._links = links
         self.calls = 0
 
-    async def chat_json(self, messages, temperature=0.0, max_tokens=0):
+    async def chat_json(self, messages, temperature=0.0, max_tokens=0, scene="unknown"):
         self.calls += 1
         return {"links": self._links}
 

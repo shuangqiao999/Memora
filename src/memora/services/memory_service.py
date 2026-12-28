@@ -269,7 +269,7 @@ class MemoryService:
                 [{"role": "user",
                   "content": prompts.MEMORY_EXTRACTION_PROMPT.format(
                       transcript=limited)}],
-                temperature=0.1, max_tokens=1024)
+                temperature=0.1, max_tokens=1024, scene="memory")
         except LLMError as e:
             logger.warning("模型记忆抽取失败（不影响规则路）：%s", e)
             return []
@@ -386,7 +386,7 @@ class MemoryService:
         if client is None:
             return _literal_only(literal[:k])
         try:
-            vec = (await client.embed([query]))[0]
+            vec = (await client.embed([query], scene="embed_search"))[0]
         except Exception as e:  # noqa: BLE001 — 网络/服务故障一律降级
             logger.warning("查询向量化失败，本轮退回字面检索：%s", e)
             return _literal_only(literal[:k])
@@ -814,7 +814,8 @@ class MemoryService:
         if not items:
             return {"embedded": 0}
         try:
-            vecs = await client.embed([self._embed_text(m) for m in items])
+            vecs = await client.embed([self._embed_text(m) for m in items],
+                                      scene="embed_index")
         except Exception as e:
             self._vectors.set_error(str(e))
             raise  # 交由任务系统记录失败（后续回填可补偿）
@@ -859,7 +860,7 @@ class MemoryService:
 
         # ── 维度探测：一次轻量调用获知当前真实维度 ──
         try:
-            probe = await client.embed([_PROBE_TEXT])
+            probe = await client.embed([_PROBE_TEXT], scene="embed_backfill")
         except Exception as e:
             logger.warning("向量回填探测失败：%s", e)
             self._vectors.set_error(str(e))
@@ -882,7 +883,9 @@ class MemoryService:
         for i in range(0, len(todo), batch_size):
             batch = todo[i:i + batch_size]
             try:
-                vecs = await client.embed([self._embed_text(m) for m in batch])
+                vecs = await client.embed(
+                    [self._embed_text(m) for m in batch],
+                    scene="embed_backfill")
             except Exception as e:
                 logger.warning("向量回填批次失败：%s", e)
                 self._vectors.set_error(str(e))

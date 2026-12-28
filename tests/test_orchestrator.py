@@ -13,15 +13,15 @@ class FakeLLM:
         self.stream_calls: list[list[dict]] = []
         self.json_calls = 0
 
-    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024):
+    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024, scene="unknown"):
         self.stream_calls.append(messages)
         yield "今天也有在好好生活吗？"
         yield "想聊聊你的日常吗？"
 
-    async def chat(self, messages, temperature=0.7, max_tokens=2048):
+    async def chat(self, messages, temperature=0.7, max_tokens=2048, scene="unknown"):
         return "（模拟摘要）用户聊了日常。"
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         self.json_calls += 1
         return []
 
@@ -33,7 +33,7 @@ class ClassifyLLM(FakeLLM):
         super().__init__()
         self.classify_result = classify_result
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         self.json_calls += 1
         return self.classify_result
 

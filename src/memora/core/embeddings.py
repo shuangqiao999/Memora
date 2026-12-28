@@ -8,12 +8,37 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 
 from ..config import config
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_usage(raw: Any) -> tuple[int, int]:
+    """从 Embedding 响应提取 (输入 tokens, 合计 tokens)；缺失返回 (0, 0)。
+
+    OpenAI 兼容 /embeddings 响应携带 usage.prompt_tokens / total_tokens；
+    部分本地服务不返回（此时不记账）。
+    """
+    if not isinstance(raw, dict):
+        return 0, 0
+    usage = raw.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0
+
+    def _int(value: Any) -> int:
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    prompt = _int(usage.get("prompt_tokens"))
+    total = _int(usage.get("total_tokens")) or prompt
+    return prompt, total
 
 
 class EmbeddingError(Exception):
@@ -23,13 +48,17 @@ class EmbeddingError(Exception):
 class EmbeddingClient:
 
     def __init__(self, base_url: str, api_key: str = "", model: str = "",
-                 timeout: float | None = None, dim: int = 0):
+                 timeout: float | None = None, dim: int = 0,
+                 record_usage: Callable[
+                     [str, str, int, int, int, int], None] | None = None):
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
         self.model = model or ""
         self.timeout = timeout if timeout is not None else config.embed_timeout
         # 用户配置的期望维度（0 = 自动探测）；与服务实际返回不符时记录警告
         self.dim = max(0, int(dim or 0))
+        # 用量记录钩子（容器注入 TokenStore.record），见 LLMClient 同名字段
+        self._record_usage = record_usage
 
     def _headers(self) -> dict[str, str]:
         h = {"Content-Type": "application/json"}
@@ -37,7 +66,20 @@ class EmbeddingClient:
             h["Authorization"] = f"Bearer {self.api_key}"
         return h
 
-    async def embed(self, texts: list[str]) -> list[list[float]]:
+    def _record(self, scene: str, raw: Any) -> None:
+        """把 Embedding 响应的 usage 交给记录器；失败只记日志不影响主流程。"""
+        if self._record_usage is None:
+            return
+        prompt, total = _extract_usage(raw)
+        if not (prompt or total):
+            return
+        try:
+            self._record_usage(scene, self.model, prompt, 0, total, 0)
+        except Exception:  # noqa: BLE001 — 记账失败绝不影响检索/回填主流程
+            logger.warning("Embedding 用量记录失败", exc_info=True)
+
+    async def embed(self, texts: list[str],
+                    scene: str = "unknown") -> list[list[float]]:
         """批量向量化；失败抛 EmbeddingError（瞬时故障自动重试一次）。
 
         端点顺序：OpenAI 兼容 /embeddings → Ollama 原生 /api/embed
@@ -90,10 +132,13 @@ class EmbeddingClient:
                     failures.append(f"{url} 响应非 JSON：{resp.text[:80]}")
                     continue
                 try:
-                    return self._parse(raw, len(texts))
+                    vecs = self._parse(raw, len(texts))
                 except EmbeddingError as e:
                     last_err = e
                     failures.append(f"{url} {e}")
+                    continue
+                self._record(scene, raw)
+                return vecs
             if attempt == 0:
                 await asyncio.sleep(0.5)
         raise EmbeddingError(
@@ -146,7 +191,7 @@ class EmbeddingClient:
     async def test_connection(self) -> tuple[bool, str, int]:
         """连通性测试，返回 (成功与否, 说明, 向量维度)。"""
         try:
-            vecs = await self.embed(["连接测试"])
+            vecs = await self.embed(["连接测试"], scene="test")
             return True, f"连接成功，向量维度 {len(vecs[0])}", len(vecs[0])
         except EmbeddingError as e:
             return False, str(e)[:200], 0

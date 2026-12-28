@@ -26,6 +26,7 @@ from ..storage.persona_store import PersonaStore
 from ..storage.profile_store import ProfileStore
 from ..storage.session_store import SessionStore
 from ..storage.settings_store import SettingsStore
+from ..storage.token_store import TokenStore
 from ..storage.vector_store import VectorStore
 from .graph_service import GraphService
 from .intimacy_service import IntimacyService
@@ -61,6 +62,7 @@ class Services:
         self.relations = RelationStore(self.db)
         self.intimacies = IntimacyStore(self.db)
         self.profiles = ProfileStore(self.db)
+        self.tokens = TokenStore(self.db)  # Token 用量统计（v0.14.0）
 
         # 激活人格提供器（v0.12.0 多人格隔离）：存储层未显式传
         # persona_id 的读写默认按当前激活人格过滤/归属；显式 None 为
@@ -152,7 +154,7 @@ class Services:
         base, key, model = resolve(s)
         if not base or not model:
             return None
-        return LLMClient(base, key, model)
+        return LLMClient(base, key, model, record_usage=self.tokens.record)
 
     def llm_configured(self) -> bool:
         return self.get_llm() is not None
@@ -167,7 +169,8 @@ class Services:
         base, key, model = resolve_embeddings(emb, chat)
         if not base or not model:
             return None
-        return EmbeddingClient(base, key, model, dim=emb.dim)
+        return EmbeddingClient(base, key, model, dim=emb.dim,
+                               record_usage=self.tokens.record)
 
     def embeddings_configured(self) -> bool:
         return self.get_embeddings() is not None
@@ -340,8 +343,8 @@ class Services:
         return report
 
     def wipe_user_data(self) -> dict:
-        """删除全部聊天数据、记忆、人格文件、用户画像与亲密度历史
-        （保留审计与隐私设置）。"""
+        """删除全部聊天数据、记忆、人格文件、用户画像、亲密度历史与
+        Token 用量统计（保留审计与隐私设置）。"""
         # v0.12.0：统计须显式全局视图（persona_id=None）——默认按激活
         # 人格过滤会让报告只算一个人格的数据，低估删除范围
         counts = {
@@ -350,12 +353,14 @@ class Services:
             "memories": self.memories.stats(persona_id=None).get("total", 0),
             "intimacy_evals": self.intimacies.count(persona_id=None),
             "user_profiles": self.profiles.count(),
+            "token_usages": self.tokens.count(),
         }
         self.sessions.wipe_all()
         self.memories.wipe_all()
         self.personas.wipe_all()
         self.profiles.wipe_all()  # 用户画像（含分项与版本）随用户数据清空
         self.intimacies.clear_all()  # 亲密度历史随用户数据一并清空
+        self.tokens.clear_all()  # Token 用量统计随用户数据一并清空（v0.14.0）
         self.vectors.clear()  # 向量索引随用户数据一并清空（隐私一致性）
         self.relations.clear()  # 图谱关系边随记忆一并清空
         self.audit.add("data.deleted", object_type="user", object_id="local",

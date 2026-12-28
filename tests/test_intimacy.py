@@ -19,13 +19,13 @@ class FakeLLM:
             "score": 55, "reason": "自然分享生活与感受"}
         self._fail = fail
 
-    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024):
+    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024, scene="unknown"):
         yield "嗯嗯，我懂你的感觉。"
 
-    async def chat(self, messages, temperature=0.7, max_tokens=2048):
+    async def chat(self, messages, temperature=0.7, max_tokens=2048, scene="unknown"):
         return "（模拟）"
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         self.json_calls.append(messages)
         if self._fail:
             raise RuntimeError("模型调用失败")
@@ -241,7 +241,7 @@ class SeqLLM:
         self._scores = scores
         self._i = 0
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=256):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=256, scene="unknown"):
         score = self._scores[min(self._i, len(self._scores) - 1)]
         self._i += 1
         return {"score": score, "reason": "测试理由"}

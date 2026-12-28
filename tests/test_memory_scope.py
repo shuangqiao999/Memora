@@ -200,7 +200,7 @@ def test_session_memory_toggle(tmp_path):
 # ── 编排器集成 ──
 
 class _FakeLLM:
-    async def chat_stream(self, messages, temperature=0.8, max_tokens=1024):
+    async def chat_stream(self, messages, temperature=0.8, max_tokens=1024, scene="unknown"):
         yield "好呀，奶茶我也喜欢。"
 
 

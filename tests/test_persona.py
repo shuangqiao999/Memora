@@ -126,7 +126,7 @@ async def test_suggestion_guard_rejects_removed_sections(svc):
     """AI 提议白名单：已移除的节（relationship_state）不被接受。"""
 
     class _FakeLLM:
-        async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+        async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
             return {"suggestions": [
                 {"field": "relationship_state.stage", "value": "close",
                  "reason": "臆造已移除的节", "impact": "medium"},

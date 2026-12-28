@@ -4,7 +4,7 @@ import type {
   DeadJob, EmbeddingConfig, ImportReport, IntimacyState,
   LLMConfig, MemoryItem, MemoryGraph, MemoryStats, MessageSearchResult,
   PersonaIdentity, PersonaProfile,
-  PersonaSuggestion, PersonaVersion, PrivacySettings, TTSVoice,
+  PersonaSuggestion, PersonaVersion, PrivacySettings, TTSVoice, TokenUsage,
   UserProfileRow, UserProfileView, ProviderDef, QQConfig,
   SafetyResources, SessionItem, MessageItem, Stats,
 } from "./types";
@@ -49,6 +49,8 @@ async function req<T>(path: string, options?: RequestInit): Promise<T> {
 export const api = {
   // 健康与统计
   stats: () => req<Stats>("/stats"),
+  // Token 用量统计（v0.14.0）：总计/按场景/按天/最近明细
+  tokenUsage: () => req<TokenUsage>("/tokens/usage"),
   // v0.8.0：健康检查携带存储加密状态（encrypted=false 时全局警示明文降级）
   getHealth: () =>
     req<{ status: string; app: string; version: string; time: string;

@@ -441,7 +441,7 @@ class PersonaService:
                          ("stable_traits", "user_preferences", "boundaries")},
                         ensure_ascii=False),
                     memories_json=_json.dumps(slim_memories, ensure_ascii=False))}],
-                temperature=0.1, max_tokens=1024)
+                temperature=0.1, max_tokens=1024, scene="persona")
         except LLMError as e:
             logger.warning("人格提议生成失败：%s", e)
             return []

@@ -149,7 +149,7 @@ async def run(svc) -> bool:
         reply = await client.chat(
             [{"role": "system", "content": system_prompt},
              {"role": "user", "content": "（系统触发：请发送主动关心消息）"}],
-            temperature=0.9, max_tokens=300)
+            temperature=0.9, max_tokens=300, scene="proactive")
     except LLMError as e:
         logger.warning("主动关心生成失败：%s", str(e)[:200])
         raise  # 交给 worker 有界重试 → 死信

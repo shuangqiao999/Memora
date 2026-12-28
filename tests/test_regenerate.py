@@ -12,15 +12,15 @@ class FakeLLM:
         self.call = 0
         self.stream_calls: list[list[dict]] = []
 
-    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024):
+    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024, scene="unknown"):
         self.stream_calls.append(messages)
         self.call += 1
         yield self.replies[min(self.call - 1, len(self.replies) - 1)]
 
-    async def chat(self, messages, temperature=0.7, max_tokens=2048):
+    async def chat(self, messages, temperature=0.7, max_tokens=2048, scene="unknown"):
         return "（模拟）"
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         return []
 
 

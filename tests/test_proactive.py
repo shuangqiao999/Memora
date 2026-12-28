@@ -15,25 +15,25 @@ class FakeLLM:
         self.reply = reply
         self.calls = 0
 
-    async def chat(self, messages, temperature=0.7, max_tokens=2048):
+    async def chat(self, messages, temperature=0.7, max_tokens=2048, scene="unknown"):
         self.calls += 1
         return self.reply
 
-    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024):
+    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024, scene="unknown"):
         yield self.reply
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         return []
 
 
 class FailLLM:
-    async def chat(self, messages, temperature=0.7, max_tokens=2048):
+    async def chat(self, messages, temperature=0.7, max_tokens=2048, scene="unknown"):
         raise LLMError("模拟模型故障")
 
-    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024):
+    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024, scene="unknown"):
         yield "x"
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         return []
 
 

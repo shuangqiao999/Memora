@@ -89,7 +89,8 @@ async def describe_image_bytes(
         ],
     }]
     try:
-        text = await client.chat(messages, temperature=0.4, max_tokens=800)
+        text = await client.chat(messages, temperature=0.4, max_tokens=800,
+                                 scene="vision")
     except LLMError as e:
         logger.warning("图片理解失败：%s", str(e)[:200])
         return False, "图片理解失败（模型可能不支持读图），请换用支持视觉的模型或直接用文字描述给我"

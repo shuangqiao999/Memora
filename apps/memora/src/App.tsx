@@ -6,12 +6,13 @@ import MemoryPage from "./pages/MemoryPage";
 import PersonaPage from "./pages/PersonaPage";
 import PrivacyPage from "./pages/PrivacyPage";
 import SettingsPage from "./pages/SettingsPage";
+import TokensPage from "./pages/TokensPage";
 
 // 图谱页懒加载（v0.8.0）：three.js + react-force-graph-3d 约 1.9MB，
 // 仅用户打开「图谱」页时才下载解析，主包体积大幅下降、启动更快
 const GraphPage = lazy(() => import("./pages/GraphPage"));
 
-type PageKey = "chat" | "memory" | "graph" | "persona" | "privacy" | "settings";
+type PageKey = "chat" | "memory" | "graph" | "persona" | "privacy" | "settings" | "tokens";
 
 const NAV: Array<{ key: PageKey; label: string; icon: string }> = [
   { key: "chat", label: "聊天", icon: "💬" },
@@ -20,6 +21,7 @@ const NAV: Array<{ key: PageKey; label: string; icon: string }> = [
   { key: "persona", label: "人格", icon: "🎭" },
   { key: "privacy", label: "隐私", icon: "🔒" },
   { key: "settings", label: "设置", icon: "⚙️" },
+  { key: "tokens", label: "用量", icon: "📊" },
 ];
 
 interface Toast {
@@ -245,6 +247,7 @@ export default function App() {
         {page === "settings" && (
           <SettingsPage showToast={showToast} onSettingsChange={refreshSettings} />
         )}
+        {page === "tokens" && <TokensPage showToast={showToast} />}
       </main>
 
       {/* ── 唤出导航按钮（导航收起时显示；左下角为各页空白区，不遮挡操作）── */}

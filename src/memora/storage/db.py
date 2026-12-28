@@ -5,7 +5,8 @@ persona_versions / audit_events / settings / jobs（异步任务 outbox）/
 vec_meta（向量索引元信息：模型、维度、最近错误）/
 intimacy_evals（亲密度自动评估历史，LLM 按聊天内容打分 -100~+100）/
 user_profiles / profile_items / profile_versions（用户画像块，v0.7.0：
-独立于人格文件的「用户确认画像」——聚合已确认记忆生成候选，确认后注入）。
+独立于人格文件的「用户确认画像」——聚合已确认记忆生成候选，确认后注入）/
+token_usages（Token 用量统计，v0.14.0：每次模型调用一行，按场景/天聚合）。
 """
 from __future__ import annotations
 
@@ -205,6 +206,19 @@ CREATE TABLE IF NOT EXISTS profile_versions (
     created_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_profile_versions ON profile_versions(profile_id, version);
+
+CREATE TABLE IF NOT EXISTS token_usages (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    scene            TEXT NOT NULL DEFAULT 'unknown',
+    model            TEXT NOT NULL DEFAULT '',
+    prompt_tokens    INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens     INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL
+);
+-- 明细按 id（rowid）反扫即最优，无需额外索引；按天聚合窗口过滤走此索引
+CREATE INDEX IF NOT EXISTS idx_token_created ON token_usages(created_at);
 """
 
 # 默认隐私设置（设计书 §5.7）

@@ -94,7 +94,7 @@ class IntimacyService:
             result = await client.chat_json(
                 [{"role": "user",
                   "content": prompts.INTIMACY_SCORE_PROMPT.format(transcript=text)}],
-                temperature=0.1, max_tokens=256)
+                temperature=0.1, max_tokens=256, scene="intimacy")
         except Exception:
             logger.warning("亲密度评估调用失败（跳过本轮）", exc_info=True)
             return None

@@ -28,7 +28,7 @@ class _FakeClient:
         self.raise_error = raise_error
         self.messages: list[dict] = []
 
-    async def chat(self, messages, temperature=0.7, max_tokens=2048) -> str:
+    async def chat(self, messages, temperature=0.7, max_tokens=2048, scene="unknown") -> str:
         self.messages.append(messages)
         if self.raise_error is not None:
             raise self.raise_error

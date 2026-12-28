@@ -149,7 +149,7 @@ class SafetyService:
             data = await asyncio.wait_for(
                 client.chat_json(
                     [{"role": "user", "content": prompt}],
-                    temperature=0.0, max_tokens=120),
+                    temperature=0.0, max_tokens=120, scene="safety"),
                 timeout=config.safety_llm_timeout)
         except TimeoutError:
             logger.warning("语义安检超时（%.0fs），本轮回退关键词结果",

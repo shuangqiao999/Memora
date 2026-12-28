@@ -23,7 +23,7 @@ class FakeClassifyLLM:
         self._delay = delay
         self.calls = 0
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         self.calls += 1
         if self._delay:
             await asyncio.sleep(self._delay)

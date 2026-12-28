@@ -43,7 +43,7 @@ class ProfileLLM:
         self.calls: list[list[dict]] = []
         self.max_tokens: list[int] = []
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         self.calls.append(messages)
         self.max_tokens.append(max_tokens)
         return self.result
@@ -122,7 +122,7 @@ async def test_generate_failure_keeps_active(svc):
     ids = seed(svc, 5)
 
     class BoomLLM(ProfileLLM):
-        async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+        async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
             raise LLMError("boom")
 
     svc.profile_service._llm = lambda: BoomLLM(None)  # type: ignore
@@ -524,11 +524,11 @@ class ChatLLM:
     def __init__(self):
         self.stream_calls: list[list[dict]] = []
 
-    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024):
+    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024, scene="unknown"):
         self.stream_calls.append(messages)
         yield "好呀，我记住了。"
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=2048):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
         return []
 
 

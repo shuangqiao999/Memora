@@ -36,7 +36,7 @@ class _FakeExtractLLM:
     def __init__(self, items: list[dict]) -> None:
         self._items = items
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=1024):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=1024, scene="unknown"):
         return self._items
 
 
@@ -46,7 +46,7 @@ class _FakeScoreLLM:
     def __init__(self, score: int = 60) -> None:
         self._score = score
 
-    async def chat_json(self, messages, temperature=0.1, max_tokens=256):
+    async def chat_json(self, messages, temperature=0.1, max_tokens=256, scene="unknown"):
         return {"score": self._score, "reason": "聊得投机"}
 
 

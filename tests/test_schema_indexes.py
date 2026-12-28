@@ -30,6 +30,7 @@ EXPECTED_INDEXES = {
     "idx_intimacy_time": "intimacy_evals",
     "idx_profile_items": "profile_items",
     "idx_profile_versions": "profile_versions",
+    "idx_token_created": "token_usages",
 }
 
 # 热查询 → (参数, 预期命中的索引名)
@@ -55,6 +56,10 @@ HOT_QUERIES = [
      ["confirmed"], "idx_memories_status"),
     ("SELECT * FROM jobs WHERE status = ? ORDER BY id ASC LIMIT 1",
      ["pending"], "idx_jobs_status"),
+    # 用量按天聚合：窗口过滤命中 created_at 索引（v0.14.0）
+    ("SELECT substr(created_at, 1, 10) AS date, COUNT(*) AS c"
+     " FROM token_usages WHERE created_at >= ? GROUP BY date ORDER BY date",
+     ["2020-01-01T00:00:00"], "idx_token_created"),
 ]
 
 

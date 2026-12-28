@@ -233,7 +233,7 @@ class GraphService:
                     [{"role": "user",
                       "content": prompts.GRAPH_RELATION_PROMPT.format(
                           candidates=cand_lines, new_memory=new_line)}],
-                    temperature=0.1, max_tokens=512)
+                    temperature=0.1, max_tokens=512, scene="graph")
             except LLMError as e:
                 logger.warning("图谱关系抽取失败（%s）：%s", mid, e)
                 continue

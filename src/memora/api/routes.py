@@ -182,6 +182,15 @@ async def stats(request: Request):
     }
 
 
+# ── Token 用量统计（v0.14.0）：全场景模型消耗计量 ──
+
+@router.get("/tokens/usage")
+async def tokens_usage(request: Request, days: int = 30):
+    """用量总览：总计 + 按场景 + 按天（近 N 天）+ 最近明细。"""
+    svc = _svc(request)
+    return svc.tokens.summary(days=max(1, min(days, 365)))
+
+
 # ── 后台任务死信（v0.6.0）：重试超限的 outbox 任务人工处置 ──
 
 @router.get("/jobs/dead")
@@ -838,7 +847,7 @@ async def test_llm_config(req: LLMConfigRequest, request: Request):
     model = req.model.strip() or saved.model
     if not base or not model:
         return {"ok": False, "message": "请先填写服务地址和模型名称"}
-    client = LLMClient(base, key, model)
+    client = LLMClient(base, key, model, record_usage=svc.tokens.record)
     ok, message = await client.test_connection()
     return {"ok": ok, "message": message}
 
@@ -899,7 +908,8 @@ async def test_embedding_config(req: EmbeddingConfigRequest, request: Request):
     if not base or not model:
         return {"ok": False, "message": "请先填写 Embedding 模型名称"
                                        "（服务地址可留空以复用聊天模型端点）"}
-    client = EmbeddingClient(base, key, model)
+    client = EmbeddingClient(base, key, model,
+                             record_usage=svc.tokens.record)
     ok, message, dim = await client.test_connection()
     return {"ok": ok, "message": message, "dim": dim}
 
