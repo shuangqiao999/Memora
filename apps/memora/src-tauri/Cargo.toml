@@ -12,6 +12,8 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 # v0.11.0：托盘气泡通知（主动关心新消息提醒；Rust 侧直接调用，无需 ACL）
 tauri-plugin-notification = "2"
+# v0.17.0：全局快捷键耳语（Ctrl+Alt+M 唤起速记小窗；Rust 侧注册，无需 ACL）
+tauri-plugin-global-shortcut = "2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -271,6 +271,7 @@ DEFAULT_SETTINGS: dict = {
     "auto_backup_interval_hours": 24,  # 定时备份间隔（小时）
     "auto_backup_keep": 7,         # 本机备份保留份数（超出自动清理最旧）
     "pet_enabled": False,          # 桌面宠物（v0.17.0：桌面壳悬浮小动物窗口，默认关；仅桌面版生效）
+    "whisper_enabled": True,       # 全局快捷键耳语（v0.17.0：Ctrl+Alt+M 速记小窗，默认开；仅桌面版生效）
 }
 
 

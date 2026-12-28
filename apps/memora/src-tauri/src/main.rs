@@ -636,6 +636,138 @@ fn spawn_pet_window(handle: &tauri::AppHandle) {
     }
 }
 
+// ── v0.17.0：全局快捷键耳语 ─────────────────────────────────
+// Ctrl+Alt+M（CommandOrControl 跨平台写法）唤起/隐藏速记小窗。
+// 窗口由后端承载（GET /whisper 注入 token，与 API 同源）：页面
+// 复用聊天流把消息发给最近活跃的桌面会话；发送成功后 POST
+// /whisper/done 打点，轮询线程读到 sent_at > 0 即隐藏窗口。
+// 快捷键注册/注销跟随设置 whisper_enabled（轮询线程处理）。
+// 仅 release 生效（同其他壳级轮询；窗口操作与快捷键均在 Rust 侧，
+// 页面无需 Tauri IPC）。
+
+const WHISPER_SHORTCUT: &str = "CommandOrControl+Alt+M";
+
+/// 耳语窗口切换（快捷键回调）：已存在 → 显隐互换；不存在 → 后端
+/// 就绪时创建（加载后端承载的 /whisper 页），未就绪弹托盘提示稍后重试。
+/// 关闭按钮（×）由全局 CloseRequested 拦截转为隐藏，窗口不退出。
+#[cfg(not(debug_assertions))]
+fn toggle_whisper_window(handle: &tauri::AppHandle) {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+    if let Some(w) = handle.get_webview_window("whisper") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+        } else {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+        return;
+    }
+    if probe_backend_health().map(|h| h.app == "Memora").unwrap_or(false) {
+        let Ok(url) = format!("http://{}/whisper", BACKEND_ADDR)
+            .parse::<tauri::Url>() else { return };
+        match WebviewWindowBuilder::new(
+            handle, "whisper", WebviewUrl::External(url),
+        )
+        .title("Memora 耳语")
+        .inner_size(460.0, 380.0)
+        .center()
+        .resizable(false)
+        .build()
+        {
+            Ok(_) => launcher_log("耳语: 窗口已创建（再按快捷键或点 × 隐藏）"),
+            Err(e) => launcher_log(&format!("耳语: 窗口创建失败: {}", e)),
+        }
+    } else {
+        launcher_log("耳语: 后端未就绪，本次不创建耳语窗口");
+        use tauri_plugin_notification::NotificationExt;
+        let _ = handle
+            .notification()
+            .builder()
+            .title("Memora · 记忆伴侣")
+            .body("后端正在启动，请稍候几秒再按耳语快捷键")
+            .show();
+    }
+}
+
+/// 快捷键事件回调：只响应按下（Released 忽略）。
+#[cfg(not(debug_assertions))]
+fn whisper_handler(
+    app: &tauri::AppHandle,
+    _shortcut: &tauri_plugin_global_shortcut::Shortcut,
+    event: tauri_plugin_global_shortcut::ShortcutEvent,
+) {
+    use tauri_plugin_global_shortcut::ShortcutState;
+    if event.state() == ShortcutState::Pressed {
+        toggle_whisper_window(app);
+    }
+}
+
+/// 从 JSON body 提取数值字段（最小实现，同 extract_json_str 手法；
+/// 仅耳语 watcher 使用——sent_at 为浮点时间戳）。
+#[cfg(not(debug_assertions))]
+fn extract_json_f64(body: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{}\":", key);
+    let idx = body.find(&pat)?;
+    let rest = body[idx + pat.len()..].trim_start();
+    let end = rest.find(|c: char| {
+        !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+    }).unwrap_or(rest.len());
+    rest[..end].parse::<f64>().ok()
+}
+
+/// 耳语状态轮询：每 1 秒读 /whisper/state（鉴权豁免、sent_at 读后即清）。
+/// - enabled 变化 → 注册/注销快捷键（注销时顺带隐藏已开窗口）；
+/// - sent_at > 0 → 耳语刚发送成功 → 隐藏窗口。
+/// 注意：unregister 会连同回调一起移除条目，重新开启必须再走
+/// on_shortcut 重绑回调（不能只 register）。
+#[cfg(not(debug_assertions))]
+fn spawn_whisper_watcher(handle: tauri::AppHandle) {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+    std::thread::spawn(move || {
+        // 与后端 DEFAULT_SETTINGS 一致：默认开启
+        let mut enabled = true;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let Some(body) = http_get_body("/api/v1/whisper/state") else {
+                continue;
+            };
+            let cur = !body.contains("\"enabled\":false")
+                && !body.contains("\"enabled\": false");
+            if cur != enabled {
+                enabled = cur;
+                let gs = handle.global_shortcut();
+                let r = if cur {
+                    gs.on_shortcut(WHISPER_SHORTCUT, whisper_handler)
+                } else {
+                    if let Some(w) = handle.get_webview_window("whisper") {
+                        let _ = w.hide();
+                    }
+                    gs.unregister(WHISPER_SHORTCUT)
+                };
+                match r {
+                    Ok(()) => launcher_log(if cur {
+                        "耳语: 快捷键已注册（Ctrl+Alt+M）"
+                    } else {
+                        "耳语: 快捷键已注销（设置已关闭）"
+                    }),
+                    Err(e) => launcher_log(&format!(
+                        "耳语: 快捷键切换失败: {}（可能被其他程序占用）", e)),
+                }
+            }
+            if let Some(sent) = extract_json_f64(&body, "sent_at") {
+                if sent > 0.0 {
+                    if let Some(w) = handle.get_webview_window("whisper") {
+                        let _ = w.hide();
+                        launcher_log("耳语: 发送完成，窗口已隐藏");
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// 重启后端：清理挂起/退出的子进程 → 复用 launch_backend 的启动逻辑
 /// （路径解析、Job Object 绑定、BACKEND_CHILD 更新）→ 等健康恢复 → 导航。
 #[cfg(not(debug_assertions))]
@@ -809,6 +941,9 @@ fn main() {
         }))
         // v0.11.0：托盘气泡通知（主动关心新消息；Rust 侧直接调用）
         .plugin(tauri_plugin_notification::init())
+        // v0.17.0：全局快捷键耳语（Rust 侧注册回调，无前端 ACL 需求；
+        // 不带预置快捷键——注册时机与开关跟随 whisper_enabled 设置）
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // 点击关闭 → 最小化到托盘（托盘菜单可退出）
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -835,6 +970,19 @@ fn main() {
             // /pet.html 看动画）
             #[cfg(not(debug_assertions))]
             spawn_pet_watcher(app.handle().clone());
+            // v0.17.0：全局快捷键耳语——初始注册 Ctrl+Alt+M + 状态
+            // 轮询（仅 release；开关联动在轮询线程内处理）
+            #[cfg(not(debug_assertions))]
+            {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                if let Err(e) = app.global_shortcut()
+                    .on_shortcut(WHISPER_SHORTCUT, whisper_handler)
+                {
+                    launcher_log(&format!(
+                        "耳语: 快捷键注册失败（可能被其他程序占用）: {}", e));
+                }
+                spawn_whisper_watcher(app.handle().clone());
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

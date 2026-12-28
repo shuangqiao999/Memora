@@ -59,6 +59,10 @@ export const api = {
   // 会话
   listSessions: () =>
     req<{ sessions: SessionItem[] }>("/sessions").then((r) => r.sessions),
+  // v0.17.0：耳语发送完成打点（通知桌面壳隐藏耳语小窗；需 token，
+  // 由 req 自动携带）
+  whisperDone: () =>
+    req<{ ok: boolean }>("/whisper/done", { method: "POST" }),
   createSession: (title = "") =>
     req<{ session: SessionItem }>("/sessions", {
       method: "POST",

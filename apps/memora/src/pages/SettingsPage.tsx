@@ -87,6 +87,8 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
   const [ttsTesting, setTtsTesting] = useState(false);
   // v0.17.0：桌面宠物（默认关；开启后桌面壳显示悬浮小动物窗口）
   const [petEnabled, setPetEnabled] = useState(false);
+  // v0.17.0：全局快捷键耳语（默认开；Ctrl+Alt+M 唤起速记小窗）
+  const [whisperEnabled, setWhisperEnabled] = useState(true);
 
   // v0.15.0：重要日子加载——全量列表 + 未来一年临近度（下次发生日/距今天数
   // 由后端计算，前端不重复实现闰年回退等规则）；失败静默不阻塞其他设置
@@ -191,6 +193,8 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
         setBalanceEnabled(s.balance_reminder_enabled !== false);
         setTtsVoice(s.tts_voice || "");
         setPetEnabled(!!s.pet_enabled);
+        // 默认开启：旧库未播种该键时 undefined 也按开启处理
+        setWhisperEnabled(s.whisper_enabled !== false);
       } catch {
         /* ignore */
       }
@@ -1278,6 +1282,36 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
                 暖心话；安静久了它会打瞌睡。纯前端动画与固定文案，
                 <strong className="text-slate-400">零模型消耗、不联网、不读取任何聊天数据</strong>。
                 关闭开关或退出 Memora 即消失；QQ 与命令行模式不受影响。
+              </div>
+            </div>
+
+            {/* 全局快捷键耳语（v0.17.0）：Ctrl+Alt+M 速记小窗 */}
+            <div className="space-y-2 border-t border-slate-800 pt-3">
+              <label className="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="accent-amber-500"
+                  checked={whisperEnabled}
+                  onChange={(e) => {
+                    setWhisperEnabled(e.target.checked);
+                    patchProactive(
+                      { whisper_enabled: e.target.checked },
+                      e.target.checked
+                        ? "已开启全局快捷键耳语（Ctrl+Alt+M）"
+                        : "已关闭全局快捷键耳语",
+                    );
+                  }}
+                />
+                ⚡ 全局快捷键耳语
+                <Badge color="slate">仅桌面版</Badge>
+              </label>
+              <div className="text-[11px] text-slate-500 leading-relaxed pl-6">
+                在任何界面按 <strong className="text-slate-300">Ctrl+Alt+M</strong> 弹出一个
+                速记小窗：写一句话回车，消息直接发给最近聊天的桌面会话，
+                小忆的回复就在小窗里流式显示；再按一次快捷键或点 × 隐藏。
+                走正常聊天管道（记忆、安检、留存策略全部生效，消耗与
+                聊天页相同的 token）。快捷键被其他程序占用时可在上方
+                开关关闭后重试；QQ 与命令行模式不受影响。
               </div>
             </div>
           </div>

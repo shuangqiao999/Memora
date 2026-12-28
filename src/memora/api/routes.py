@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ _SETTINGS_KEYS = {
     "auto_backup_interval_hours": int,  # 定时备份间隔（小时）
     "auto_backup_keep": int,          # 本机备份保留份数
     "pet_enabled": bool,              # 桌面宠物开关（v0.17.0：仅桌面版生效）
+    "whisper_enabled": bool,          # 全局快捷键耳语开关（v0.17.0：仅桌面版生效）
 }
 
 
@@ -1422,6 +1424,35 @@ async def pet_state(request: Request):
     """
     svc = _svc(request)
     return {"enabled": bool(svc.settings.get("pet_enabled", False))}
+
+
+@router.get("/whisper/state")
+async def whisper_state(request: Request):
+    """耳语状态（v0.17.0）：开关 + 发送完成通知时间戳。
+
+    桌面壳（Rust）轮询此端点：enabled 决定全局快捷键的注册/注销；
+    sent_at > 0 表示耳语小窗刚发送成功 → 隐藏窗口。**读后即清**
+    （单一消费者 = Rust 壳）。鉴权豁免（只含开关与时间戳，无用户
+    数据，同 /proactive/last 的处理）。
+    """
+    svc = _svc(request)
+    sent = float(getattr(request.app.state, "whisper_sent_at", 0.0) or 0.0)
+    request.app.state.whisper_sent_at = 0.0
+    return {
+        "enabled": bool(svc.settings.get("whisper_enabled", True)),
+        "sent_at": sent,
+    }
+
+
+@router.post("/whisper/done")
+async def whisper_done(request: Request):
+    """耳语页发送成功后调用（v0.17.0，需鉴权）：通知桌面壳隐藏窗口。
+
+    耳语小窗由后端承载（携带 token），发送完成即打点；Rust 壳下一
+    轮轮询读到非零 sent_at 后隐藏窗口并读清。
+    """
+    request.app.state.whisper_sent_at = time.time()
+    return {"ok": True}
 
 
 @router.post("/asr")

@@ -58,6 +58,9 @@ class _AuthMiddleware:
                     # 桌面宠物开关只读端点（v0.17.0）：桌面壳 Rust 侧
                     # 轮询决定宠物窗口创建/销毁，只含一个布尔、无用户数据
                     and not path.startswith("/api/v1/pet/state")
+                    # 耳语状态只读端点（v0.17.0）：桌面壳 Rust 侧轮询
+                    # 快捷键开关与发送完成通知，只含开关/时间戳、无用户数据
+                    and not path.startswith("/api/v1/whisper/state")
                     and _auth_required()):
                 headers = {k.lower(): v
                            for k, v in (scope.get("headers") or [])}
@@ -134,6 +137,9 @@ def create_app(services: Services | None = None) -> FastAPI:
     )
     app.state.services = svc
     app.state.qq_runner = None  # lifespan 中替换为真实 QQBotRunner
+    # v0.17.0：耳语「发送完成」通知时间戳（0 = 无）；耳语页 POST
+    # /whisper/done 打点，Rust 壳轮询 /whisper/state 读后即清
+    app.state.whisper_sent_at = 0.0
     app.include_router(routes.router)
 
     # 静态前端（apps/memora 构建后自动挂载，实现单端口部署）
@@ -163,6 +169,24 @@ def create_app(services: Services | None = None) -> FastAPI:
         @app.get("/")
         async def index() -> HTMLResponse:
             return HTMLResponse(index_html)
+
+        # v0.17.0：耳语小窗页面（全局快捷键唤起的速记窗口）。与 "/"
+        # 同一 token 注入机制——耳语窗由后端承载（与 API 同源 + 携带
+        # token），页面复用聊天流。旧前端产物无 whisper.html 时不
+        # 注册该路由（Rust 壳打开会见到 404，升级重装即恢复）。
+        whisper_html_path = dist / "whisper.html"
+        if whisper_html_path.exists():
+            whisper_html = whisper_html_path.read_bytes().decode("utf-8")
+            head_m = re.search(r"<head[^>]*>", whisper_html)
+            if head_m:
+                whisper_html = (whisper_html[:head_m.end()] + inject
+                                + whisper_html[head_m.end():])
+            else:
+                whisper_html = inject + whisper_html
+
+            @app.get("/whisper")
+            async def whisper() -> HTMLResponse:
+                return HTMLResponse(whisper_html)
 
         app.mount("/", StaticFiles(directory=str(dist), html=True),
                   name="static")
