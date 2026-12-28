@@ -55,6 +55,9 @@ class _AuthMiddleware:
                     # 主动关心时间戳只读端点（v0.11.0）：桌面壳 Rust 侧
                     # 轮询弹托盘通知用，只含一个时间戳、无任何用户数据
                     and not path.startswith("/api/v1/proactive/last")
+                    # 桌面宠物开关只读端点（v0.17.0）：桌面壳 Rust 侧
+                    # 轮询决定宠物窗口创建/销毁，只含一个布尔、无用户数据
+                    and not path.startswith("/api/v1/pet/state")
                     and _auth_required()):
                 headers = {k.lower(): v
                            for k, v in (scope.get("headers") or [])}

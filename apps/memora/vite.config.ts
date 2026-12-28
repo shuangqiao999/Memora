@@ -1,5 +1,6 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { resolve } from "node:path";
 
 export default defineConfig({
   plugins: [react()],
@@ -12,6 +13,16 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
+    // v0.17.0：多页构建——index.html 为主应用；pet.html 为桌面宠物
+    // 独立窗口入口（Tauri 壳以 WebviewUrl::App("pet.html") 加载，
+    // dev 模式自动解析为 devUrl/pet.html）。宠物页只打包自身依赖
+    // （react + @tauri-apps/api），不触及主应用 chunk。
+    rollupOptions: {
+      input: {
+        index: resolve(import.meta.dirname, "index.html"),
+        pet: resolve(import.meta.dirname, "pet.html"),
+      },
+    },
     // 代码分割说明（v0.8.0）：GraphPage 经 React.lazy 动态导入后，
     // three.js / react-force-graph-3d（约 1.7MB）只可达自该动态入口，
     // 打包器自动将其划入懒加载 chunk，无需 manualChunks/codeSplitting

@@ -85,6 +85,8 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
   const [ttsSupported, setTtsSupported] = useState(false);
   const [ttsVoice, setTtsVoice] = useState("");
   const [ttsTesting, setTtsTesting] = useState(false);
+  // v0.17.0：桌面宠物（默认关；开启后桌面壳显示悬浮小动物窗口）
+  const [petEnabled, setPetEnabled] = useState(false);
 
   // v0.15.0：重要日子加载——全量列表 + 未来一年临近度（下次发生日/距今天数
   // 由后端计算，前端不重复实现闰年回退等规则）；失败静默不阻塞其他设置
@@ -188,6 +190,7 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
         // 默认开启：旧库未播种该键时 undefined 也按开启处理
         setBalanceEnabled(s.balance_reminder_enabled !== false);
         setTtsVoice(s.tts_voice || "");
+        setPetEnabled(!!s.pet_enabled);
       } catch {
         /* ignore */
       }
@@ -1247,6 +1250,34 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
               <div className="text-[11px] text-slate-600 leading-relaxed">
                 朗读使用 Windows 系统自带语音（System.Speech），完全离线合成；
                 聊天中把鼠标移到 AI 回复上即可点 🔊 收听。
+              </div>
+            </div>
+
+            {/* 桌面宠物（v0.17.0）：桌面壳悬浮小动物窗口 */}
+            <div className="space-y-2 border-t border-slate-800 pt-3">
+              <label className="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="accent-amber-500"
+                  checked={petEnabled}
+                  onChange={(e) => {
+                    setPetEnabled(e.target.checked);
+                    patchProactive(
+                      { pet_enabled: e.target.checked },
+                      e.target.checked
+                        ? "桌面宠物已开启（几秒内出现在屏幕角落）"
+                        : "桌面宠物已关闭",
+                    );
+                  }}
+                />
+                🐣 桌面宠物
+                <Badge color="slate">仅桌面版</Badge>
+              </label>
+              <div className="text-[11px] text-slate-500 leading-relaxed pl-6">
+                开启后一只小鸡住在屏幕角落：可以拖着它到处走，点它会冒出一句
+                暖心话；安静久了它会打瞌睡。纯前端动画与固定文案，
+                <strong className="text-slate-400">零模型消耗、不联网、不读取任何聊天数据</strong>。
+                关闭开关或退出 Memora 即消失；QQ 与命令行模式不受影响。
               </div>
             </div>
           </div>

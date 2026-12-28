@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pet-window",
+  "description": "桌面宠物窗口（v0.17.0）：仅允许窗口拖动（startDragging）；宠物页不调用任何后端 API、无其他权限需求",
+  "windows": [
+    "pet"
+  ],
+  "permissions": [
+    "core:window:allow-start-dragging"
+  ]
+}

@@ -270,6 +270,7 @@ DEFAULT_SETTINGS: dict = {
     "auto_backup_enabled": False,  # 定时自动备份（v0.16.0：定期整体导出 JSON 到本机 backups 目录，默认关）
     "auto_backup_interval_hours": 24,  # 定时备份间隔（小时）
     "auto_backup_keep": 7,         # 本机备份保留份数（超出自动清理最旧）
+    "pet_enabled": False,          # 桌面宠物（v0.17.0：桌面壳悬浮小动物窗口，默认关；仅桌面版生效）
 }
 
 

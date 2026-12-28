@@ -553,6 +553,89 @@ fn spawn_proactive_notifier(handle: tauri::AppHandle) {
     });
 }
 
+/// v0.17.0：桌面宠物窗口轮询。
+///
+/// 每 5 秒轮询后端 /api/v1/pet/state（只含一个布尔开关、鉴权豁免）：
+/// 开启且窗口不存在 → 在主显示器右下角创建透明无边框置顶小动物窗口；
+/// 关闭且窗口存在 → 销毁。宠物页自身（pet.html）纯前端动画，拖动走
+/// Tauri startDragging（capabilities/pet.json 仅放行该权限）。
+/// 仅 release 生效（同主动关心通知：开发构建无后端承载页需求，
+/// 同理跳过；dev 可在浏览器直接打开 /pet.html 预览动画）。
+#[cfg(not(debug_assertions))]
+fn spawn_pet_watcher(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut shown = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let Some(body) = http_get_body("/api/v1/pet/state") else {
+                continue;
+            };
+            // FastAPI JSONRenderer 默认无空格分隔符；两种写法都认
+            let enabled = body.contains("\"enabled\":true")
+                || body.contains("\"enabled\": true");
+            if enabled == shown {
+                continue;
+            }
+            shown = enabled;
+            if enabled {
+                spawn_pet_window(&handle);
+                launcher_log("桌面宠物: 开关已开启，宠物窗口就绪");
+            } else if let Some(w) = handle.get_webview_window("pet") {
+                // destroy 而非 close：全局 CloseRequested 拦截会把
+                // 关闭改挂成隐藏，宠物需要彻底销毁
+                let _ = w.destroy();
+                launcher_log("桌面宠物: 开关已关闭，宠物窗口已销毁");
+            }
+        }
+    });
+}
+
+/// 创建宠物窗口：主显示器右下角（底部留 80px 避开任务栏）、
+/// 170×210、透明无边框置顶、不抢任务栏与焦点、禁止调整/最大化。
+#[cfg(not(debug_assertions))]
+fn spawn_pet_window(handle: &tauri::AppHandle) {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+    if handle.get_webview_window("pet").is_some() {
+        return;
+    }
+    // 主显示器逻辑尺寸 → 右下角定位（物理像素 ÷ 缩放因子；
+    // 190 = 窗宽 170 + 右留白 20，290 = 窗高 210 + 底部留白 80 避开任务栏）
+    let pos = handle.primary_monitor().ok().flatten().map(|m| {
+        let s = m.size();
+        let f = m.scale_factor().max(0.1);
+        (
+            (s.width as f64 / f - 190.0).max(0.0),
+            (s.height as f64 / f - 290.0).max(0.0),
+        )
+    });
+    let mut builder = WebviewWindowBuilder::new(
+        handle,
+        "pet",
+        WebviewUrl::App("pet.html".into()),
+    )
+    .title("Memora 宠物")
+    .inner_size(170.0, 210.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(false);
+    if let Some((x, y)) = pos {
+        builder = builder.position(x, y);
+    }
+    match builder.build() {
+        Ok(w) => {
+            // 禁最大化：WebView2 拖拽区双击会触发最大化，宠物窗
+            // 永远不该被拉满屏幕（resizable(false) 之外的双保险）
+            let _ = w.set_maximizable(false);
+        }
+        Err(e) => launcher_log(&format!("桌面宠物: 窗口创建失败: {}", e)),
+    }
+}
+
 /// 重启后端：清理挂起/退出的子进程 → 复用 launch_backend 的启动逻辑
 /// （路径解析、Job Object 绑定、BACKEND_CHILD 更新）→ 等健康恢复 → 导航。
 #[cfg(not(debug_assertions))]
@@ -748,6 +831,10 @@ fn main() {
             // v0.11.0：主动关心托盘通知轮询（仅 release）
             #[cfg(not(debug_assertions))]
             spawn_proactive_notifier(app.handle().clone());
+            // v0.17.0：桌面宠物窗口轮询（仅 release；dev 浏览器预览
+            // /pet.html 看动画）
+            #[cfg(not(debug_assertions))]
+            spawn_pet_watcher(app.handle().clone());
             Ok(())
         })
         .build(tauri::generate_context!())

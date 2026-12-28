@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Memora 宠物</title>
+    <style>
+      /* v0.17.0 桌面宠物：透明无边框小窗（Tauri 壳动态创建，label=pet）。
+         整窗可拖（Tauri startDragging，见 pet.tsx）；纯前端动画，
+         零模型消耗、不联网、不读取任何聊天数据。 */
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        user-select: none;
+        -webkit-user-select: none;
+        cursor: grab;
+      }
+      body:active {
+        cursor: grabbing;
+      }
+      #pet-root {
+        width: 100%;
+        height: 100%;
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: flex-end;
+        padding-bottom: 12px;
+        box-sizing: border-box;
+      }
+      .pet {
+        position: relative;
+        font-size: 62px;
+        line-height: 1.15;
+        filter: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.35));
+        animation: float 3s ease-in-out infinite;
+      }
+      .pet-happy {
+        animation: hop 0.5s ease-in-out 2;
+      }
+      .pet-sleepy {
+        animation: breathe 4s ease-in-out infinite;
+      }
+      .pet-shadow {
+        width: 54px;
+        height: 9px;
+        margin-top: 3px;
+        border-radius: 50%;
+        background: rgba(0, 0, 0, 0.28);
+        filter: blur(3px);
+      }
+      .zzz {
+        position: absolute;
+        top: -8px;
+        right: -20px;
+        font-size: 22px;
+        animation: zzz 2.4s ease-in-out infinite;
+      }
+      .bubble {
+        position: absolute;
+        top: 8px;
+        left: 50%;
+        transform: translateX(-50%);
+        max-width: 152px;
+        padding: 6px 10px;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.88);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        color: #f1f5f9;
+        font-size: 12px;
+        line-height: 1.5;
+        text-align: center;
+        animation: bubble-in 0.18s ease-out;
+      }
+      @keyframes float {
+        0%, 100% { transform: translateY(0); }
+        50% { transform: translateY(-4px); }
+      }
+      @keyframes hop {
+        0%, 100% { transform: translateY(0) scale(1); }
+        35% { transform: translateY(-13px) scale(1.06); }
+        70% { transform: translateY(0) scale(0.97); }
+      }
+      @keyframes breathe {
+        0%, 100% { transform: scale(1); }
+        50% { transform: scale(1.045); }
+      }
+      @keyframes zzz {
+        0% { opacity: 0; transform: translate(0, 0) scale(0.7); }
+        25% { opacity: 1; }
+        100% { opacity: 0; transform: translate(9px, -16px) scale(1.15); }
+      }
+      @keyframes bubble-in {
+        from { opacity: 0; transform: translateX(-50%) translateY(5px); }
+        to { opacity: 1; transform: translateX(-50%) translateY(0); }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="pet-root"></div>
+    <script type="module" src="/src/pet.tsx"></script>
+  </body>
+</html>

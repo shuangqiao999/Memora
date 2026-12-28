@@ -172,6 +172,8 @@ export interface PrivacySettings {
   auto_backup_enabled: boolean;
   auto_backup_interval_hours: number;
   auto_backup_keep: number;
+  // v0.17.0：桌面宠物（桌面壳悬浮小动物窗口；默认关，仅桌面版生效）
+  pet_enabled: boolean;
 }
 
 // 本机备份文件（v0.16.0 定时自动备份）

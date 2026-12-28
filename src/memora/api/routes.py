@@ -50,6 +50,7 @@ _SETTINGS_KEYS = {
     "auto_backup_enabled": bool,      # 定时自动备份开关（v0.16.0）
     "auto_backup_interval_hours": int,  # 定时备份间隔（小时）
     "auto_backup_keep": int,          # 本机备份保留份数
+    "pet_enabled": bool,              # 桌面宠物开关（v0.17.0：仅桌面版生效）
 }
 
 
@@ -1410,6 +1411,17 @@ async def proactive_last(request: Request):
     """
     svc = _svc(request)
     return {"last_at": str(svc.settings.get("proactive_last_at", "") or "")}
+
+
+@router.get("/pet/state")
+async def pet_state(request: Request):
+    """桌面宠物开关状态（v0.17.0）。
+
+    桌面壳（Rust）轮询此端点决定宠物窗口的创建/销毁；鉴权豁免
+    （只含一个布尔开关，无任何用户数据，同 /proactive/last 的处理）。
+    """
+    svc = _svc(request)
+    return {"enabled": bool(svc.settings.get("pet_enabled", False))}
 
 
 @router.post("/asr")
