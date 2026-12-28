@@ -142,3 +142,27 @@ async def test_suggestion_guard_rejects_removed_sections(svc):
     fields = [s["field"] for s in added]
     assert "relationship_state.stage" not in fields
     assert "stable_traits.humor_level" in fields
+
+
+async def test_suggestion_skips_locked_sections(svc):
+    """锁定节不生成提议：采纳会被锁定保护静默跳过，提示生效却无效果。"""
+
+    class _FakeLLM:
+        async def chat_json(self, messages, temperature=0.1, max_tokens=2048, scene="unknown"):
+            return {"suggestions": [
+                {"field": "stable_traits.humor_level", "value": 4,
+                 "reason": "已锁定的节", "impact": "low"},
+                {"field": "user_preferences.preferred_name", "value": "阿忆",
+                 "reason": "未锁定的节", "impact": "low"},
+            ]}
+
+    svc.persona_service.get_or_create()
+    svc.persona_service.set_locks(["stable_traits"])
+    svc.persona_service._llm = lambda: _FakeLLM()  # type: ignore[method-assign]
+    added = await svc.persona_service.suggest_updates(
+        [{"type": "fact", "content": "用户喜欢轻松的聊天氛围",
+          "confidence": 0.9}])
+    fields = [s["field"] for s in added]
+    assert "stable_traits.humor_level" not in fields
+    assert "user_preferences.preferred_name" in fields
+

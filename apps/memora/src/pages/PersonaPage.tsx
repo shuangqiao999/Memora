@@ -67,6 +67,10 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       });
       setLocks(p.locked_fields || []);
       setVersions(v);
+      // 同步 App 层 personaProfile：提议列表（采纳/忽略）由它驱动，
+      // 打开页面与每次操作后都与后端对齐——避免展示陈旧提议
+      // （已处理/属他人格的提议点击会 404「提议不存在」）
+      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     }
@@ -76,7 +80,7 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
     } catch {
       setIntimacy(null);
     }
-  }, [showToast]);
+  }, [showToast, onChange]);
 
   useEffect(() => {
     load();
@@ -225,6 +229,7 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       await api.rejectSuggestion(id);
       showToast("ok", "已忽略该提议");
       await load();
+      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     }

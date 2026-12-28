@@ -260,3 +260,51 @@ async def test_fetch_model_list_http_error(monkeypatch):
     monkeypatch.setattr(llm_client.httpx, "AsyncClient", FakeAsyncClient)
     with pytest.raises(llm_client.LLMError):
         await llm_client.fetch_model_list("https://example.com/v1")
+
+
+def test_persona_suggestion_approve_reject_flow(client):
+    """人格提议采纳/忽略全链路（v0.17.0 按钮失效修复的回归保障）。
+
+    采纳：提议值写入人格 + 提议从待确认移除；
+    忽略：不写入人格 + 提议移除；不存在的提议 → 404。
+    """
+    svc = client.app.state.services
+    ps = svc.persona_service
+    profile = ps.get_or_create()
+    pid = profile["user_id"]
+    sugs = [
+        {"id": "sugA1", "field": "user_preferences.preferred_name",
+         "value": "阿忆", "reason": "测试", "impact": "low",
+         "created_at": "2026-12-28T12:00:00", "status": "pending"},
+        {"id": "sugB2", "field": "stable_traits.tone",
+         "value": "温柔知性", "reason": "测试", "impact": "medium",
+         "created_at": "2026-12-28T12:00:01", "status": "pending"},
+    ]
+    ps._store.save_profile(profile["persona"], user_id=pid,
+                           locked_fields=profile.get("locked_fields"),
+                           pending=sugs)
+
+    r = client.get("/api/v1/persona")
+    assert r.status_code == 200
+    ids = [s["id"] for s in r.json()["pending"]]
+    assert "sugA1" in ids and "sugB2" in ids
+
+    # 采纳 sugA1：值生效、提议移除
+    r = client.post("/api/v1/persona/suggestions/sugA1/approve")
+    assert r.status_code == 200
+    assert r.json()["persona"]["user_preferences"]["preferred_name"] == "阿忆"
+    r = client.get("/api/v1/persona")
+    assert [s["id"] for s in r.json()["pending"]] == ["sugB2"]
+
+    # 忽略 sugB2：不生效、提议移除
+    r = client.post("/api/v1/persona/suggestions/sugB2/reject")
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    r = client.get("/api/v1/persona")
+    assert r.json()["pending"] == []
+    assert r.json()["persona"]["stable_traits"]["tone"] != "温柔知性"
+
+    # 不存在的提议 → 404（前端按钮第二次点击的路径）
+    assert client.post(
+        "/api/v1/persona/suggestions/nope999/approve").status_code == 404
+    assert client.post(
+        "/api/v1/persona/suggestions/nope999/reject").status_code == 404

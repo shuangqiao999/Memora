@@ -466,6 +466,9 @@ class PersonaService:
         existing_pending = profile.get("pending") or []
         existing_keys = {(s.get("field"), str(s.get("value")))
                          for s in existing_pending}
+        # 锁定节不提议：采纳时 update_by_user 会按锁定保护静默跳过，
+        # 提示「已采纳」却毫无效果，误导用户（v0.17.0 修复）
+        locked_sections = set(profile.get("locked_fields") or [])
         added = []
         for s in suggestions:
             if not isinstance(s, dict):
@@ -476,7 +479,10 @@ class PersonaService:
                 continue
             # 只接受已知人格节的提议（防止模型臆造已移除或不存在的节，
             # 如旧版的 relationship_state）
-            if field_path.split(".")[0] not in PERSONA_SECTIONS:
+            top = field_path.split(".")[0]
+            if top not in PERSONA_SECTIONS:
+                continue
+            if top in locked_sections:
                 continue
             if get_by_path(persona, field_path) == value:
                 continue  # 与当前值相同，无需提议
