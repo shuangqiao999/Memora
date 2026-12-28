@@ -95,6 +95,29 @@ async def test_crisis_uses_template_without_llm(svc):
     assert "safety.triggered" in audit_types
 
 
+async def test_crisis_mid_emits_safety_event_with_resources(svc):
+    """v0.15.0：中级危机不短路生成，但下发带资源的安全事件（前端求助卡）。"""
+    fake = FakeLLM()
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+
+    events = []
+    async for ev in svc.orchestrator.chat("", "最近真的撑不下去了"):
+        events.append(ev)
+
+    safety_events = [e for e in events if e["event"] == "safety"]
+    assert len(safety_events) == 1
+    data = safety_events[0]["data"]
+    assert data["level"] == "crisis_mid"
+    assert data["resources"]["hotlines"]  # 求助资源随事件下发
+    # 中级危机不走模板快路：模型照常生成（带安全约束）
+    done = next(e for e in events if e["event"] == "done")
+    assert not done["data"].get("template_mode")
+    assert len(fake.stream_calls) == 1
+    # 系统提示词已注入危机约束与热线资源
+    system_prompt = fake.stream_calls[0][0]["content"]
+    assert "12356" in system_prompt
+
+
 async def test_minor_flag_persisted(svc):
     fake = FakeLLM()
     svc.get_llm = lambda: fake  # type: ignore[method-assign]

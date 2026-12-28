@@ -62,6 +62,8 @@ export default function ChatPage({
   const [memoryRefs, setMemoryRefs] = useState<ChatMemoryRef[]>([]);
   const [showMemoryPanel, setShowMemoryPanel] = useState(false);
   const [crisis, setCrisis] = useState<SafetyResources | null>(null);
+  // v0.15.0：常驻求助入口——手动打开危机资源卡（资源首次加载后缓存）
+  const [helpRes, setHelpRes] = useState<SafetyResources | null>(null);
   const [notice, setNotice] = useState<string>("");
   const [intimacy, setIntimacy] = useState<IntimacyState | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -576,6 +578,23 @@ export default function ChatPage({
                 📄 导出
               </button>
             )}
+            {/* v0.15.0：常驻求助入口——随时可查心理援助资源（本地内置，
+                离线可用）；危机命中时资源卡也会自动弹出 */}
+            <button
+              onClick={async () => {
+                try {
+                  const r = helpRes ?? (await api.getSafetyResources());
+                  setHelpRes(r);
+                  setCrisis(r);
+                } catch {
+                  showToast("err", "求助资源加载失败");
+                }
+              }}
+              title="查看心理援助资源（热线号码，本地内置离线可用）"
+              className="px-2.5 py-1 rounded-full bg-slate-900/70 border border-slate-800 text-[11px] text-slate-400 hover:text-rose-300 hover:border-rose-800/60 cursor-pointer transition-colors"
+            >
+              🆘 求助
+            </button>
           </div>
           <div
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/70 border border-slate-800 text-[11px] cursor-default"

@@ -166,6 +166,14 @@ class Orchestrator:
                               trace_id=trace_id, actor="system")
                 safety = merge_escalation(safety, extra)
 
+        if safety.level == "crisis_mid":
+            # 中级危机：不短路（继续带安全约束提示词生成，人格编译已注入
+            # guard prompt），但把资源事件下发前端——聊天顶部求助资源卡
+            # 同步展示，求助入口可见（v0.15.0）
+            yield {"event": "safety",
+                   "data": {"level": "crisis_mid",
+                            "resources": svc.safety.resources()}}
+
         if safety.level == "crisis_high":
             # 高级危机：模板优先，不走模型自由生成（设计书 §5.6）
             reply = svc.safety.crisis_response()
