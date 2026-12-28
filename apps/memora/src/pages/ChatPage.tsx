@@ -109,6 +109,21 @@ export default function ChatPage({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recorderRef = useRef<MicRecorder | null>(null);
+  // v0.17.0：语音陪伴模式——听（本机识别）→ 自动发送 → 自动朗读
+  // （系统本地语音）→ 继续听。严格串行：朗读期间麦克风关闭，
+  // 杜绝「扬声器→麦克风」自对话回环。不落盘、不持久化：每次
+  // 进入聊天页手动开启，刷新即回到关闭态（不悄悄开麦）。
+  const [voiceMode, setVoiceMode] = useState(false);
+  const [voicePhase, setVoicePhase] = useState<
+    "listening" | "thinking" | "speaking">("listening");
+  const voiceOnRef = useRef(false);
+  // 聆听 Promise 的 resolve：stopAndTranscribe(autoSend=true) 完成时
+  // 交还识别文本（失败为空串），语音循环据此决定下一步
+  const voiceResolveRef = useRef<((t: string) => void) | null>(null);
+  const voiceEmptyStreak = useRef(0);
+  // 循环内读最新设置（音色等中途改动即时生效，避免陈旧闭包）
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
 
   const visionEnabled = settings?.vision_enabled !== false;
   const asrReady = asrStatus !== null && asrStatus.available && asrStatus.enabled;
@@ -141,46 +156,74 @@ export default function ChatPage({
     setBalanceDismissed(true);
   };
 
-  // 组件卸载兜底释放麦克风
-  useEffect(() => () => recorderRef.current?.dispose(), []);
+  // 组件卸载兜底释放麦克风（语音陪伴模式一并停循环）
+  useEffect(() => () => {
+    voiceOnRef.current = false;
+    recorderRef.current?.dispose();
+  }, []);
 
-  // 停止录音 → 上传本机识别 → 文本填入输入框（不自动发送，可编辑）。
+  // 停止录音 → 上传本机识别，返回识别文本（失败为空串）。
+  // autoSend=true（语音陪伴模式）：文本不填入输入框。
   // prewav：超时自动停止时 MicRecorder 已编码好的 WAV（此时 stop 已调过）。
-  const stopAndTranscribe = async (prewav?: Blob | null) => {
+  const transcribeOnce = async (
+    prewav?: Blob | null, autoSend = false,
+  ): Promise<string> => {
     const rec = recorderRef.current;
-    if (!rec) return;
+    if (!rec) return "";
     setRecording(false);
     setTranscribing(true);
     try {
       const wav = prewav !== undefined ? prewav : await rec.stop();
       if (!wav) {
-        showToast("err", "没有录到声音，请再试一次");
-        return;
+        if (!autoSend) showToast("err", "没有录到声音，请再试一次");
+        return "";
       }
       const r = await api.transcribeAudio(wav);
       if (r.ok && r.text) {
-        setInput((old) => (old.trim() ? `${old.trim()} ${r.text}` : r.text!));
-        textareaRef.current?.focus();
-      } else {
+        if (!autoSend) {
+          setInput((old) => (old.trim() ? `${old.trim()} ${r.text}` : r.text!));
+          textareaRef.current?.focus();
+        }
+        return r.text;
+      }
+      if (!autoSend) {
         showToast("err", r.message || "没有听清内容，请再说一次");
       }
+      return "";
     } catch (e) {
       const msg = (e as Error).message || "";
-      if (/Permission|NotAllowed|denied/i.test(msg)) {
-        showToast("err", "麦克风权限被拒绝，请在系统设置中允许 Memora 使用麦克风");
-      } else if (/device|No mic|NotFound/i.test(msg)) {
-        showToast("err", "未检测到麦克风设备");
-      } else {
-        showToast("err", `语音识别失败：${msg}`);
+      if (!autoSend) {
+        if (/Permission|NotAllowed|denied/i.test(msg)) {
+          showToast("err", "麦克风权限被拒绝，请在系统设置中允许 Memora 使用麦克风");
+        } else if (/device|No mic|NotFound/i.test(msg)) {
+          showToast("err", "未检测到麦克风设备");
+        } else {
+          showToast("err", `语音识别失败：${msg}`);
+        }
       }
+      return "";
     } finally {
       setTranscribing(false);
     }
   };
 
-  // 麦克风开关
+  const stopAndTranscribe = async (
+    prewav?: Blob | null, autoSend = false,
+  ): Promise<string> => {
+    const result = await transcribeOnce(prewav, autoSend);
+    if (autoSend) {
+      // 语音陪伴模式：结果交还 listenOnce 的 Promise（唤醒循环；
+      // 失败为空串，由循环决定继续听还是退出）
+      const resolve = voiceResolveRef.current;
+      voiceResolveRef.current = null;
+      resolve?.(result);
+    }
+    return result;
+  };
+
+  // 麦克风开关（与语音陪伴模式互斥：循环进行中不可手动开麦）
   const toggleMic = async () => {
-    if (transcribing) return;
+    if (transcribing || voiceOnRef.current) return;
     if (!recorderRef.current) recorderRef.current = new MicRecorder();
     const rec = recorderRef.current;
     if (rec.recording) {
@@ -226,6 +269,150 @@ export default function ChatPage({
       /* ignore */
     }
   }, []);
+
+  // ── v0.17.0：语音陪伴模式 ─────────────────────────────────
+  // 严格串行循环：听（本机识别）→ 自动发送 → 流式收集回复 →
+  // 自动朗读（同步端点，播完才 resolve）→ 继续听。朗读期间麦克风
+  // 关闭，杜绝「扬声器→麦克风」自对话回环。再点语音按钮在最近的
+  // 检查点退出（朗读中会先读完当前句）。不落盘、不持久化：刷新或
+  // 离开聊天页即回到关闭态（不悄悄开麦）。
+
+  /** 听一次：开始录音，「说完」（再点语音按钮或 300s 超时）后以
+   *  识别文本 resolve；启动失败（权限/设备）toast 后 reject。 */
+  const listenOnce = (): Promise<string> =>
+    new Promise((resolve, reject) => {
+      voiceResolveRef.current = resolve;
+      const rec = new MicRecorder();
+      recorderRef.current = rec;
+      rec.start((wav) => {
+        // 300s 超时自动停止：与手动停止走同一识别流程（音频不丢）
+        void stopAndTranscribe(wav, true);
+      }).catch((e) => {
+        voiceResolveRef.current = null;
+        recorderRef.current = null;
+        const msg = (e as Error).message || "";
+        if (/Permission|NotAllowed|denied/i.test(msg)) {
+          showToast("err", "麦克风权限被拒绝，请在系统设置中允许 Memora 使用麦克风");
+        } else if (/device|No mic|NotFound/i.test(msg)) {
+          showToast("err", "未检测到麦克风设备");
+        } else {
+          showToast("err", `无法开始录音：${msg}`);
+        }
+        reject(e);
+      });
+    });
+
+  const voiceLoop = async () => {
+    if (voiceOnRef.current) return;
+    voiceOnRef.current = true;
+    setVoiceMode(true);
+    // 循环串行推进：会话 id 本地跟踪（服务端新建会话时同步写回，
+    // 避免读到陈旧的 state 闭包）
+    let sid = sessionId;
+    try {
+      while (voiceOnRef.current) {
+        // ① 听
+        setVoicePhase("listening");
+        const text = await listenOnce();
+        if (!voiceOnRef.current) break;
+        const msg = text.trim();
+        if (!msg) {
+          // 没听到（误触/环境噪音）：再多听几次，连续空转就退出，
+          // 防麦克风一直开着
+          voiceEmptyStreak.current += 1;
+          if (voiceEmptyStreak.current >= 3) {
+            showToast("err", "连续几次都没有听到声音，先退出语音陪伴模式了");
+            break;
+          }
+          continue;
+        }
+        voiceEmptyStreak.current = 0;
+        // ② 自动发送 + 流式收集回复（聊天窗口同步显示）
+        setVoicePhase("thinking");
+        let reply = "";
+        let failed = "";
+        let done = false;
+        try {
+          await streamChat(
+            { session_id: sid, message: msg },
+            {
+              onMeta: (e) => {
+                if (e.new_session || !sid) {
+                  sid = e.session_id;
+                  setSessionId(sid);
+                }
+              },
+              onDelta: (t) => { reply += t; setDraft((d) => d + t); },
+              onSafety: (e) => { if (e.resources) setCrisis(e.resources); },
+              onNotice: (e) => setNotice(e.message),
+              onDone: (e) => { done = true; if (e.session_id) sid = e.session_id; },
+              onError: (e) => { failed = e.message; },
+            },
+          );
+        } catch (e) {
+          failed = (e as Error).message;
+        }
+        setDraft("");
+        if (!voiceOnRef.current) break;
+        if (failed || !done || !reply.trim()) {
+          showToast("err", failed || "发送失败，已退出语音陪伴模式");
+          break;
+        }
+        // 同步消息列表与统计（与正常发送的 done 后处理一致）
+        try {
+          const data = await api.getSession(sid);
+          setMessages(
+            data.messages.map((m: MessageItem) => ({
+              key: String(m.id),
+              role: m.role,
+              content: m.content,
+              created_at: m.created_at,
+              message_id: m.message_id,
+            })),
+          );
+        } catch {
+          /* 保留本地视图（刷新会话即可见） */
+        }
+        refreshSessions();
+        onMemoryChange();
+        refreshIntimacy();
+        setTimeout(refreshIntimacy, 2500);
+        // ③ 朗读：同步端点，播完才 resolve → 再继续听。朗读失败
+        // （无语音包等）不打断对话，跳过朗读继续听。
+        setVoicePhase("speaking");
+        try {
+          await api.speakTTS(reply, settingsRef.current?.tts_voice || "");
+        } catch {
+          /* 朗读失败不打断对话 */
+        }
+      }
+    } catch {
+      /* listenOnce 启动失败：提示已在源头给出，退出即可 */
+    } finally {
+      voiceOnRef.current = false;
+      voiceResolveRef.current = null;
+      setVoiceMode(false);
+      setVoicePhase("listening");
+      recorderRef.current?.dispose();
+      recorderRef.current = null;
+      setDraft("");
+    }
+  };
+
+  // 语音按钮：开启/停止循环。停止时若正在聆听先停录音（识别回调
+  // 唤醒循环、循环在检查点退出）；朗读中则等当前句读完（同步朗读
+  // 无法打断）。
+  const toggleVoiceMode = () => {
+    if (voiceOnRef.current) {
+      voiceOnRef.current = false;
+      const rec = recorderRef.current;
+      if (rec?.recording) void stopAndTranscribe(undefined, true);
+      return;
+    }
+    if (!asrReady) return;
+    voiceEmptyStreak.current = 0;
+    void voiceLoop();
+  };
 
   useEffect(() => {
     refreshSessions();
@@ -875,6 +1062,20 @@ export default function ChatPage({
 
         {/* 输入区 */}
         <div className="border-t border-slate-800 p-3">
+          {/* v0.17.0：语音陪伴模式状态条（严格串行：听→发送→朗读→再听） */}
+          {voiceMode && (
+            <div className="flex items-center gap-2 mb-2 px-3 py-1.5 rounded-lg bg-amber-950/40 border border-amber-900/50 text-xs text-amber-300">
+              {voicePhase === "listening" && (
+                <span className="animate-pulse">
+                  🎙️ 在听…说完再点一下语音按钮发送（300 秒后自动结束）
+                </span>
+              )}
+              {voicePhase === "thinking" && <span>🤔 {aiName} 在想…</span>}
+              {voicePhase === "speaking" && (
+                <span>🔊 {aiName} 在说…说完自动继续听</span>
+              )}
+            </div>
+          )}
           {/* v0.10.0：图片附件预览（原图仅本地预览，发送即转为文字描述） */}
           {imagePreview && (
             <div className="flex items-center gap-2 mb-2 px-1">
@@ -916,7 +1117,7 @@ export default function ChatPage({
             </button>
             <button
               onClick={toggleMic}
-              disabled={streaming || transcribing || !asrReady}
+              disabled={streaming || transcribing || !asrReady || voiceMode}
               title={
                 transcribing
                   ? "正在识别…"
@@ -935,6 +1136,27 @@ export default function ChatPage({
               }`}
             >
               {transcribing ? "⏳" : recording ? "⏹" : "🎤"}
+            </button>
+            {/* v0.17.0：语音陪伴模式开关（🗣️；聆听中呼吸灯） */}
+            <button
+              onClick={toggleVoiceMode}
+              disabled={!voiceMode && (!asrReady || streaming || transcribing)}
+              title={
+                voiceMode
+                  ? "退出语音陪伴模式"
+                  : asrStatus === null
+                    ? "检测语音组件中…"
+                    : asrStatus.available
+                      ? "语音陪伴模式：说完自动发送、回复自动朗读、读完继续听（识别与朗读均在本机；朗读期间麦克风关闭）"
+                      : "语音组件不可用：请确认已安装语音识别模型"
+              }
+              className={`h-[38px] px-3 rounded-lg border cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                voiceMode
+                  ? "border-amber-600 bg-amber-950/50 text-amber-300 animate-pulse"
+                  : "border-slate-800 bg-slate-900 text-slate-400 hover:text-amber-300 hover:border-amber-800/60"
+              }`}
+            >
+              🗣️
             </button>
             <textarea
               ref={textareaRef}
