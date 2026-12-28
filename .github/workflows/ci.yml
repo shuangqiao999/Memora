@@ -80,6 +80,17 @@ jobs:
           npm ci
           npm run build
 
+      # v0.17.2：build.rs（tauri_build）校验 tauri.conf.json 声明的
+      # resources 路径存在；真实后端由 PyInstaller 在发版机生成、该目录
+      # 被 gitignore，CI 检出后不存在 → build.rs 报「resource path
+      # doesn't exist」。占位目录即可通过校验（已实测：仅含占位文件时
+      # cargo check 通过）。
+      - name: 后端资源占位目录（build.rs 校验需要）
+        shell: bash
+        run: |
+          mkdir -p apps/memora/src-tauri/resources/memora-backend
+          echo placeholder > apps/memora/src-tauri/resources/memora-backend/.placeholder
+
       - name: cargo check（release）
         working-directory: apps/memora/src-tauri
         shell: bash
