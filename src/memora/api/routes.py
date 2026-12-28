@@ -904,7 +904,7 @@ async def test_embedding_config(req: EmbeddingConfigRequest, request: Request):
     return {"ok": ok, "message": message, "dim": dim}
 
 
-# ── QQ 机器人（QQ 开放平台官方机器人，qq-botpy）──
+# ── QQ 机器人（QQ 开放平台机器人，qq-botpy-sdk）──
 
 @router.get("/config/qq")
 async def get_qq_config(request: Request):

@@ -5,6 +5,39 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.13.0] - 2026-12-28
+
+### 变更
+- **QQ SDK 迁移至社区维护 fork（qq-botpy-sdk 3.0.0）**：官方 qq-botpy
+  已停更两年以上（最后提交 2024-08），v0.12.1 的 `Client.api` 修复只是
+  对停更库的补救。现迁移至活跃维护的社区 fork `qq-botpy-sdk`（pin
+  3.0.0 防 API 漂移）；import 名仍为 `botpy`，接口面（Intents / 回调 /
+  reply / post_*_message）完全兼容，用户侧行为无变化。
+- **C2C 召回通道改用 SDK 原生参数**：fork 的 `post_c2c_message` 原生
+  支持 `is_wakeup`，删除 v0.12.1 手写的裸 Route + BotHttp 透传载荷，
+  代码更简且跟随 fork 的限流/错误处理演进。
+- **附件读取优先统一入站模型**：fork 传统回调的附件兼容视图
+  （_Attachments）仍丢弃语音字段（asr_refer_text / voice_wav_url），
+  现优先从 `message._inbound.attachments`（InboundAttachment，原生含
+  全字段）读取，回退 message.attachments + 语音补丁兜底；Optional 字段
+  为 None 时归一为空串/0（不再产生字符串 "None"）。
+- **事件循环显式绑定（fork API 差异修复）**：fork 的 `client.loop` 是
+  property，未绑定且无运行中循环时抛 RuntimeError（官方 1.2.1 为构造
+  时设置的属性），推送/停止线程按旧方式取 loop 会崩溃。现 `_run_client`
+  在暴露 client 前显式绑定 bot 线程事件循环——`run()` 走
+  `run_until_complete` 分支，与官方行为完全一致。
+- **依赖链与打包同步**：qq-botpy（aiohttp 系）→ qq-botpy-sdk（httpx +
+  httpx-ws + wsproto）；PyInstaller hiddenimports 按 fork 的 importlib
+  懒导出结构重新梳理。
+- **不再向工作目录落盘 botpy.log**：官方 1.2.1 即使传 `ext_handlers=False`
+  也会在 CWD 落盘日志文件（此前注释想规避的杂散文件问题）；fork 的日志
+  配置仅由显式参数触发，Memora 的参数组合下不会初始化，不再落盘。
+
+### 说明
+- 重点回归项：QQ 语音消息（平台转写/本地识别）与主动推送（C2C 召回
+  通道/群聊普通通道）；新增 4 个 fork 适配测试（_inbound 附件优先/回退/
+  None 安全、事件循环绑定），全量测试通过。
+
 ## [0.12.1] - 2026-12-28
 
 ### 修复

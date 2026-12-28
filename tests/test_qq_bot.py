@@ -242,6 +242,60 @@ def test_runner_restart_replaces_instance(tmp_path, monkeypatch):
         s.close()
 
 
+def test_run_client_binds_event_loop(tmp_path, monkeypatch):
+    """v0.13 fork 适配：client.loop 是 property（未绑定且无运行中循环时抛
+    RuntimeError）——_run_client 须在暴露 client 前显式绑定线程事件循环，
+    否则 push/stop 线程取 loop 即崩；run() 应在已绑定循环上走
+    run_until_complete 分支（与官方 1.2.1 行为一致）。"""
+    s = _svc(tmp_path)
+    try:
+        qq_bot.save_qq_settings(tmp_path, qq_bot.QQBotSettings(
+            app_id="1020300", app_secret="secret", enabled=True))
+        recorded: dict = {}
+
+        class _BindCheckClient:
+            """仿 fork Client：loop 初始未绑定；run() 在绑定循环上执行。"""
+
+            def __init__(self):
+                self.loop = None  # fork 未绑定态（属性读取会抛 RuntimeError）
+                self._closed = False
+                self.ready = threading.Event()
+
+            def is_closed(self):
+                return self._closed
+
+            async def close(self):
+                self._closed = True
+
+            def run(self, app_id, secret):
+                recorded["loop_at_run"] = self.loop
+                recorded["thread_loop"] = asyncio.get_event_loop()
+                self.ready.set()
+
+                async def main():
+                    while not self._closed:
+                        await asyncio.sleep(0.02)
+
+                self.loop.run_until_complete(main())
+                self.loop.close()
+
+        client = _BindCheckClient()
+        monkeypatch.setattr(qq_bot, "_make_client", lambda runner: client)
+        r = qq_bot.QQBotRunner(s)
+        assert r.start() is True
+        assert client.ready.wait(5)
+        # run() 进入时 loop 必须已绑定（非 None），且就是 bot 线程的循环
+        assert recorded["loop_at_run"] is not None
+        assert recorded["loop_at_run"] is recorded["thread_loop"]
+        # 主线程读取 client.loop 不抛 RuntimeError
+        assert r._client.loop is recorded["loop_at_run"]
+        r.stop(timeout=5)
+        assert not r.running
+        assert client._closed
+    finally:
+        s.close()
+
+
 # ── 消息处理与回复聚合 ──
 
 class _FakeGroupMessage:
@@ -943,6 +997,84 @@ def test_extract_attachments_reads_patched_fields(monkeypatch):
     assert atts[0]["voice_wav_url"] == "https://cdn.qq.com/w.wav"  # 补 https
 
 
+def test_extract_attachments_prefers_inbound():
+    """v0.13 fork：附件兼容视图缺语音字段 → 提取优先读 _inbound.attachments
+    （InboundAttachment 原生含全字段）。"""
+
+    class _InboundAtt:
+        content_type = "voice"
+        url = "https://cdn.qq.com/v"
+        size = 1024
+        filename = "v.silk"
+        asr_refer_text = "平台转写"
+        voice_wav_url = "//cdn.qq.com/w.wav"
+
+    class _Inbound:
+        attachments = [_InboundAtt()]
+
+    class _CompatAtt:
+        # fork 兼容视图（_Attachments）：无语音字段
+        content_type = "voice"
+        url = "https://cdn.qq.com/v"
+        size = 1024
+        filename = "v.silk"
+
+    class _Msg:
+        _inbound = _Inbound()
+        attachments = [_CompatAtt()]  # 回退源（不完整）
+
+    atts = qq_bot.extract_attachments(_Msg())
+    # 优先读 _inbound：语音字段完整，而非取自不完整的兼容视图
+    assert atts[0]["asr_refer_text"] == "平台转写"
+    assert atts[0]["voice_wav_url"] == "https://cdn.qq.com/w.wav"
+
+
+def test_extract_attachments_inbound_none_falls_back():
+    """_inbound 为 None（fork raw payload 路径）→ 回退 message.attachments
+    （兼容视图 + 语音补丁兜底）。"""
+
+    class _Att:
+        content_type = "voice"
+        url = "https://x"
+        size = 1
+        filename = "v"
+        asr_refer_text = "原始转写"
+        voice_wav_url = ""
+
+    class _Msg:
+        _inbound = None
+        attachments = [_Att()]
+
+    atts = qq_bot.extract_attachments(_Msg())
+    assert atts[0]["asr_refer_text"] == "原始转写"
+
+
+def test_extract_attachments_inbound_none_fields_safe():
+    """fork InboundAttachment 的 Optional 字段为 None → 归一为空串/0，
+    绝不产生字符串 "None"。"""
+
+    class _InboundAtt:
+        content_type = None
+        url = None
+        size = None
+        filename = None
+        asr_refer_text = None
+        voice_wav_url = None
+
+    class _Inbound:
+        attachments = [_InboundAtt()]
+
+    class _Msg:
+        _inbound = _Inbound()
+        attachments = []
+
+    atts = qq_bot.extract_attachments(_Msg())
+    assert atts[0]["content_type"] == ""
+    assert atts[0]["asr_refer_text"] == ""  # None → 空串，而非 "None"
+    assert atts[0]["voice_wav_url"] == ""
+    assert atts[0]["size"] == 0
+
+
 async def test_media_notes_no_disk_persistence(tmp_path, monkeypatch):
     """隐私回归：QQ 图片/语音处理不得把附件写盘——下载与理解/识别
     全程内存字节流，处理完即丢弃，数据目录不应出现任何新文件。"""
@@ -1033,7 +1165,8 @@ def test_push_targets_corrupt_file(tmp_path):
 
 
 class _PushFakeAPI:
-    """client.api 替身（botpy 的发送方法挂在 BotAPI 上，而非 Client）。"""
+    """client.api 替身（fork 发送方法挂 BotAPI；post_c2c_message 原生
+    支持 is_wakeup 参数——v0.13 召回通道走它，不再用裸 Route 透传）。"""
 
     def __init__(self, owner: _PushFakeClient):
         self._owner = owner
@@ -1041,38 +1174,30 @@ class _PushFakeAPI:
     async def post_group_message(self, group_openid=None, content=None, **kw):
         self._owner.sent.append(("group", content))
 
-    async def post_c2c_message(self, openid=None, content=None, **kw):
-        self._owner.sent.append(("user", content))
-
-
-class _PushFakeHTTP:
-    """client.http 替身：裸 Route 透传（is_wakeup 召回通道）。"""
-
-    def __init__(self, owner: _PushFakeClient):
-        self._owner = owner
-
-    async def request(self, route, json=None, **kw):
+    async def post_c2c_message(self, openid=None, content=None,
+                               is_wakeup=None, **kw):
         owner = self._owner
-        if owner.wakeup_fails:
+        if is_wakeup and owner.wakeup_fails:
             raise RuntimeError("召回通道不可用（平台政策）")
-        owner.wakeup_payloads.append((route.url, json))
-        owner.sent.append(("user", (json or {}).get("content")))
+        owner.sent.append(("user", content))
+        owner.c2c_calls.append(
+            {"openid": openid, "content": content, "is_wakeup": is_wakeup})
 
 
 class _PushFakeClient:
     """push_message 用的机器人替身：记录发出的消息分片。
 
-    结构与 botpy.Client 一致：发送方法挂 .api（BotAPI）、裸透传走
-    .http.request；wakeup_fails=True 模拟召回通道被平台拒绝。
+    结构与 fork 的 Client 一致：发送方法挂 .api（BotAPI），C2C 召回
+    通道走 post_c2c_message(is_wakeup=True)（v0.13 起不再用裸 Route
+    透传）；wakeup_fails=True 模拟召回通道被平台拒绝。
     """
 
     def __init__(self, wakeup_fails: bool = False):
         self.loop = object()
         self.sent: list[tuple[str, str]] = []
         self.wakeup_fails = wakeup_fails
-        self.wakeup_payloads: list[tuple[str, dict]] = []
+        self.c2c_calls: list[dict] = []
         self.api = _PushFakeAPI(self)
-        self.http = _PushFakeHTTP(self)
 
     def is_closed(self):
         return False
@@ -1281,7 +1406,8 @@ def test_push_empty_text_no_audit(tmp_path):
 
 
 def test_push_c2c_wakeup_channel_payload(tmp_path, monkeypatch):
-    """C2C 推送默认走官方召回通道：载荷含 is_wakeup 且镜像官方接口字段。"""
+    """C2C 推送默认走官方召回通道：post_c2c_message 以 is_wakeup=True 调用
+    （v0.13 fork 原生参数，不再裸 Route 透传）。"""
     sid = qq_bot.session_id_for_user("USR6")
     qq_bot.remember_push_target(tmp_path, sid, "user", "OPENID66666666")
     s = _svc(tmp_path, "wakeup1")
@@ -1292,15 +1418,13 @@ def test_push_c2c_wakeup_channel_payload(tmp_path, monkeypatch):
         _patch_rtc(monkeypatch, client)
         assert r.push_message(sid, "好久不见") is True
         assert client.sent == [("user", "好久不见")]
-        assert len(client.wakeup_payloads) == 1
-        url, payload = client.wakeup_payloads[0]
-        assert url.endswith("/v2/users/OPENID66666666/messages")
-        assert payload["is_wakeup"] is True
-        assert payload["content"] == "好久不见"
-        assert payload["msg_type"] == 0
-        # is_wakeup 与 msg_id/event_id 互斥：绝不能带这两项的值
-        assert payload["msg_id"] is None
-        assert payload["event_id"] is None
+        # 走召回通道：恰好一次 is_wakeup=True 调用
+        wakeup_calls = [c for c in client.c2c_calls if c["is_wakeup"]]
+        assert len(wakeup_calls) == 1
+        assert wakeup_calls[0]["openid"] == "OPENID66666666"
+        assert wakeup_calls[0]["content"] == "好久不见"
+        # 召回成功 → 未降级普通通道（避免重复发送）
+        assert len(client.c2c_calls) == 1
     finally:
         s.close()
 
@@ -1316,9 +1440,9 @@ def test_push_c2c_wakeup_failure_falls_back_to_normal(tmp_path, monkeypatch):
         r._client = client
         _patch_rtc(monkeypatch, client)
         assert r.push_message(sid, "在吗") is True
-        # 仅普通通道发出：召回通道实际未发出任何内容
+        # 仅普通通道发出：召回通道（is_wakeup=True）被拒，未发出任何内容
         assert client.sent == [("user", "在吗")]
-        assert client.wakeup_payloads == []
+        assert all(not c["is_wakeup"] for c in client.c2c_calls)
         evs = _push_events(s, "qq.push.sent")
         assert len(evs) == 1
         assert evs[0]["detail"]["via"] == "normal"
@@ -1363,7 +1487,8 @@ def test_push_group_never_uses_wakeup(tmp_path, monkeypatch):
         _patch_rtc(monkeypatch, client)
         assert r.push_message(gsid, "大家晚上好") is True
         assert client.sent == [("group", "大家晚上好")]
-        assert client.wakeup_payloads == []
+        # 群聊根本不调 post_c2c_message（is_wakeup 为 C2C 专属能力）
+        assert client.c2c_calls == []
         evs = _push_events(s, "qq.push.sent")
         assert evs[0]["detail"]["via"] == "normal"
     finally:

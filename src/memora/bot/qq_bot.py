@@ -1,4 +1,4 @@
-"""QQ 机器人 — 接入 QQ 开放平台官方机器人（qq-botpy，WebSocket 长连接）。
+"""QQ 机器人 — 接入 QQ 开放平台机器人（qq-botpy-sdk 社区维护 fork，WebSocket 长连接）。
 
 设计要点：
 - 独立守护线程 + 独立事件循环运行 ``client.run()``（阻塞式 API）。
@@ -88,10 +88,16 @@ def _safe_int(value) -> int:
 
 
 def _att_field(att, name: str, default=""):
-    """兼容读取附件字段：botpy 可能给 dict 或带属性的对象。"""
+    """兼容读取附件字段：可能给 dict 或带属性的对象；None 视为缺失（返回 default）。
+
+    v0.13：fork 的 InboundAttachment 字段为 Optional（默认 None），须把
+    None 归一为 default，否则 str(None) 会得到字符串 "None"。
+    """
     if isinstance(att, dict):
-        return att.get(name, default)
-    return getattr(att, name, default)
+        v = att.get(name, default)
+    else:
+        v = getattr(att, name, default)
+    return default if v is None else v
 
 
 def extract_attachments(message) -> list[dict]:
@@ -100,8 +106,16 @@ def extract_attachments(message) -> list[dict]:
     字段（bot.q.qq.com 文档）：content_type（image/* / voice / video/mp4 /
     file）、url（下载链接，时效有限须立即下载）、size、filename；语音附件
     另有 asr_refer_text（平台 ASR 参考转写）与 voice_wav_url。
+
+    数据源优先级（v0.13 fork 兼容）：fork 传统回调的附件兼容视图
+    （_Attachments）不保留语音字段，而统一入站模型 message._inbound.attachments
+    （InboundAttachment）原生含 asr_refer_text/voice_wav_url——故优先读
+    _inbound，回退 message.attachments（官方 SDK 路径 + 语音补丁兜底）。
     """
-    raw = getattr(message, "attachments", None) or []
+    inbound = getattr(message, "_inbound", None)
+    raw = getattr(inbound, "attachments", None) if inbound is not None else None
+    if not raw:
+        raw = getattr(message, "attachments", None) or []
     out: list[dict] = []
     for att in raw:
         if not att:
@@ -271,11 +285,14 @@ async def verify_credentials(app_id: str, app_secret: str) -> tuple[bool, str]:
 def _patch_botpy_voice_fields() -> None:
     """扩展 botpy SDK 附件模型缺失的语音字段（幂等；botpy 未装则跳过）。
 
-    botpy 的 _Attachments 解析附件时只取 content_type/filename/size/url
-    等字段，官方文档中的 ``asr_refer_text``（平台转写）与 ``voice_wav_url``
-    （SILK 转好的 WAV 链接）在 SDK 层被丢弃——导致本地识别与平台转写
-    两条路都拿不到数据。这里给消息/私聊/群聊三类附件类补装这两个字段
-    （直接读网关原始 JSON），extract_attachments 即可正常取值。
+    SDK 的附件兼容视图（_Attachments）解析附件时只取 content_type/
+    filename/size/url 等字段，官方文档中的 ``asr_refer_text``（平台转写）
+    与 ``voice_wav_url``（SILK 转好的 WAV 链接）在 SDK 层被丢弃。v0.13 的
+    fork 同样在 _Attachments 与 _attachment_from_inbound 中丢弃这两字段
+    （原生 InboundAttachment 有，extract_attachments 已优先从其读取）；本
+    补丁仅作 fork raw payload 路径（_inbound 为 None）的兜底。这里给各
+    附件类补装这两个字段（直接读网关原始 JSON），extract_attachments 即可
+    正常取值。
     """
     try:
         from botpy import message as _bm
@@ -401,15 +418,14 @@ class QQBotRunner:
                     chunk: str, wakeup: bool) -> None:
         """按指定通道发送一个文本分片（失败抛异常，由调用方统一处理）。
 
-        通道差异（botpy 1.2.1 实测）：
+        通道差异（qq-botpy-sdk 3.0.0 实测）：
         - group：普通群消息（群主动推送 2026-06 起平台全量开放，需群主
           开启「机器人主动在群聊内发言」）。
-        - user + wakeup：官方「互动召回消息」（2026-01 新增 is_wakeup
-          字段；每周期一条：当天 / 1-3 天 / 3-7 天 / 7-30 天）。当前
-          botpy 未封装该字段，经裸 Route + BotHttp 透传——token 鉴权由
-          SDK 自动携带；is_wakeup 与 msg_id/event_id 互斥，本实现不带
-          这两项。
-        - user + normal：botpy 封装的 C2C 消息。注意发送方法挂在
+        - user + wakeup：官方「互动召回消息」（平台 2026-01 新增 is_wakeup
+          字段；每周期一条：当天 / 1-3 天 / 3-7 天 / 7-30 天）。fork 的
+          post_c2c_message 原生支持 is_wakeup 参数（官方 botpy 1.2.1 未
+          封装，v0.12.1 曾以裸 Route 透传，v0.13 迁移 fork 后改用原生）。
+        - user + normal：SDK 封装的 C2C 消息。注意发送方法挂在
           Client.api（BotAPI）上而非 Client 本身——v0.12.0 及之前直接
           调 Client.post_c2c_message 恒抛 AttributeError，主动推送实际
           从未成功（v0.12.1 修复）。
@@ -418,17 +434,8 @@ class QQBotRunner:
             coro = client.api.post_group_message(
                 group_openid=openid, content=chunk)
         elif wakeup:
-            from botpy.http import Route
-
-            # 载荷字段镜像官方 post_c2c_message（locals()），另加 is_wakeup
-            payload = {"openid": openid, "msg_type": 0, "content": chunk,
-                       "embed": None, "ark": None, "message_reference": None,
-                       "media": None, "msg_id": None, "msg_seq": 1,
-                       "event_id": None, "markdown": None, "keyboard": None,
-                       "is_wakeup": True}
-            coro = client.http.request(
-                Route("POST", "/v2/users/{openid}/messages", openid=openid),
-                json=payload)
+            coro = client.api.post_c2c_message(
+                openid=openid, content=chunk, is_wakeup=True)
         else:
             coro = client.api.post_c2c_message(openid=openid, content=chunk)
         asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=15)
@@ -436,7 +443,7 @@ class QQBotRunner:
     def push_message(self, session_id: str, text: str) -> bool:
         """向 QQ 会话主动推送文本（同步 API；调用方应放线程池）。
 
-        从本机存的目标映射查 openid，经 botpy 接口发送。C2C 私聊优先走
+        从本机存的目标映射查 openid，经 SDK 接口发送。C2C 私聊优先走
         官方召回通道（is_wakeup），失败且未发出时降级普通推送；群聊走
         普通推送。受 QQ 开放平台主动消息能力与频控约束；机器人不在线 /
         无目标 / 平台拒绝一律返回 False 并记日志 + 落审计，绝不抛异常
@@ -549,7 +556,7 @@ class QQBotRunner:
                 asyncio.run_coroutine_threadsafe(
                     client.close(), loop).result(timeout=2)
         if thread is not None and thread.is_alive():
-            # botpy 的 WebSocket 断线重连会让 multi_run 一直不返回，
+            # SDK 的 WebSocket 断线重连会让 multi_run 一直不返回，
             # close() 未必能结束线程；兜底直接停掉 bot 循环
             #（守护线程 + 进程退出是最终兜底）。
             loop = getattr(client, "loop", None) or loop
@@ -569,7 +576,7 @@ class QQBotRunner:
             self._run_client(app_id, app_secret)
             logger.info("QQ 机器人已正常退出")
         except ImportError as e:
-            self.last_error = f"缺少依赖 qq-botpy：{e}"
+            self.last_error = f"缺少依赖 qq-botpy-sdk：{e}"
             logger.error(self.last_error)
         except Exception as e:  # noqa: BLE001
             if self._stopping:
@@ -584,6 +591,12 @@ class QQBotRunner:
     def _run_client(self, app_id: str, app_secret: str) -> None:
         """阻塞运行 bot 客户端（独立成方法便于测试替换）。"""
         client = _make_client(self)  # 延迟导入 botpy；缺失时抛 ImportError
+        # v0.13 fork 适配：client.loop 是 property——未绑定且无运行中循环时
+        # 抛 RuntimeError（官方 1.2.1 为构造时设置的属性）。显式绑定本线程
+        # 事件循环（_thread_main 创建）：run() 随即走 run_until_complete
+        # 分支，push_message/stop 线程即可安全取到 client.loop。
+        with contextlib.suppress(Exception):  # 绑定失败不阻断启动
+            client.loop = asyncio.get_event_loop()
         self._client = client
         try:
             client.run(app_id, app_secret)

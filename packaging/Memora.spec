@@ -57,18 +57,24 @@ hiddenimports = [
     "uvicorn.lifespan.off",
     # 函数内动态导入，PyInstaller 静态分析收集不到
     "sqlite_vec",
-    # QQ 机器人（bot/qq_bot.py 内延迟导入 botpy）
+    # QQ 机器人（bot/qq_bot.py 内延迟导入 botpy；qq-botpy-sdk fork 的
+    # botpy/__init__ 走 importlib 懒导出，静态分析追不到，须显式列出
+    # 运行时可达的入口模块；其余子模块由 client/api 的静态导入链自动收集）
     "botpy",
     "botpy.api",
     "botpy.client",
+    "botpy.configuration",
     "botpy.connection",
     "botpy.flags",
     "botpy.gateway",
     "botpy.http",
     "botpy.logging",
     "botpy.message",
+    "botpy.middleware",
     "botpy.robot",
-    "aiohttp",
+    # fork 传输层用 httpx-ws（官方 SDK 的 aiohttp 已移除）
+    "httpx_ws",
+    "wsproto",
 ]
 hiddenimports += hiddenimports_extra
 
