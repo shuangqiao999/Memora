@@ -155,6 +155,8 @@ export interface PrivacySettings {
   // v0.9.0：主动关心（按间隔生成主动关怀消息）与语音朗读音色
   proactive_enabled: boolean;
   proactive_interval_hours: number;
+  // v0.15.0：主动关心指定投递会话 ID（空 = 自动取最近聊天会话）
+  proactive_target: string;
   tts_voice: string;
   // v0.10.0：图片理解（图片转文字描述后进入对话；桌面与 QQ 共用）
   vision_enabled: boolean;

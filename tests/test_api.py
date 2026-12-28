@@ -115,6 +115,28 @@ def test_settings_and_audit(client):
     assert any(e["event_type"] == "settings.updated" for e in r.json()["events"])
 
 
+def test_proactive_target_setting_and_delete_clear(client):
+    """v0.15.0：proactive_target 可设置（类型校验）；删除指定会话时清回自动。"""
+    r = client.post("/api/v1/sessions", json={"title": "指定会话"})
+    sid = r.json()["session"]["id"]
+
+    # 非字符串应拒绝（白名单类型校验）
+    r = client.patch("/api/v1/settings",
+                     json={"settings": {"proactive_target": 123}})
+    assert r.status_code == 400
+
+    r = client.patch("/api/v1/settings",
+                     json={"settings": {"proactive_target": sid}})
+    assert r.status_code == 200
+    assert r.json()["settings"]["proactive_target"] == sid
+
+    # 删除被指定的会话 → 设置清回空串（自动），不残留失效指向
+    r = client.delete(f"/api/v1/sessions/{sid}")
+    assert r.status_code == 200
+    r = client.get("/api/v1/settings")
+    assert r.json()["settings"]["proactive_target"] == ""
+
+
 def test_data_delete_requires_confirmation(client):
     r = client.post("/api/v1/data/delete", json={"confirm": "rm"})
     assert r.status_code == 400

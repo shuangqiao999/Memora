@@ -35,6 +35,7 @@ _SETTINGS_KEYS = {
     "safety_llm_check": bool,
     "proactive_enabled": bool,       # 主动关心开关（v0.9.0）
     "proactive_interval_hours": int,  # 主动关心间隔（小时）
+    "proactive_target": str,          # 主动关心指定投递会话（v0.15.0：空 = 自动）
     "tts_voice": str,                 # 语音朗读音色（空 = 系统默认）
     "vision_enabled": bool,           # 图片理解开关（v0.10.0：桌面/QQ 共用）
     "asr_enabled": bool,              # 本地语音识别开关（v0.11.0：桌面/QQ 共用）
@@ -265,6 +266,10 @@ async def delete_session(session_id: str, request: Request,
     if delete_memories:
         cascade = svc.memory_service.delete_session_scoped(session_id)
     svc.session_service.delete(session_id)
+    # v0.15.0：主动关心指定目标恰为本会话时清回「自动」，
+    # 避免设置页残留指向已删除会话的失效选项
+    if str(svc.settings.get("proactive_target", "") or "") == session_id:
+        svc.settings.set("proactive_target", "")
     return {"ok": True, "deleted_memories": len(cascade)}
 
 

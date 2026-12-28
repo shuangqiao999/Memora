@@ -25,7 +25,7 @@ Memora 是一款以**长期记忆**与**动态人格**为核心的情感陪伴�
 | 🛡 安全兜底 | 中文危机关键词识别（高/中两档）、模板优先回复、心理援助热线转介（12356 等）、未成年人保护、依赖风险标记；可选 **LLM 语义安检**（识别换说法表达的危机信号，只升级不降级，失败自动回退关键词安检） |
 | 🔐 本地加密 | 消息内容与记忆正文/原话均 AES-256-GCM 字段级加密存储于本机 SQLite（WAL），密钥本地生成；运行日志统一对手机号/身份证号/银行卡号/邮箱等 PII 打码、QQ 消息正文不落日志；记忆页搜索为解密后内存过滤（1000 条 P95 < 300ms，实测基准测试覆盖）；密钥不可用时窗口顶部红色警示横幅提示（数据可能明文落库）并引导修复；「隐私」页提供「数据备份」引导卡片（定期导出 JSON，防硬盘故障/误删） |
 | 💬 多入口共用 | 桌面原生窗口 + QQ 官方机器人（群聊 @ / 私聊），人格、记忆、作用域与安全策略两端完全共用 |
-| 💌 主动关心 | 可选开启：距上次聊天超过设定时长（2~48 小时）且无待办任务时，AI 在你**最近聊天的会话**里主动问候一句（不新开会话；桌面弹托盘通知、QQ 经机器人推送——C2C 优先官方召回通道，受平台政策约束，推送结果记入审计日志）；无痕会话与不记忆模式不触发；LLM 故障自动有界重试、超限转死信，不丢消息 |
+| 💌 主动关心 | 可选开启：距上次聊天超过设定时长（2~48 小时）且无待办任务时，AI 在**目标会话**里主动问候一句（默认最近聊天的会话，可在设置指定固定群/私聊/桌面会话；不新开会话；桌面弹托盘通知、QQ 经机器人推送——C2C 优先官方召回通道，群消息需群主开启「机器人主动在群聊内发言」，受平台频控约束，推送结果记入审计日志）；无痕会话与不记忆模式不触发；LLM 故障自动有界重试、超限转死信，不丢消息 |
 | 🔊 语音朗读 | AI 回复一键朗读：Windows 系统自带语音（System.Speech）**完全离线合成**；音色可选、可试听；文本经编码传递防注入 |
 | 🎤 语音输入 | 聊天页麦克风按钮语音听写：sherpa-onnx **本地离线识别**（模型随安装包分发，录音不出这台电脑），转写文本填入输入框可编辑后发送；QQ 语音消息**默认本地识别**（自动下载平台已转好的 WAV 后本机转写，仍不新增外发路径），本地不可用时回退平台原生转写；「隐私与设置」有总开关 |
 | 🖼️ 图片理解 | 桌面聊天页与 QQ 机器人都能发图片：图片先由**聊天模型转成文字描述**再进入对话（安检/记忆/人格照常生效），**原图不保存**；「隐私与设置」有总开关，关闭后图片被忽略并明示告知 |
@@ -195,7 +195,7 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 493 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格与数据隔离）/亲密度（含平滑限幅）/用户画像（含删除后重生成、预算余量与来源记忆多样性选择回归）/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件、本地识别优先、SDK 字段补丁、媒体不落盘与表情标记解析、推送结果审计）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client（含空输出扩预算重试）/来源记忆多样性选择（MMR）/备份导入/全局搜索/重新生成/主动关心（最近会话投递与 QQ 推送）/TTS/Markdown 导出/图片理解/本地语音识别（含内存释放回归）
+pytest                 # 531 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格与数据隔离）/亲密度（含平滑限幅）/用户画像（含删除后重生成、预算余量与来源记忆多样性选择回归）/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件、本地识别优先、SDK 字段补丁、媒体不落盘与表情标记解析、推送结果审计）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client（含空输出扩预算重试）/来源记忆多样性选择（MMR）/备份导入/全局搜索/重新生成/主动关心（最近会话投递与 QQ 推送、指定投递会话回退）/Token 用量统计（解析/聚合/流式采集/降级）/TTS/Markdown 导出/图片理解/本地语音识别（含内存释放回归）
 ruff check src tests scripts   # lint 零容忍门禁（CI 同步执行）
 mypy                        # 类型检查（storage / crypto / llm_client / vision / asr 严格模式，CI 同步执行）
 ```
@@ -212,7 +212,7 @@ mypy                        # 类型检查（storage / crypto / llm_client / vis
 | 人格 | `GET/PATCH /persona`（附当前激活分人格信息）· `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` · `GET/POST /persona/identities`（分人格目录/新建）· `PATCH /persona/identities/{id}`（重命名）· `POST /persona/identities/{id}/activate`（切换）· `DELETE /persona/identities/{id}`（级联物理删除其记忆/会话/亲密度/画像，最后一个人格拒删） |
 | 亲密度 | `GET /intimacy`（当前值，只读）· `GET /intimacy/history`（评估历史）——LLM 按最近聊天内容自动评估，无写入接口 |
 | 用户画像 | `GET /profile`（画像 + 分项 + 来源追溯）· `POST /profile/generate`（生成候选）· `POST /profile/confirm`（确认生效）· `PATCH /profile`（编辑摘要/分项/删除分项）· `POST /profile/disable`（关闭停注入）· `DELETE /profile`（物理删除） |
-| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / tts_voice / vision_enabled / asr_enabled 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/delete` |
+| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / proactive_target / tts_voice / vision_enabled / asr_enabled 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/delete` |
 | 模型配置 | `GET /config/providers` · `GET/POST /config/llm` · `POST /config/llm/test` · `GET/POST /config/embedding` · `POST /config/embedding/test` · `POST /config/models` |
 | QQ 机器人 | `GET/POST /config/qq` · `POST /config/qq/test` |
 | 语音朗读 | `GET /tts/voices`（系统语音包列表）· `POST /tts/speak`（System.Speech 本地合成，离线） |
@@ -246,7 +246,7 @@ mypy                        # 类型检查（storage / crypto / llm_client / vis
 | 5 | 会话摘要 | 消息数达阈值 | 近期对话 transcript | 配置的**聊天模型**服务商 |
 | 6 | 人格更新提议 | 开启「AI 人格提议」 | 新记忆（≤8 条：类型/正文/置信度）+ 人格摘录（特质/偏好/边界） | 配置的**聊天模型**服务商 |
 | 7 | 亲密度评估 | 每轮聊天后（无痕/不记忆模式除外） | 最近聊天窗口 transcript | 配置的**聊天模型**服务商 |
-| 8 | 主动关心 | 开启「主动关心」且到达间隔（无痕/不记忆模式除外） | 会话摘要上下文 | 配置的**聊天模型**服务商 |
+| 8 | 主动关心 | 开启「主动关心」且到达间隔（目标会话有效；无痕/不记忆模式除外） | 会话摘要上下文 | 配置的**聊天模型**服务商 |
 | 9 | 用户画像生成 | 人格页手动点「生成画像」 | 过滤后的「全局 + 已确认 + 非敏感」记忆条目（≤40 条，不含原始聊天） | 配置的**聊天模型**服务商 |
 | 10 | 图谱关系边 | 开启「LLM 关系边」 | 记忆卡片正文（新记忆 ≤64 条 + 候选池摘要） | 配置的**聊天模型**服务商 |
 | 11 | 语义检索向量化 | 配置 Embedding 服务 | 检索查询（每轮）+ 记忆正文（回填/编辑/确认时） | **Embedding 服务**（向量仅存本机） |

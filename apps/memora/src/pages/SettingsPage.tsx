@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { EmbeddingConfig, LLMConfig, PrivacySettings, ProviderDef, QQConfig, TTSVoice } from "../types";
+import type { EmbeddingConfig, LLMConfig, PrivacySettings, ProviderDef, QQConfig, SessionItem, TTSVoice } from "../types";
 import { Badge, SectionTitle } from "../components";
 
 const RELEASES_URL =
@@ -57,6 +57,9 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
   // 陪伴与语音（v0.9.0）：主动关心 + 系统本地语音朗读
   const [proactiveEnabled, setProactiveEnabled] = useState(false);
   const [proactiveHours, setProactiveHours] = useState(6);
+  // v0.15.0：主动关心指定投递会话（空 = 自动取最近聊天会话）
+  const [proactiveTarget, setProactiveTarget] = useState("");
+  const [targetSessions, setTargetSessions] = useState<SessionItem[]>([]);
   const [voices, setVoices] = useState<TTSVoice[]>([]);
   const [ttsSupported, setTtsSupported] = useState(false);
   const [ttsVoice, setTtsVoice] = useState("");
@@ -69,7 +72,14 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
         const s = await api.getSettings();
         setProactiveEnabled(!!s.proactive_enabled);
         setProactiveHours(Number(s.proactive_interval_hours) || 6);
+        setProactiveTarget(s.proactive_target || "");
         setTtsVoice(s.tts_voice || "");
+      } catch {
+        /* ignore */
+      }
+      // v0.15.0：主动关心指定目标的候选会话清单；失败仅无候选
+      try {
+        setTargetSessions(await api.listSessions());
       } catch {
         /* ignore */
       }
@@ -333,6 +343,13 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
       showToast("err", "复制失败，请手动选中下方链接复制");
     }
   };
+
+  // v0.15.0：主动关心指定目标的候选会话——与后端 resolve_target 同规则，
+  // 排除无痕会话、旧版「主动关心」专属会话与无消息的空会话
+  const targetOptions = targetSessions.filter(
+    (s) => !s.memory_disabled && s.title !== "主动关心"
+      && (s.message_count ?? 0) > 0,
+  );
 
   return (
     <div className="flex-1 overflow-y-auto">
@@ -715,8 +732,9 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
                 主动关心
               </label>
               <div className="text-[11px] text-slate-500 leading-relaxed pl-6">
-                开启后，如果你很久没聊天，AI 会在你最近聊天的会话里主动问候一句
-                （桌面端弹托盘通知；QQ 端经机器人推送）。需要已配置模型服务；
+                开启后，如果你很久没聊天，AI 会在目标会话里主动问候一句
+                （默认发给最近聊天的会话，可在下方指定；桌面端弹托盘通知；
+                QQ 端经机器人推送，受平台主动消息频控约束）。需要已配置模型服务；
                 无痕会话与不记忆模式下不会触发。
               </div>
               {proactiveEnabled && (
@@ -744,6 +762,45 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
                   </select>
                   <span className="text-[11px] text-slate-600">
                     距上次聊天超过该时长且没有待办时，才会主动问候
+                  </span>
+                </div>
+              )}
+              {proactiveEnabled && (
+                <div className="pl-6 flex items-center gap-2 flex-wrap">
+                  <span className="text-xs text-slate-400">目标</span>
+                  <select
+                    className="input !w-auto !py-1 text-xs max-w-72"
+                    value={proactiveTarget}
+                    onChange={(e) => {
+                      const t = e.target.value;
+                      setProactiveTarget(t);
+                      patchProactive(
+                        { proactive_target: t },
+                        t === "" ? "主动关心目标已设为自动" : "主动关心目标已保存",
+                      );
+                    }}
+                  >
+                    <option value="">自动（最近聊天的会话）</option>
+                    {targetOptions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.id.startsWith("qqg_") ? "QQ 群"
+                          : s.id.startsWith("qqc_") ? "QQ 私聊" : "桌面"}
+                        {" · "}{s.title || "未命名会话"}
+                      </option>
+                    ))}
+                    {/* 已保存的目标不在候选里（会话被删/切无痕/清空消息）：
+                        显示提示项避免下拉框空白，后端会自动回退「最近聊天」 */}
+                    {proactiveTarget
+                      && !targetOptions.some((s) => s.id === proactiveTarget) && (
+                      <option value={proactiveTarget}>
+                        指定的会话已失效（暂用自动）
+                      </option>
+                    )}
+                  </select>
+                  <span className="text-[11px] text-slate-600">
+                    每轮只投递一个会话；QQ 群主动发言需群主在开放平台开启
+                    「机器人主动在群聊内发言」，且受平台频控（每周期一条），
+                    发送失败不重发
                   </span>
                 </div>
               )}

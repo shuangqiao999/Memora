@@ -234,6 +234,7 @@ DEFAULT_SETTINGS: dict = {
     "safety_llm_check": False,     # LLM 语义安检（消耗 token，默认关；关键词安检始终生效）
     "proactive_enabled": False,    # 主动关心（v0.9.0：按间隔生成主动关怀消息，默认关）
     "proactive_interval_hours": 8,  # 主动关心的最小间隔（小时）
+    "proactive_target": "",         # 主动关心指定投递会话 ID（v0.15.0：空 = 自动取最近聊天会话）
     "tts_voice": "",               # 语音朗读音色（v0.9.0：空 = 系统默认中文音色）
     "vision_enabled": True,        # 图片理解（v0.10.0：图片转文字描述后进入对话；桌面/QQ 共用，默认开）
     "asr_enabled": True,           # 本地语音识别（v0.11.0：sherpa-onnx 全离线；桌面麦克风输入与 QQ 语音兜底共用，默认开）

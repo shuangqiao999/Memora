@@ -235,3 +235,89 @@ async def test_run_llm_error_propagates_for_retry(svc):
     svc.get_llm = lambda: FailLLM()  # type: ignore[method-assign]
     with pytest.raises(LLMError):
         await proactive_service.run(svc)
+
+
+# ── v0.15.0：指定投递会话（proactive_target）──
+
+def test_resolve_target_explicit_valid(svc):
+    """指定会话有效时优先于「最近聊天」（哪怕它不是最新的）。"""
+    older = _with_history(svc)  # 「普通会话」（先创建，有消息）
+    newest = svc.session_service.create("新会话")
+    svc.session_service.add_user_message(newest["id"], "你好")
+    svc.settings.set("proactive_target", older["id"])
+    target = proactive_service.resolve_target(svc)
+    assert target is not None and target["id"] == older["id"]
+
+
+def test_resolve_target_explicit_deleted_falls_back(svc):
+    """指定会话已删除（ID 不存在）→ 回退自动。"""
+    sess = _with_history(svc)
+    svc.settings.set("proactive_target", "no_such_session")
+    target = proactive_service.resolve_target(svc)
+    assert target is not None and target["id"] == sess["id"]
+
+
+def test_resolve_target_explicit_trace_falls_back(svc):
+    """指定会话被切成无痕 → 无效（不留痕承诺），回退自动。"""
+    older = _with_history(svc)
+    newest = svc.session_service.create("新会话")
+    svc.session_service.add_user_message(newest["id"], "你好")
+    svc.session_service.set_memory_disabled(older["id"], True)
+    svc.settings.set("proactive_target", older["id"])
+    target = proactive_service.resolve_target(svc)
+    assert target is not None and target["id"] == newest["id"]
+
+
+def test_resolve_target_explicit_empty_falls_back(svc):
+    """指定会话没有任何消息（QQ 会话无消息则未登记推送目标）→ 回退自动。"""
+    _with_history(svc)
+    empty = svc.session_service.create("空会话")
+    newest = svc.session_service.create("新会话")
+    svc.session_service.add_user_message(newest["id"], "你好")
+    svc.settings.set("proactive_target", empty["id"])
+    target = proactive_service.resolve_target(svc)
+    assert target is not None and target["id"] == newest["id"]
+
+
+async def test_run_writes_to_explicit_target(svc):
+    """run() 写入指定会话，最近会话不受扰。"""
+    older = _with_history(svc)  # 「普通会话」
+    newest = svc.session_service.create("新会话")
+    svc.session_service.add_user_message(newest["id"], "你好")
+    svc.settings.set("proactive_target", older["id"])
+    svc.settings.set("proactive_enabled", True)
+    svc.get_llm = lambda: FakeLLM("今天有没有好好吃饭？")  # type: ignore[method-assign]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    assert len(svc.session_service.get_messages(older["id"])) == 2
+    assert len(svc.session_service.get_messages(newest["id"])) == 1
+
+
+async def test_run_explicit_qq_target_pushes(svc):
+    """指定目标为 QQ 群会话时照常推送（通道频控规则不变）。"""
+    _with_history(svc)  # 背景普通会话
+    qq = svc.session_service.create("QQ 群聊")
+    svc.sessions._conn.execute(  # noqa: SLF001
+        "UPDATE sessions SET id = ? WHERE id = ?", ("qqg_target1", qq["id"]))
+    svc.sessions._conn.commit()  # noqa: SLF001
+    svc.session_service.add_user_message("qqg_target1", "在吗")
+    svc.settings.set("proactive_target", "qqg_target1")
+    svc.settings.set("proactive_enabled", True)
+    svc.get_llm = lambda: FakeLLM("大家早上好呀！")  # type: ignore[method-assign]
+    pushed: list[tuple[str, str]] = []
+    svc.qq_bot_push = lambda sid, text: pushed.append((sid, text)) or True  # type: ignore[method-assign,assignment]
+    ok = await proactive_service.run(svc)
+    assert ok is True
+    assert pushed == [("qqg_target1", "大家早上好呀！")]
+
+
+def test_due_with_explicit_target(svc):
+    """due() 走 resolve_target：指定失效回退自动；回退也无目标才不到期。"""
+    sess = _with_history(svc)
+    svc.settings.set("proactive_enabled", True)
+    svc.settings.set("proactive_target", "no_such_session")
+    # 指定失效 → 回退自动找到「普通会话」→ 到期
+    assert proactive_service.due(svc) is True
+    # 回退目标也被切无痕 → 无可投递会话 → 不到期
+    svc.session_service.set_memory_disabled(sess["id"], True)
+    assert proactive_service.due(svc) is False

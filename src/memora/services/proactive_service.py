@@ -6,6 +6,8 @@
   执行失败有界重试、超限进死信，绝不阻塞聊天主流程；
 - **写入最近聊天的会话**（按会话最后更新时间取最新的非无痕会话，
   不再新开专属会话）——AI 顺着上次话题自然问候，QQ 端也能收到；
+  v0.15.0 起可在设置页指定固定投递会话（proactive_target），
+  指定会话失效（已删除/无痕/空会话）时自动回退「最近聊天」；
 - QQ 会话（qqg_/qqc_ 前缀）额外经机器人主动推送消息（受平台
   主动消息能力/频控约束，推送失败不影响落库与桌面提醒）；
 - 无痕会话与不记忆模式下不生成（不留关系痕迹）；
@@ -65,6 +67,27 @@ def target_session(svc) -> dict | None:
     return None
 
 
+def resolve_target(svc) -> dict | None:
+    """投递目标：优先用户指定的会话（proactive_target），失效回退自动。
+
+    v0.15.0：设置页可固定投递到某个群/私聊/桌面会话。指定会话满足
+    全部条件才生效——存在、非无痕（不留痕承诺）、非旧版专属会话、
+    有消息（QQ 会话有消息才登记过推送目标，空会话推不出去）；
+    任一不满足记日志并回退 target_session（自动取最近聊天会话）。
+    """
+    tid = str(svc.settings.get("proactive_target", "") or "")
+    if tid:
+        s = svc.sessions.get_session(tid)
+        if (s is not None
+                and not s.get("memory_disabled")
+                and s.get("title") != _LEGACY_TITLE
+                and svc.sessions.count_messages(tid) > 0):
+            return s
+        logger.info("主动关心指定目标不可用（%s…），回退最近聊天会话",
+                    tid[:16])
+    return target_session(svc)
+
+
 def due(svc) -> bool:
     """当前是否该生成一条主动关心（纯判断，不产生副作用）。"""
     if not svc.settings.get("proactive_enabled", False):
@@ -77,7 +100,7 @@ def due(svc) -> bool:
         return False
     if not has_chat_history(svc):
         return False
-    if target_session(svc) is None:
+    if resolve_target(svc) is None:
         return False  # 没有可投递的会话（全部无痕/空会话）
     last = _parse_iso(str(svc.settings.get("proactive_last_at", "") or ""))
     if last is None:
@@ -118,11 +141,11 @@ async def _push_to_qq(svc, session_id: str, text: str) -> None:
 
 
 async def run(svc) -> bool:
-    """执行主动关心任务：生成一条关怀消息写入最近会话并投递。"""
+    """执行主动关心任务：生成一条关怀消息写入目标会话并投递。"""
     client = svc.get_llm()
     if client is None:
         return False
-    session = target_session(svc)
+    session = resolve_target(svc)
     if session is None:
         return False
     sid = session["id"]
