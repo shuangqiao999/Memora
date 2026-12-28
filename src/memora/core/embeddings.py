@@ -22,7 +22,8 @@ def _extract_usage(raw: Any) -> tuple[int, int]:
     """从 Embedding 响应提取 (输入 tokens, 合计 tokens)；缺失返回 (0, 0)。
 
     OpenAI 兼容 /embeddings 响应携带 usage.prompt_tokens / total_tokens；
-    部分本地服务不返回（此时不记账）。
+    部分本地服务（如 LM Studio）不返回或全报 0——此时 tokens 记 0，
+    但调用次数照常计入（见 _record）。
     """
     if not isinstance(raw, dict):
         return 0, 0
@@ -67,12 +68,15 @@ class EmbeddingClient:
         return h
 
     def _record(self, scene: str, raw: Any) -> None:
-        """把 Embedding 响应的 usage 交给记录器；失败只记日志不影响主流程。"""
+        """把每次嵌入调用交给记录器；失败只记日志不影响主流程。
+
+        请求次数必记：服务上报非零 usage 就记真实 tokens；不上报或报 0
+        时 tokens 记 0——用量页仍能看到「检索向量化 / 记忆索引」等场景
+        的调用次数，避免本地服务（如 LM Studio）的嵌入消耗完全隐形。
+        """
         if self._record_usage is None:
             return
         prompt, total = _extract_usage(raw)
-        if not (prompt or total):
-            return
         try:
             self._record_usage(scene, self.model, prompt, 0, total, 0)
         except Exception:  # noqa: BLE001 — 记账失败绝不影响检索/回填主流程

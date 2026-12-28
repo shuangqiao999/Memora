@@ -148,6 +148,21 @@ def test_store_daily_window_and_recent(store):
     assert recent[0]["id"] > recent[1]["id"]  # 新→旧
 
 
+def test_store_zero_usage_rows_count_in_calls(store):
+    """零用量行（嵌入服务不上报 tokens）计入场景调用次数。"""
+    store.record("embed_search", "emb", 0, 0, 0)
+    store.record("embed_index", "emb", 0, 0, 0)
+    store.record("chat", "m", 100, 50, 150)
+    s = store.summary()
+    assert s["totals"]["calls"] == 3
+    assert s["totals"]["total_tokens"] == 150
+    scenes = {x["scene"]: x for x in s["scenes"]}
+    assert scenes["embed_search"]["calls"] == 1
+    assert scenes["embed_search"]["total_tokens"] == 0
+    assert scenes["embed_index"]["calls"] == 1
+    assert scenes["embed_index"]["total_tokens"] == 0
+
+
 # ── LLMClient 记录接线 ──────────────────────────────────────
 
 async def test_chat_records_usage_with_scene(monkeypatch):
@@ -294,7 +309,8 @@ async def test_embed_records_usage(monkeypatch):
     assert recorded == [("embed_search", "emb", 8, 0, 8, 0)]
 
 
-async def test_embed_no_usage_no_record(monkeypatch):
+async def test_embed_no_usage_still_counts_call(monkeypatch):
+    """响应无 usage 字段：tokens 记 0，但请求次数必记（次数必记契约）。"""
     def handler(request):
         return httpx.Response(200, json={"data": [{"embedding": [0.1]}]})
 
@@ -302,8 +318,23 @@ async def test_embed_no_usage_no_record(monkeypatch):
     recorded: list[tuple] = []
     client = EmbeddingClient("http://svc/v1", model="emb",
                              record_usage=lambda *a: recorded.append(a))
-    await client.embed(["你好"])
-    assert recorded == []
+    await client.embed(["你好"], scene="embed_index")
+    assert recorded == [("embed_index", "emb", 0, 0, 0, 0)]
+
+
+async def test_embed_zero_usage_still_counts_call(monkeypatch):
+    """LM Studio 特征：usage 字段在但全 0——同样记次数、tokens 记 0。"""
+    def handler(request):
+        return httpx.Response(200, json={
+            "data": [{"embedding": [0.1, 0.2]}],
+            "usage": {"prompt_tokens": 0, "total_tokens": 0}})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_client(handler))
+    recorded: list[tuple] = []
+    client = EmbeddingClient("http://svc/v1", model="emb",
+                             record_usage=lambda *a: recorded.append(a))
+    await client.embed(["你好"], scene="embed_search")
+    assert recorded == [("embed_search", "emb", 0, 0, 0, 0)]
 
 
 # ── API 路由 ────────────────────────────────────────────────

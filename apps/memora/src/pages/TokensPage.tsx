@@ -100,7 +100,7 @@ export default function TokensPage({
         <div className="card">
           <SectionTitle
             title="Token 用量"
-            desc="记录每次模型调用的真实消耗（输入 / 输出 / 思考），覆盖全部场景。模型服务未返回用量信息的调用不计入。"
+            desc="记录每次模型调用的真实消耗（输入 / 输出 / 思考），覆盖全部场景。调用次数必记；tokens 以模型服务上报为准，未上报的场景（如部分本地嵌入服务）记 0。"
             right={
               <button className="btn-ghost" onClick={load} disabled={loading}>
                 {loading ? "加载中…" : "刷新"}
@@ -262,8 +262,9 @@ export default function TokensPage({
 
         <p className="text-[11px] text-slate-600 leading-relaxed px-1">
           用量统计仅保存在本机，不随备份导出；「思考」为模型服务返回的推理
-          token 部分（输出 tokens 的子集），部分服务不返回该项；用量统计随
-          隐私中心「删除全部数据」一并清空。
+          token 部分（输出 tokens 的子集），部分服务不返回该项。嵌入（向量
+          化）调用即使服务未上报 tokens 也计入请求次数；用量统计随隐私中心
+          「删除全部数据」一并清空。
         </p>
       </div>
     </div>
