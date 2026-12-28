@@ -45,7 +45,10 @@ def main() -> None:
             import ctypes
 
             with contextlib.suppress(Exception):
-                ctypes.windll.kernel32.SetConsoleTitleW(
+                # getattr 取 windll：Windows 专属属性，Linux 的 typeshed
+                # 不含它（mypy attr-defined）；非 Windows 上 AttributeError
+                # 由下方 suppress 吞掉，运行时语义不变
+                getattr(ctypes, "windll").kernel32.SetConsoleTitleW(
                     "Memora 本地服务（关闭此窗口即可退出）")
             print("=" * 52)
             print("  Memora 正在启动：http://127.0.0.1:"
