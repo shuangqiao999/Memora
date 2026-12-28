@@ -87,7 +87,11 @@ class MemoraConfig:
         # LLM 语义安检：部署级强制开关（用户开关在隐私设置 safety_llm_check，
         # 两者取或）；超时即放弃语义结果、回退关键词基线，绝不阻断聊天。
         self.safety_llm_check = os.getenv("MEMORA_SAFETY_LLM", "0") == "1"
-        self.safety_llm_timeout = float(os.getenv("MEMORA_SAFETY_LLM_TIMEOUT", "8.0"))
+        # 超时默认 20s（原 8s）：本地模型网关在重负载（如刚完成图片理解）后
+        # 可能数十秒不响应，过短的超时会让探测被客户端取消——网关日志留下
+        # 「错误请求」、消息白等一段才开讲。放宽后多数慢响应能正常完成；
+        # 仍可用环境变量 MEMORA_SAFETY_LLM_TIMEOUT 覆盖。
+        self.safety_llm_timeout = float(os.getenv("MEMORA_SAFETY_LLM_TIMEOUT", "20.0"))
 
         # ── LLM 容错（参照 StrategyForge core/config.py 模式）──
         self.llm_max_retries = int(os.getenv("MEMORA_LLM_MAX_RETRIES", "3"))
