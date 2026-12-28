@@ -5,7 +5,7 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.17.0] - 2026-12-28
 
 ### 新增
 - **危机求助资源卡**：中级危机命中时也下发求助资源事件（与高级
