@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { IntimacyState, PersonaIdentity, PersonaProfile, PersonaVersion } from "../types";
 import { Badge, EmptyState, SectionTitle, formatTime } from "../components";
@@ -314,6 +314,43 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
     }
   };
 
+  // ── 人格卡导出/导入（v0.15.0）：换机/分享用，.memora 文件（JSON 内容）──
+  const cardFileRef = useRef<HTMLInputElement>(null);
+
+  const exportCard = async (item: PersonaIdentity) => {
+    if (idBusy) return;
+    setIdBusy(true);
+    try {
+      await api.exportPersonaCard(item.persona_id);
+      showToast("ok", `已导出「${item.name}」的人格卡（.memora 文件）`);
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setIdBusy(false);
+    }
+  };
+
+  const importCardFile = async (file: File) => {
+    if (idBusy) return;
+    setIdBusy(true);
+    try {
+      let card: unknown;
+      try {
+        card = JSON.parse(await file.text());
+      } catch {
+        showToast("err", "文件不是有效的 JSON，请选择 Memora 人格卡（.memora）文件");
+        return;
+      }
+      const r = await api.importPersonaCard(card);
+      showToast("ok", `已导入人格「${r.identity.name}」，可在列表中切换使用`);
+      await refreshIdentities();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setIdBusy(false);
+    }
+  };
+
   if (!form || !persona) {
     return (
       <div className="flex-1 flex items-center justify-center">
@@ -440,6 +477,14 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
                   >
                     重命名
                   </button>
+                  <button
+                    className="btn-ghost !py-1 text-xs shrink-0"
+                    disabled={idBusy}
+                    onClick={() => exportCard(item)}
+                    title="导出人格卡（.memora 文件）：换机/分享用。含人格设定与用户偏好、记忆摘要，分享前请留意"
+                  >
+                    导出
+                  </button>
                   {identities.length > 1 && (
                     <button
                       className="btn-ghost !py-1 text-xs shrink-0 !text-rose-400 hover:!text-rose-300"
@@ -472,6 +517,30 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
               >
                 ＋ 新建
               </button>
+              {/* 人格卡导入（v0.15.0）：.memora 文件 → 一律建为新人格 */}
+              <button
+                className="btn-ghost !py-1.5 text-xs shrink-0"
+                disabled={idBusy || identities.length >= 8}
+                onClick={() => cardFileRef.current?.click()}
+                title="导入人格卡（.memora 文件）：会建为新人格，不影响现有人格"
+              >
+                📥 导入人格卡
+              </button>
+              <input
+                ref={cardFileRef}
+                type="file"
+                accept=".memora,.json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = ""; // 清空选择，允许重选同一文件
+                  if (f) importCardFile(f);
+                }}
+              />
+            </div>
+            <div className="text-[11px] text-slate-600 leading-relaxed">
+              人格卡含人格设定、用户偏好与记忆摘要，分享给他人前请留意内容；
+              导入一律建为新人格，不覆盖现有数据，也不改变当前使用中的人格。
             </div>
             {identities.length >= 8 && (
               <div className="text-[11px] text-slate-600">

@@ -573,6 +573,71 @@ class PersonaService:
                             object_id=persona_id, detail={"name": name})
         return ok
 
+    def export_card(self, persona_id: str) -> dict:
+        """导出单个人格卡（v0.15.0）：换机/分享用，纯本机文件。
+
+        只含人格本身：目录名称 + 人格档案 + 锁定字段；不含聊天记录、
+        记忆、版本历史与待确认提议（完整数据备份见隐私中心 /data/export）。
+        注意：人格档案含用户偏好与记忆摘要，分享前请留意内容。
+        """
+        catalog = {it["persona_id"]: it for it in self._store.list_catalog()}
+        if persona_id not in catalog:
+            raise ValueError("人格不存在")
+        prof = self._store.get_profile(persona_id)
+        if not prof or not prof.get("persona"):
+            raise ValueError("人格档案不存在")
+        return {
+            "format": "memora-persona-card",
+            "version": 1,
+            "app": "Memora",
+            "exported_at": _now(),
+            "persona_id": persona_id,
+            "name": str(catalog[persona_id].get("name") or ""),
+            "persona": copy.deepcopy(prof["persona"]),
+            "locked_fields": list(prof.get("locked_fields") or []),
+        }
+
+    def import_card(self, card: Any) -> dict:
+        """导入人格卡（v0.15.0）：一律建为新人格，绝不覆盖现有。
+
+        复用备份导入路径（import_identities，新 ID、不动现有数据）；
+        导入不改变当前激活人格（导入后可在人格页手动切换）。名称与
+        现有人格重复时自动加「（导入）」后缀。返回新人格的目录条目。
+        """
+        if not isinstance(card, dict):
+            raise ValueError("人格卡数据无效")
+        if card.get("format") != "memora-persona-card":
+            raise ValueError("这不是 Memora 人格卡文件")
+        persona = card.get("persona")
+        if not isinstance(persona, dict) or not persona:
+            raise ValueError("人格卡缺少人格档案")
+        if self._store.count_catalog() >= self.MAX_PERSONAS:
+            raise ValueError(f"最多支持 {self.MAX_PERSONAS} 个人格")
+        prev_active = self._store.get_active_id()
+        name = str(card.get("name") or "").strip()[:24] or "导入的人格"
+        existing = {str(it.get("name") or "")
+                    for it in self._store.list_catalog()}
+        if name in existing:
+            name = f"{name}（导入）"[:24]
+        old_pid = str(card.get("persona_id") or "local")
+        pid_map = self.import_identities([{
+            "persona_id": old_pid,
+            "name": name,
+            "persona": persona,
+            "locked_fields": card.get("locked_fields") or [],
+            "is_active": False,
+        }])
+        new_pid = pid_map.get(old_pid)
+        if not new_pid:
+            raise ValueError("人格卡导入失败")
+        # 导入不改变当前人格：切回原激活人格（备份导入路径会激活导入项）
+        self._store.set_active(prev_active)
+        entry = next((it for it in self._store.list_catalog()
+                      if it["persona_id"] == new_pid), {})
+        self._audit.add("persona.card_imported", object_type="persona",
+                        object_id=new_pid, detail={"name": name})
+        return entry
+
     def activate_identity(self, persona_id: str) -> dict | None:
         """切换激活人格（聊天/人格卡/提议全部跟随）；不存在返回 None。"""
         if not self._store.set_active(persona_id):
@@ -646,7 +711,10 @@ class PersonaService:
             except (TypeError, ValueError):
                 imported["version"] = 1
             imported["updated_at"] = _now()
-            self._store.save_profile(imported, user_id=pid)
+            # locked_fields：人格卡导入携带（v0.15.0）；旧备份无此键 → []，
+            # 与旧行为一致（save_profile 对 None/[] 同样落空列表）
+            self._store.save_profile(imported, user_id=pid,
+                                     locked_fields=e.get("locked_fields") or [])
             self._store.add_version(imported, [], "来自备份导入",
                                     operator="system", user_id=pid)
             name = str(e.get("name") or "").strip()[:24] or "导入的人格"

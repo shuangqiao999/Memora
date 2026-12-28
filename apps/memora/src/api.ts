@@ -226,6 +226,41 @@ export const api = {
       `/persona/identities/${encodeURIComponent(id)}`,
       { method: "DELETE" },
     ),
+  // 人格卡导出/导入（v0.15.0）：.memora 文件（JSON 内容），换机/分享用
+  exportPersonaCard: async (personaId: string) => {
+    const res = await fetch(
+      `${API_BASE}/persona/identities/${encodeURIComponent(personaId)}/card`,
+      { headers: { ...authHeaders() } });
+    if (!res.ok) {
+      let msg = `导出失败（HTTP ${res.status}）`;
+      try {
+        const data = await res.json();
+        if (data?.detail) msg = String(data.detail);
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get("Content-Disposition") || "";
+    let filename = "memora-persona.memora";
+    const star = disposition.match(/filename\*=UTF-8''([^;]+)/);
+    if (star) {
+      try { filename = decodeURIComponent(star[1]); } catch { /* 保持默认 */ }
+    } else {
+      const m = disposition.match(/filename="?([^"]+)"?/);
+      if (m) filename = m[1];
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+  importPersonaCard: (card: unknown) =>
+    req<{ identity: PersonaIdentity; active_id: string }>(
+      "/persona/identities/import-card",
+      { method: "POST", body: JSON.stringify(card) },
+    ),
 
   // 亲密度（只读：LLM 按最近聊天内容自动评估，不可手动修改）
   getIntimacy: () => req<IntimacyState>("/intimacy"),

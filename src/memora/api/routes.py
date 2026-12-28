@@ -8,6 +8,7 @@ import json
 import logging
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -698,6 +699,48 @@ async def delete_persona_identity(persona_id: str, request: Request):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"ok": True, "active_id": svc.personas.get_active_id()}
+
+
+@router.get("/persona/identities/{persona_id}/card")
+async def export_persona_card(persona_id: str, request: Request):
+    """导出人格卡（v0.15.0）：.memora 文件（JSON 内容），换机/分享用。
+
+    只含人格档案与锁定字段，不含聊天记录/记忆/版本历史；档案含用户
+    偏好与记忆摘要，前端导出前有分享提示。
+    """
+    svc = _svc(request)
+    try:
+        card = svc.persona_service.export_card(persona_id)
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    filename = f"memora-persona-{card.get('name') or persona_id}.memora"
+    payload = json.dumps(card, ensure_ascii=False, indent=2)
+    # 中文文件名按 RFC 5987 编码；ASCII 回退名保证旧客户端兼容
+    return Response(
+        content=payload.encode("utf-8"),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition":
+                 f"attachment; filename=\"memora-persona.memora\"; "
+                 f"filename*=UTF-8''{quote(filename)}"})
+
+
+@router.post("/persona/identities/import-card")
+async def import_persona_card(request: Request):
+    """导入人格卡（v0.15.0）：请求体为 .memora 文件 JSON 原文。
+
+    一律建为新人格（不覆盖现有）；不改变当前激活人格。
+    """
+    svc = _svc(request)
+    try:
+        card = await request.json()
+    except Exception:
+        raise HTTPException(400, "文件不是有效的 JSON（请选择 Memora 人格卡文件）") from None
+    try:
+        entry = svc.persona_service.import_card(card)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"identity": entry,
+            "active_id": svc.personas.get_active_id()}
 
 
 # ── 用户画像（v0.7.0：聚合已确认记忆生成候选，用户确认后注入）──
