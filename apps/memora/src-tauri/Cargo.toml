@@ -1,6 +1,6 @@
 [package]
 name = "memora"
-version = "0.17.2"
+version = "0.17.3"
 description = "Memora — 记忆伴侣（聊天陪伴式 AI 工具）"
 edition = "2021"
 
