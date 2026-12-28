@@ -268,6 +268,29 @@ class SessionStore:
             "AND status != 'deleted'", (session_id, after_rowid)).fetchone()
         return int(row["c"]) if row else 0
 
+    def message_stats_since(self, cutoff: str,
+                            late_night_until: int = 6) -> dict:
+        """统计 cutoff 以来的消息活动（v0.15.0：依赖平衡提醒）。
+
+        cutoff 为 ISO 时间戳（字符串比较，与留存清理同口径）；返回用户
+        消息数、深夜（0 点至 late_night_until 点）用户消息数与有消息的
+        天数。只统计未删除消息；无痕会话本就不落消息，天然不计入。
+        """
+        row = self._conn.execute(
+            "SELECT "
+            "SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) AS user_msgs,"
+            "SUM(CASE WHEN role = 'user'"
+            " AND CAST(substr(created_at, 12, 2) AS INTEGER) < ?"
+            " THEN 1 ELSE 0 END) AS late_night,"
+            "COUNT(DISTINCT substr(created_at, 1, 10)) AS days"
+            " FROM messages WHERE created_at >= ? AND status != 'deleted'",
+            (late_night_until, cutoff)).fetchone()
+        return {
+            "user_messages": int(row["user_msgs"] or 0) if row else 0,
+            "late_night_messages": int(row["late_night"] or 0) if row else 0,
+            "days_with_messages": int(row["days"] or 0) if row else 0,
+        }
+
     def last_message_rowid(self, session_id: str) -> int:
         row = self._conn.execute(
             "SELECT MAX(id) AS m FROM messages WHERE session_id = ?",

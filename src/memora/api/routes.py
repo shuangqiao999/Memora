@@ -18,6 +18,7 @@ from ..bot import qq_bot
 from ..core import crypto, providers
 from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient, LLMError, fetch_model_list
+from ..services import companion_service
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["memora"])
@@ -39,6 +40,7 @@ _SETTINGS_KEYS = {
     "quiet_hours_enabled": bool,      # 静默时段开关（v0.15.0）
     "quiet_hours_start": str,         # 静默开始 HH:MM
     "quiet_hours_end": str,           # 静默结束 HH:MM
+    "balance_reminder_enabled": bool,  # 依赖平衡提醒开关（v0.15.0）
     "tts_voice": str,                 # 语音朗读音色（空 = 系统默认）
     "vision_enabled": bool,           # 图片理解开关（v0.10.0：桌面/QQ 共用）
     "asr_enabled": bool,              # 本地语音识别开关（v0.11.0：桌面/QQ 共用）
@@ -270,6 +272,15 @@ async def delete_important_date(date_id: str, request: Request):
     svc.audit.add("dates.deleted", object_type="important_date",
                   object_id=date_id, actor="user")
     return {"ok": True}
+
+
+# ── 陪伴统计（v0.15.0）：依赖平衡提醒 ──
+
+@router.get("/companion/balance")
+async def companion_balance(request: Request):
+    """依赖平衡提醒：近 7 天统计 + 温和提醒（纯本地规则，零模型消耗）。"""
+    svc = _svc(request)
+    return companion_service.weekly_report(svc)
 
 
 # ── 后台任务死信（v0.6.0）：重试超限的 outbox 任务人工处置 ──

@@ -78,6 +78,9 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
   const [dRecurring, setDRecurring] = useState(true);
   const [dNote, setDNote] = useState("");
   const [datesBusy, setDatesBusy] = useState(false);
+  // v0.15.0：依赖平衡提醒（默认开启；深夜/依赖信号达阈值时聊天页顶部
+  // 显示可关闭卡片，纯本地统计零模型消耗）
+  const [balanceEnabled, setBalanceEnabled] = useState(true);
   const [voices, setVoices] = useState<TTSVoice[]>([]);
   const [ttsSupported, setTtsSupported] = useState(false);
   const [ttsVoice, setTtsVoice] = useState("");
@@ -182,6 +185,8 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
         setQuietEnabled(!!s.quiet_hours_enabled);
         setQuietStart(s.quiet_hours_start || "23:00");
         setQuietEnd(s.quiet_hours_end || "07:00");
+        // 默认开启：旧库未播种该键时 undefined 也按开启处理
+        setBalanceEnabled(s.balance_reminder_enabled !== false);
         setTtsVoice(s.tts_voice || "");
       } catch {
         /* ignore */
@@ -1098,6 +1103,31 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
                   })}
                 </div>
               )}
+            </div>
+
+            {/* 依赖平衡提醒（v0.15.0）：深夜/依赖信号达阈值时温和提醒 */}
+            <div className="space-y-2 border-t border-slate-800 pt-3">
+              <label className="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="accent-amber-500"
+                  checked={balanceEnabled}
+                  onChange={(e) => {
+                    setBalanceEnabled(e.target.checked);
+                    patchProactive(
+                      { balance_reminder_enabled: e.target.checked },
+                      e.target.checked
+                        ? "已开启依赖平衡提醒" : "已关闭依赖平衡提醒",
+                    );
+                  }}
+                />
+                依赖平衡提醒
+              </label>
+              <div className="text-[11px] text-slate-500 leading-relaxed pl-6">
+                最近 7 天深夜聊天较多、或出现依赖信号时，在聊天页顶部显示一张
+                温和的提醒卡（可关闭，本周不再提示）。纯本地统计生成，零模型
+                消耗；可在这里永久关闭。
+              </div>
             </div>
 
             {/* 语音朗读音色 */}

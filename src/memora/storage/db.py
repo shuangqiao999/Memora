@@ -252,6 +252,7 @@ DEFAULT_SETTINGS: dict = {
     "quiet_hours_enabled": False,   # 静默时段开关（v0.15.0：期间主动关心与通知顺延）
     "quiet_hours_start": "23:00",   # 静默开始时间（HH:MM，支持跨午夜）
     "quiet_hours_end": "07:00",     # 静默结束时间（HH:MM）
+    "balance_reminder_enabled": True,  # 依赖平衡提醒开关（v0.15.0：深夜/依赖信号达阈值时温和提醒，可关）
     "tts_voice": "",               # 语音朗读音色（v0.9.0：空 = 系统默认中文音色）
     "vision_enabled": True,        # 图片理解（v0.10.0：图片转文字描述后进入对话；桌面/QQ 共用，默认开）
     "asr_enabled": True,           # 本地语音识别（v0.11.0：sherpa-onnx 全离线；桌面麦克风输入与 QQ 语音兜底共用，默认开）

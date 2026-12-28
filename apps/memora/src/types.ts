@@ -161,11 +161,31 @@ export interface PrivacySettings {
   quiet_hours_enabled: boolean;
   quiet_hours_start: string;
   quiet_hours_end: string;
+  // v0.15.0：依赖平衡提醒（深夜/依赖信号达阈值时聊天页顶部温和提醒；可关）
+  balance_reminder_enabled: boolean;
   tts_voice: string;
   // v0.10.0：图片理解（图片转文字描述后进入对话；桌面与 QQ 共用）
   vision_enabled: boolean;
   // v0.11.0：本地语音识别（sherpa-onnx 全离线；麦克风听写与 QQ 语音兜底）
   asr_enabled: boolean;
+}
+
+// 依赖平衡提醒（v0.15.0）：近 7 天统计 + 温和提醒（纯本地规则，零模型消耗）
+export interface BalanceReminder {
+  key: string;   // late_night（深夜关怀）| dependency（依赖关怀）
+  text: string;
+}
+
+export interface BalanceReport {
+  enabled: boolean;
+  stats: {
+    user_messages: number;
+    late_night_messages: number;
+    days_with_messages: number;
+    dependency_flags: number;
+    window_days: number;
+  };
+  reminders: BalanceReminder[];
 }
 
 export interface AuditEvent {

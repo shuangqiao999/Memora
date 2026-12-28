@@ -1,9 +1,9 @@
 // ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
 import type {
-  ActiveIdentity, AuditEvent, ChatDoneEvent, ChatMemoryRef, ChatMetaEvent,
-  DeadJob, EmbeddingConfig, ImportReport, ImportantDate, IntimacyState,
-  LLMConfig, MemoryItem, MemoryGraph, MemoryStats, MessageSearchResult,
-  PersonaIdentity, PersonaProfile,
+  ActiveIdentity, AuditEvent, BalanceReport, ChatDoneEvent, ChatMemoryRef,
+  ChatMetaEvent, DeadJob, EmbeddingConfig, ImportReport, ImportantDate,
+  IntimacyState, LLMConfig, MemoryItem, MemoryGraph, MemoryStats,
+  MessageSearchResult, PersonaIdentity, PersonaProfile,
   PersonaSuggestion, PersonaVersion, PrivacySettings, TTSVoice, TokenUsage,
   UserProfileRow, UserProfileView, ProviderDef, QQConfig,
   SafetyResources, SessionItem, MessageItem, Stats,
@@ -321,6 +321,9 @@ export const api = {
     req<{ ok: boolean }>(`/dates/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+
+  // 依赖平衡提醒（v0.15.0）：近 7 天统计 + 温和提醒
+  getBalanceReport: () => req<BalanceReport>("/companion/balance"),
 
   // 模型配置
   listProviders: () =>

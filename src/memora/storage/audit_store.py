@@ -99,3 +99,11 @@ class AuditStore:
         row = self._conn.execute(
             "SELECT COUNT(*) AS c FROM audit_events").fetchone()
         return int(row["c"]) if row else 0
+
+    def count_since(self, event_type: str, cutoff: str) -> int:
+        """统计 cutoff 以来某类事件的次数（v0.15.0：依赖平衡提醒）。"""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM audit_events"
+            " WHERE event_type = ? AND created_at >= ?",
+            (event_type, cutoff)).fetchone()
+        return int(row["c"]) if row else 0

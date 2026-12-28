@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, streamChat } from "../api";
 import type {
-  ChatMemoryRef, IntimacyState, MessageItem, MessageSearchResult,
+  BalanceReport, ChatMemoryRef, IntimacyState, MessageItem, MessageSearchResult,
   PersonaProfile, PrivacySettings, SafetyResources, SessionItem,
 } from "../types";
 import { EmptyState, formatTime } from "../components";
@@ -34,6 +34,14 @@ const TONE_OPTIONS = [
   { value: "concise", label: "简洁直接" },
 ];
 
+// v0.15.0：本周一（YYYY-MM-DD，本地时区）——依赖平衡提醒卡的「不再提示」
+// 按周记录（localStorage 仅本机），下周自动恢复
+function weekMondayKey(): string {
+  const d = new Date();
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 // 检索路径标签（v0.6.0 检索解释面板）：把召回原因翻成用户语言
 function retrievalPathLabel(reason?: ChatMemoryRef["reason"]): string {
   if (!reason?.path) return "记忆命中";
@@ -64,6 +72,18 @@ export default function ChatPage({
   const [crisis, setCrisis] = useState<SafetyResources | null>(null);
   // v0.15.0：常驻求助入口——手动打开危机资源卡（资源首次加载后缓存）
   const [helpRes, setHelpRes] = useState<SafetyResources | null>(null);
+  // v0.15.0：依赖平衡提醒卡（深夜/依赖信号达阈值时顶部温和提醒；可按周关闭）
+  const [balance, setBalance] = useState<BalanceReport | null>(null);
+  const [balanceDismissed, setBalanceDismissed] = useState(
+    () => {
+      try {
+        return localStorage.getItem("memora_balance_dismissed")
+          === weekMondayKey();
+      } catch {
+        return false;
+      }
+    },
+  );
   const [notice, setNotice] = useState<string>("");
   const [intimacy, setIntimacy] = useState<IntimacyState | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -101,6 +121,25 @@ export default function ChatPage({
       .catch(() => { if (alive) setAsrStatus({ available: false, enabled: false }); });
     return () => { alive = false; };
   }, [settings?.asr_enabled]);
+
+  // v0.15.0：依赖平衡提醒探测（页面进入时一次；切页即重挂载自动重取）。
+  // 关闭状态按周记在 localStorage，下周自动恢复；失败静默
+  useEffect(() => {
+    let alive = true;
+    api.getBalanceReport()
+      .then((r) => { if (alive) setBalance(r); })
+      .catch(() => { /* 后端未就绪时静默 */ });
+    return () => { alive = false; };
+  }, []);
+
+  const dismissBalance = () => {
+    try {
+      localStorage.setItem("memora_balance_dismissed", weekMondayKey());
+    } catch {
+      /* 隐私模式下 localStorage 不可用：仅本次隐藏 */
+    }
+    setBalanceDismissed(true);
+  };
 
   // 组件卸载兜底释放麦克风
   useEffect(() => () => recorderRef.current?.dispose(), []);
@@ -654,6 +693,34 @@ export default function ChatPage({
                 {crisis.disclaimer}
               </div>
             )}
+          </div>
+        )}
+
+        {/* 依赖平衡提醒（v0.15.0）：深夜/依赖信号达阈值时的温和提醒 */}
+        {balance && balance.enabled && balance.reminders.length > 0
+          && !balanceDismissed && (
+          <div className="mx-3 mt-3 p-3.5 rounded-xl bg-amber-950/40 border border-amber-900/60 text-sm">
+            <div className="flex items-start justify-between gap-2">
+              <div className="font-medium text-amber-200">
+                🫂 本周小提醒
+              </div>
+              <button
+                onClick={dismissBalance}
+                title="知道了，本周不再提示"
+                className="text-amber-400/70 hover:text-amber-200 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+            <ul className="mt-2 space-y-1.5 text-amber-100/80 text-[13px] leading-relaxed">
+              {balance.reminders.map((r) => (
+                <li key={r.key}>· {r.text}</li>
+              ))}
+            </ul>
+            <div className="mt-2 text-[11px] text-amber-500/60">
+              由最近 {balance.stats.window_days} 天的本机聊天统计生成（零模型
+              消耗）；可在「设置 → 陪伴与语音」关闭
+            </div>
           </div>
         )}
 
