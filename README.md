@@ -32,6 +32,9 @@ Memora 是一款以**长期记忆**与**动态人格**为核心的情感陪伴�
 | 📔 陪伴月报 | 「陪伴」页按月聚合：消息数/深夜聊天/活跃天数/新会话、心情分布、记忆新增（总数+已确认）、亲密度首末变化、重要日子与 Token 消耗——**纯本地统计、零模型消耗** |
 | 🔊 语音朗读 | AI 回复一键朗读：Windows 系统自带语音（System.Speech）**完全离线合成**；音色可选、可试听；文本经编码传递防注入 |
 | 🎤 语音输入 | 聊天页麦克风按钮语音听写：sherpa-onnx **本地离线识别**（模型随安装包分发，录音不出这台电脑），转写文本填入输入框可编辑后发送；QQ 语音消息**默认本地识别**（自动下载平台已转好的 WAV 后本机转写，仍不新增外发路径），本地不可用时回退平台原生转写；「隐私与设置」有总开关 |
+| 🗣️ 语音陪伴模式 | 聊天页「🗣️」一键陪伴：说一句话**自动发送**（sherpa-onnx 本机识别）、AI 回复**自动朗读**（System.Speech 离线合成）、读完**自动继续听**——严格串行、朗读期间麦克风关闭，杜绝自对话回环；连续几次空识别自动退出；不落盘、不持久化（刷新或离开聊天页即回到关闭态） |
+| 🐣 桌面宠物 | 仅桌面版：设置开启（默认关）后屏幕右下角住着一只透明置顶小鸡窗口——可拖着走、点它冒暖心话、安静久了打瞌睡；**零模型消耗、不联网、不读取任何聊天数据** |
+| 🤫 耳语 | 仅桌面版：任意界面按 **Ctrl+Alt+M** 弹出速记小窗，写一句回车直达最近聊天的桌面会话（无则新建），回复在小窗内流式显示、发送成功自动隐藏；走正常聊天管道（记忆/安检/留存策略全生效） |
 | 🖼️ 图片理解 | 桌面聊天页与 QQ 机器人都能发图片：图片先由**聊天模型转成文字描述**再进入对话（安检/记忆/人格照常生效），**原图不保存**；「隐私与设置」有总开关，关闭后图片被忽略并明示告知 |
 | 🔎 聊天体验 | 全局消息搜索（跨全部会话检索原文、点击直达会话）· 最后一条回复可**重新生成**（旧回复软删除不重复落库）· 会话可导出 **Markdown** 文件纪念分享 · **话题连续性**：自动参考近 7 天同人格会话的滚动摘要作自然衔接（提示词明示不主动罗列；复用既有摘要，零新增存储、零额外模型调用；无痕会话与不记忆模式不读取） |
 | 🔌 模型可替换 | OpenAI 兼容适配层：DeepSeek / Kimi / 智谱 / 阿里云百炼 / 硅基流动 / 火山 / 千帆 / 混元 / OpenAI / Ollama / LM Studio / 自定义；**备用模型降级链**（最多 3 个）：主模型调用失败（网络/限流/服务端错误）时按序自动切换，流式仅在尚未输出内容时切换（已开始输出不重发），备用地址/Key 可复用主模型配置 |
@@ -192,6 +195,7 @@ cd apps\memora; npm run tauri -- build
 - 点 × 最小化到系统托盘，托盘菜单可「显示窗口 / 退出」；
 - 本地服务由壳以 sidecar 方式静默拉起；壳退出时经 Windows Job Object 自动回收后端（杜绝孤儿进程占用 8700）；
 - 正式构建内置**后端健康看门狗**：每 15 秒探测本地服务，连续 3 次失败自动重启（最多连续 5 次防风暴），界面自动重新连接；诊断见 launcher.log；
+- 桌面专属功能（v0.17.0）：🐣 **桌面宠物**（设置开启后右下角透明置顶小鸡窗口，可拖动/点击/打瞌睡）与 ⚡ **全局快捷键耳语**（Ctrl+Alt+M 唤起速记小窗）——均由壳内轮询线程管理，设置页开关即时生效（关闭耳语即注销快捷键；后端未就绪时按快捷键弹托盘提示稍后重试）；
 - 重复启动自动聚焦已有窗口（单实例）；启动诊断日志在 `%LOCALAPPDATA%\Memora\logs\launcher.log`；
 - 「设置」页「关于与更新」卡片可检查 GitHub Releases 上的新版本：已是最新则提示；发现新版本显示版本号与下载地址（一键复制）；升级不丢失数据（数据库与加密密钥保留在 `%LOCALAPPDATA%\Memora`）；
 - 用户数据保存在 `%LOCALAPPDATA%\Memora\`（可用 `MEMORA_DATA_DIR` 覆盖）；
@@ -201,7 +205,7 @@ cd apps\memora; npm run tauri -- build
 
 ```bash
 pip install -e ".[dev]"
-pytest                 # 653 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格与数据隔离、人格卡导出导入）/亲密度（含平滑限幅）/用户画像（含删除后重生成、预算余量与来源记忆多样性选择回归）/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件、本地识别优先、SDK 字段补丁、媒体不落盘与表情标记解析、推送结果审计）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client（含空输出扩预算重试）/来源记忆多样性选择（MMR）/备份导入/全局搜索/重新生成/主动关心（最近会话投递与 QQ 推送、指定投递会话回退、静默时段）/重要日子（存储/闰年/API 全链路）/依赖平衡提醒（统计口径/阈值/审计计数）/Token 用量统计（解析/聚合/流式采集/降级）/TTS/Markdown 导出/图片理解/本地语音识别（含内存释放回归）/心情日历（打卡/活动标注/月历聚合/审计）/陪伴月报（窗口聚合）/记忆时间线与那年今日/话题连续性（提示词注入与隐私门槛）/模型降级链（chat 与流式切换/连通性链式探测/配置回环）/定时自动备份（保留策略/防路径穿越/调度语义/清空联动）
+pytest                 # 670 项：安全/语义安检/规则/记忆（含冲突裁决）/作用域与无痕/人格（含多人格与数据隔离、人格卡导出导入）/亲密度（含平滑限幅）/用户画像（含删除后重生成、预算余量与来源记忆多样性选择回归）/编排/图谱/混合检索（含检索解释）/QQ 机器人（含图片语音附件、本地识别优先、SDK 字段补丁、媒体不落盘与表情标记解析、推送结果审计）/日志脱敏/任务死信/记忆质量基线/API/token 鉴权/llm_client（含空输出扩预算重试）/来源记忆多样性选择（MMR）/备份导入/全局搜索/重新生成/主动关心（最近会话投递与 QQ 推送、指定投递会话回退、静默时段）/重要日子（存储/闰年/API 全链路）/依赖平衡提醒（统计口径/阈值/审计计数）/Token 用量统计（解析/聚合/流式采集/降级）/TTS/Markdown 导出/图片理解/本地语音识别（含内存释放回归）/心情日历（打卡/活动标注/月历聚合/审计）/陪伴月报（窗口聚合）/记忆时间线与那年今日/话题连续性（提示词注入与隐私门槛）/模型降级链（chat 与流式切换/连通性链式探测/配置回环）/定时自动备份（保留策略/防路径穿越/调度语义/清空联动）/桌面宠物与耳语（设置回环/鉴权豁免/读后即清/token 注入路由/无产物 404）
 ruff check src tests scripts   # lint 零容忍门禁（CI 同步执行）
 mypy                        # 类型检查（storage / crypto / llm_client / vision / asr 严格模式，CI 同步执行）
 ```
@@ -218,12 +222,14 @@ mypy                        # 类型检查（storage / crypto / llm_client / vis
 | 人格 | `GET/PATCH /persona`（附当前激活分人格信息）· `GET /persona/versions` · `POST /persona/rollback` · `POST /persona/locks` · `POST /persona/suggestions/{id}/approve\|reject` · `GET/POST /persona/identities`（分人格目录/新建）· `PATCH /persona/identities/{id}`（重命名）· `POST /persona/identities/{id}/activate`（切换）· `DELETE /persona/identities/{id}`（级联物理删除其记忆/会话/亲密度/画像，最后一个人格拒删）· `GET /persona/identities/{id}/card`（导出 .memora 人格卡）· `POST /persona/identities/import-card`（导入人格卡，一律建为新人格） |
 | 亲密度 | `GET /intimacy`（当前值，只读）· `GET /intimacy/history`（评估历史）——LLM 按最近聊天内容自动评估，无写入接口 |
 | 用户画像 | `GET /profile`（画像 + 分项 + 来源追溯）· `POST /profile/generate`（生成候选）· `POST /profile/confirm`（确认生效）· `PATCH /profile`（编辑摘要/分项/删除分项）· `POST /profile/disable`（关闭停注入）· `DELETE /profile`（物理删除） |
-| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / proactive_target / quiet_hours_enabled / quiet_hours_start / quiet_hours_end / balance_reminder_enabled / tts_voice / vision_enabled / asr_enabled / auto_backup_enabled / auto_backup_interval_hours / auto_backup_keep 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/backup`（立即生成本机备份）· `GET /data/backups` · `DELETE /data/backups/{name}` · `POST /data/backups/{name}/restore`（合并恢复）· `POST /data/delete` |
+| 隐私 | `GET/PATCH /settings`（memory_enabled / retention_days / no_memory_topics / proactive_enabled / proactive_interval_hours / proactive_target / quiet_hours_enabled / quiet_hours_start / quiet_hours_end / balance_reminder_enabled / tts_voice / vision_enabled / asr_enabled / auto_backup_enabled / auto_backup_interval_hours / auto_backup_keep / pet_enabled / whisper_enabled 等）· `GET /audit` · `POST /data/export` · `POST /data/import`（备份合并不覆盖导入）· `POST /data/backup`（立即生成本机备份）· `GET /data/backups` · `DELETE /data/backups/{name}` · `POST /data/backups/{name}/restore`（合并恢复）· `POST /data/delete` |
 | 模型配置 | `GET /config/providers` · `GET/POST /config/llm`（含备用模型降级链 fallbacks，Key 掩码回显）· `POST /config/llm/test`（链式探测主模型与备用）· `GET/POST /config/embedding` · `POST /config/embedding/test` · `POST /config/models` |
 | QQ 机器人 | `GET/POST /config/qq` · `POST /config/qq/test` |
 | 语音朗读 | `GET /tts/voices`（系统语音包列表）· `POST /tts/speak`（System.Speech 本地合成，离线） |
 | 语音识别 | `GET /asr/status`（组件与模型是否就绪）· `POST /asr`（WAV 原始字节 → 识别文本；sherpa-onnx 本机识别，录音不出本机） |
 | 主动关心 | `GET /proactive/last`（最近一条主动关心时间戳；桌面壳轮询弹托盘通知，鉴权豁免） |
+| 桌面宠物 | `GET /pet/state`（开关布尔；桌面壳轮询决定宠物窗口创建/销毁，鉴权豁免） |
+| 耳语 | `GET /whisper/state`（开关 + 发送完成时间戳、读后即清；桌面壳轮询，鉴权豁免）· `POST /whisper/done`（耳语页发送成功打点，需鉴权）；小窗页面路由 `GET /whisper`（/api/v1 之外，与 `/` 同 token 注入机制） |
 | 重要日子 | `GET /dates`（全部登记项）· `POST /dates`（登记）· `PATCH /dates/{id}`（修改）· `DELETE /dates/{id}`（删除）· `GET /dates/upcoming`（临近 7 天） |
 | 陪伴与心情 | `GET /companion/balance`（依赖平衡提醒：近 7 天统计 + 提醒文案；纯本地规则）· `GET /companion/monthly`（陪伴月报：纯本地聚合）· `GET /mood/calendar`（心情月历 + 活动标注）· `PUT /mood/{day}`（打卡/编辑）· `DELETE /mood/{day}`（删除打卡） |
 | 其他 | `GET /health` · `GET /stats`（附 `jobs_pending`/`jobs_dead` 计数）· `GET /safety/resources` · `POST /safety/report` |
@@ -261,7 +267,7 @@ mypy                        # 类型检查（storage / crypto / llm_client / vis
 | 12 | QQ 机器人 | 启用 QQ 接入 | 聊天消息与回复（含图片附件的下载链接请求） | **腾讯 QQ 开放平台**服务器（qq-botpy-sdk 中转） |
 | 13 | 更新检查 | 「设置」页手动点「检查更新」 | 仅请求 GitHub Releases 最新版本号（不含任何用户数据；GitHub 可见网络地址） | **GitHub** |
 
-> 说明：未配置模型/Embedding 时，第 1~11 条外发路径全部静默跳过（纯本地运行，无数据出本机；QQ 接入除外）。语音朗读使用 Windows 系统本地语音，不外发任何数据。语音听写（🎤）与 QQ 语音本地识别兜底均由 sherpa-onnx 在**本机离线完成**——录音/音频文件不出这台电脑、不产生新的外发路径（QQ 兜底仅从 QQ 服务器下载平台已转好的语音 WAV，属既有数据路径）。Embedding「连接测试」仅发送固定文本，不含用户数据。
+> 说明：未配置模型/Embedding 时，第 1~11 条外发路径全部静默跳过（纯本地运行，无数据出本机；QQ 接入除外）。语音朗读使用 Windows 系统本地语音，不外发任何数据。语音听写（🎤）、语音陪伴模式（🗣️）与 QQ 语音本地识别兜底均由 sherpa-onnx 在**本机离线完成**——录音/音频文件不出这台电脑、不产生新的外发路径（QQ 兜底仅从 QQ 服务器下载平台已转好的语音 WAV，属既有数据路径）。Embedding「连接测试」仅发送固定文本，不含用户数据。
 >
 > **媒体不落盘**：录音、语音音频与图片文件**全程不落盘**——前端录音/选图在内存中编码，后端下载与识别/图片理解全部走内存字节流（流式读取、大小上限、即时转写），处理完成即随字节对象丢弃，任何环节都不写临时文件；入库的只有转写/描述**文字**（照常加密存储）。内存中的媒体字节在函数返回后即被释放（真模型 30 轮压测 RSS 零漂移，`scripts/asr_memory_stress.py` 可复验），无累积泄漏。有自动化回归测试保证（数据目录文件集合处理前后一致 + tracemalloc 回基线）。
 
@@ -285,16 +291,16 @@ Memora/
 │   ├── core/                模型适配/加密/规则/提示词
 │   └── data/                危机关键词与转介资源（JSON，可更新）
 ├── apps/memora/             React 前端（Vite + Tailwind，全中文）
-│   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理）
+│   └── src-tauri/           Tauri 桌面壳（Rust：窗口/托盘/sidecar 生命周期管理 + 桌面宠物/耳语窗口/全局快捷键/健康看门狗）
 ├── packaging/               打包脚本（PyInstaller spec、图标生成、使用说明）
-└── tests/                   pytest 测试（653 项）
+└── tests/                   pytest 测试（670 项）
 ```
 
 ## 路线图（设计书 §15）
 
 - **阶段 1（当前 MVP）**：聊天、记忆卡片、人格文件、隐私控制、危机识别 ✅
 - **阶段 2 信任增强**：混合检索（语义检索）✅ · 记忆图谱 ✅ · 记忆作用域与无痕会话 ✅ · QQ 机器人 ✅ · 记忆冲突处理（合并/覆盖/并存裁决）✅ · 检索解释（召回原因可查）✅ · 候选分层运营（临期优先/批量管理）✅ · 任务死信人工处置 ✅ · 记忆质量离线基线 ✅ · 用户画像（聚合已确认记忆、确认后生效）✅；人格版本 diff 可视化、导出删除自动化（规划中）
-- **阶段 3 体验增强**：关系节奏 ✅（自动亲密度）· 主动关怀（可控）✅ · 图片理解（桌面 + QQ，原图不保存）✅ · QQ 语音转写接入 ✅ · 桌面端语音输入（本地离线识别）✅ · QQ 语音本地识别兜底 ✅ · 模型降级链（备用模型自动切换）✅ · 多模型路由（规划中）
+- **阶段 3 体验增强**：关系节奏 ✅（自动亲密度）· 主动关怀（可控）✅ · 图片理解（桌面 + QQ，原图不保存）✅ · QQ 语音转写接入 ✅ · 桌面端语音输入（本地离线识别）✅ · QQ 语音本地识别兜底 ✅ · 模型降级链（备用模型自动切换）✅ · 桌面宠物 ✅ · 全局快捷键耳语 ✅ · 语音陪伴模式 ✅ · 多模型路由（规划中）
 - **阶段 4 规模化**：多租户与合规审计（Tauri 桌面壳已完成 ✅；向量检索已并入阶段 2 完成 ✅）
 
 ## 免责声明
