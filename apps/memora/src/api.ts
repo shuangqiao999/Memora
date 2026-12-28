@@ -365,6 +365,11 @@ export const api = {
     req<MoodCalendar>(`/mood/calendar${month ? `?month=${encodeURIComponent(month)}` : ""}`),
   getMonthlyReport: (month?: string) =>
     req<MonthlyReport>(`/companion/monthly${month ? `?month=${encodeURIComponent(month)}` : ""}`),
+
+  // 那年今日（v0.16.0）：往年今天的同月日记忆（纯本地召回）
+  getOnThisDay: () =>
+    req<{ month_day: string; memories: MemoryItem[] }>(
+      "/memories/on-this-day"),
   setMood: (day: string, mood: MoodKey, note: string) =>
     req<{ entry: { day: string; mood: string; note: string } }>(
       `/mood/${encodeURIComponent(day)}`,

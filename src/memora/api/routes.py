@@ -526,6 +526,13 @@ async def list_memories(
     return {"memories": items, "stats": svc.memory_service.stats()}
 
 
+@router.get("/memories/on-this-day")
+async def memories_on_this_day(request: Request):
+    """那年今日（v0.16.0）：往年今天的同月日创建的记忆（纯本地召回）。"""
+    svc = _svc(request)
+    return svc.memory_service.on_this_day()
+
+
 @router.post("/memories/{memory_id}/confirm")
 async def confirm_memory(memory_id: str, request: Request):
     svc = _svc(request)

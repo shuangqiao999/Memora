@@ -750,6 +750,16 @@ class MemoryService:
     def stats(self) -> dict:
         return self._store.stats()
 
+    def on_this_day(self) -> dict:
+        """往年今天的同月日记忆（v0.16.0「那年今日」）。
+
+        纯本地召回：只取往年（年份 < 今年）与今天同月日创建的记忆，
+        按创建时间倒序；不涉及模型、不推断内容。
+        """
+        month_day = datetime.now().strftime("%m-%d")
+        return {"month_day": month_day,
+                "memories": self._store.on_this_day(month_day)}
+
     # ── 语义索引（混合检索：worker 异步向量化，sqlite-vec 存储）──
 
     def _enqueue_embed(self, memory_ids: list[str]) -> None:

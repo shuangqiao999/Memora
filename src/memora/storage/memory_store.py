@@ -258,6 +258,30 @@ class MemoryStore:
         return {"total": int(row["total"] or 0) if row else 0,
                 "confirmed": int(row["confirmed"] or 0) if row else 0}
 
+    def on_this_day(self, month_day: str,
+                    persona_id: Any = _UNSET) -> list[dict]:
+        """往年今天的同月日 created 的记忆（v0.16.0「那年今日」）。
+
+        month_day 为 MM-DD；只取往年（年份 < 今年），排除软删除；
+        默认按激活人格过滤（与记忆页其他读取一致）。按创建时间倒序
+        （最近一年在前），内容已解密。格式非法返回空列表。
+        """
+        if len(month_day) != 5 or month_day[2] != "-":
+            return []
+        mm, dd = month_day.split("-")
+        sql = ("SELECT * FROM memories WHERE status != 'deleted'"
+               " AND substr(created_at, 6, 2) = ?"
+               " AND substr(created_at, 9, 2) = ?"
+               " AND CAST(substr(created_at, 1, 4) AS INTEGER) < ?")
+        params: list[Any] = [mm, dd, datetime.now().year]
+        pid = self.resolve_persona(persona_id)
+        if pid:
+            sql += " AND user_id = ?"
+            params.append(pid)
+        sql += " ORDER BY created_at DESC"
+        rows = self._conn.execute(sql, params).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
     def find_similar(self, content: str, limit: int = 5,
                      persona_id: Any = _UNSET) -> list[dict]:
         """去重/冲突检测用：内容子串/被包含的已有记忆。

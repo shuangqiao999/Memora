@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import type { MemoryItem, MemoryStats, MemoryType, PrivacySettings } from "../types";
 import { Badge, EmptyState, SectionTitle, Toggle, formatTime } from "../components";
@@ -52,6 +52,23 @@ function byExpiring(a: MemoryItem, b: MemoryItem): number {
   return (b.created_at || "").localeCompare(a.created_at || "");
 }
 
+// 时间线视图的日期分组头（v0.16.0）：按天分组，标注星期与条数
+function DateHeader({ date, count }: { date: string; count: number }) {
+  const d = new Date(`${date}T00:00:00`);
+  const valid = !Number.isNaN(d.getTime());
+  const label = valid
+    ? `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
+    : date;
+  const week = ["日", "一", "二", "三", "四", "五", "六"][d.getDay()];
+  return (
+    <div className="flex items-center gap-2 pt-2 text-[11px] text-slate-500">
+      <span>📅 {label}{valid ? ` · 周${week}` : ""}</span>
+      <span className="text-slate-600">{count} 条</span>
+      <div className="flex-1 border-t border-slate-800/60" />
+    </div>
+  );
+}
+
 export default function MemoryPage({
   settings, onSettingsChange, onMemoryChange, showToast,
 }: Props) {
@@ -66,6 +83,10 @@ export default function MemoryPage({
   const [loading, setLoading] = useState(true);
   // 候选分层运营（v0.6.0）：临期优先排序 + 批量管理
   const [sortMode, setSortMode] = useState<"recent" | "expiring">("recent");
+  // 时间线视图（v0.16.0）：按创建日期分组展示记忆
+  const [timeline, setTimeline] = useState(false);
+  // 那年今日（v0.16.0）：往年今天的同月日记忆（纯本地召回）
+  const [onThisDay, setOnThisDay] = useState<MemoryItem[]>([]);
   const [bulkMode, setBulkMode] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
   // 冲突裁决对话框（v0.5.0）：当前裁决的记忆 + 合并文本
@@ -99,6 +120,13 @@ export default function MemoryPage({
     load();
   }, [load]);
 
+  // 那年今日：挂载时拉取一次；失败静默（装饰性召回，不打扰主列表）
+  useEffect(() => {
+    api.getOnThisDay()
+      .then((r) => setOnThisDay(r.memories))
+      .catch(() => {});
+  }, []);
+
   const memoryEnabled = settings?.memory_enabled !== false;
 
   const toggleMemory = async (v: boolean) => {
@@ -125,9 +153,25 @@ export default function MemoryPage({
   // ── 候选分层运营（v0.6.0）：临期排序视图 + 批量确认/删除 ──
 
   const visible = useMemo(() => {
-    if (sortMode !== "expiring") return memories;
-    return [...memories].sort(byExpiring);
-  }, [memories, sortMode]);
+    let list = memories;
+    if (sortMode === "expiring") list = [...list].sort(byExpiring);
+    // 时间线视图：按创建时间倒序（列表默认按更新时间，分组需创建序）
+    if (timeline) {
+      list = [...list].sort((a, b) =>
+        (b.created_at || "").localeCompare(a.created_at || ""));
+    }
+    return list;
+  }, [memories, sortMode, timeline]);
+
+  // 时间线视图：每日条数（日期分组头标注用）
+  const dayCounts = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const m of visible) {
+      const d = (m.created_at || "").slice(0, 10);
+      map[d] = (map[d] || 0) + 1;
+    }
+    return map;
+  }, [visible]);
 
   const toggleSelect = (id: string) =>
     setSelected((prev) => prev.includes(id)
@@ -225,6 +269,33 @@ export default function MemoryPage({
           )}
         </div>
 
+        {/* 那年今日（v0.16.0）：往年今天的同月日记忆，纯本地召回 */}
+        {onThisDay.length > 0 && (
+          <div className="card">
+            <SectionTitle
+              title="📅 那年今日"
+              desc="往年今天的这个日子记下的记忆。纯本地召回，不涉及模型。"
+            />
+            <div className="space-y-1.5">
+              {onThisDay.slice(0, 8).map((m) => (
+                <div key={m.id} className="flex items-start gap-2 text-sm">
+                  <Badge color="sky">
+                    {(m.created_at || "").slice(0, 4)}年
+                  </Badge>
+                  <span className="text-slate-300 leading-relaxed">
+                    {m.content}
+                  </span>
+                </div>
+              ))}
+              {onThisDay.length > 8 && (
+                <div className="text-[11px] text-slate-500">
+                  另有 {onThisDay.length - 8} 条…
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* 过滤器 */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex gap-1 bg-slate-900 border border-slate-800 rounded-lg p-1">
@@ -266,6 +337,13 @@ export default function MemoryPage({
             {sortMode === "expiring" ? "⏰ 临期优先" : "临期优先"}
           </button>
           <button
+            onClick={() => setTimeline((v) => !v)}
+            className={`btn-ghost !py-1 text-xs ${timeline ? "!text-amber-300" : ""}`}
+            title="按创建日期分组展示记忆（时间线视图）"
+          >
+            {timeline ? "🕰️ 时间线" : "时间线"}
+          </button>
+          <button
             onClick={() => { setBulkMode((v) => !v); setSelected([]); }}
             className={`btn-ghost !py-1 text-xs ${bulkMode ? "!text-amber-300" : ""}`}
             title="批量确认/删除候选记忆"
@@ -296,8 +374,17 @@ export default function MemoryPage({
           />
         ) : (
           <div className="space-y-2.5">
-            {visible.map((m) => (
-              <div key={m.id} className="card !p-3.5">
+            {visible.map((m, i) => (
+              <Fragment key={m.id}>
+                {timeline && (i === 0 ||
+                  (m.created_at || "").slice(0, 10) !==
+                    (visible[i - 1].created_at || "").slice(0, 10)) && (
+                  <DateHeader
+                    date={(m.created_at || "").slice(0, 10)}
+                    count={dayCounts[(m.created_at || "").slice(0, 10)] || 0}
+                  />
+                )}
+              <div className="card !p-3.5">
                 <div className="flex items-start gap-2">
                   {bulkMode && (
                     <input
@@ -508,6 +595,7 @@ export default function MemoryPage({
                   )}
                 </div>
               </div>
+              </Fragment>
             ))}
           </div>
         )}
@@ -523,6 +611,8 @@ export default function MemoryPage({
           或彻底删除，不会静默消失。
           作用域：「全局」记忆在所有会话中都可被参考；「仅本会话」记忆只在抽取它的会话里使用，
           不会出现在其他会话（含 QQ 群聊/私聊）中。
+          时间线视图按创建日期分组回看记忆；「那年今日」展示往年今天的这个日子记下的
+          记忆（纯本地召回，不涉及模型）。
         </div>
       </div>
 
