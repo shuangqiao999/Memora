@@ -151,3 +151,34 @@ async def test_regenerate_crisis_no_duplicate_user_message(svc):
     users = [m for m in msgs2 if m["role"] == "user"]
     assert len(users) == 1   # 用户消息仍只有一条（此前会重复落库）
     assert fake.stream_calls == []  # 危机快路依然不走模型自由生成
+
+
+async def test_regenerate_uses_question_before_target(svc):
+    """v0.17.1（L2）：重新生成的提问 = 目标回复之前紧邻的用户消息。
+
+    此前取全会话最后一条用户消息（users[-1]）：目标回复之后若存在孤儿
+    提问（如上一条消息模型调用失败、提问已落库但未产生回复），会拿孤儿
+    提问重跑——重新生成的结果答非所问，原提问永远得不到回答。"""
+    fake = FakeLLM(replies=["A", "B", "C"])
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+    sid = await _chat_once(svc, fake, "第一个问题")
+    msgs = svc.sessions.get_recent_messages(sid, 10)
+    target = [m for m in msgs if m["role"] == "assistant"][-1]["message_id"]
+
+    # 模拟孤儿提问：用户消息已落库，但模型调用失败、没有产生回复
+    svc.session_service.add_user_message(sid, "孤儿问题", "t-orphan")
+
+    events = []
+    async for ev in svc.orchestrator.chat(sid, "", regenerate_message_id=target):
+        events.append(ev)
+    assert "done" in [e["event"] for e in events]
+
+    # 重跑提问必须是「第一个问题」（目标回复紧邻的提问），而非孤儿提问；
+    # 且孤儿消息被截断出上下文——提问只出现一次（不重复）
+    prompt = fake.stream_calls[-1]
+    users_in_prompt = [m["content"] for m in prompt if m["role"] == "user"]
+    assert users_in_prompt == ["第一个问题"]
+    msgs2 = svc.sessions.get_recent_messages(sid, 10)
+    assert msgs2[-1]["role"] == "assistant"
+    assert msgs2[-1]["content"] == "B"  # 新回复正常落库
+

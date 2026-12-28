@@ -225,14 +225,17 @@ class MoodSetRequest(BaseModel):
 # ── 健康与统计 ──
 
 @router.get("/health")
-async def health():
+async def health(request: Request):
     # v0.8.0：附带存储加密状态（前端据此警示明文降级；Rust 壳只读
     # app/version，新增字段向后兼容）
+    # v0.17.1（L8）：附带安全数据文件状态——false 表示危机关键词/资源
+    # 处于空壳降级（聊天不受影响），无需翻日志即可发现
     enc = crypto.get_status()
     return {"status": "ok", "app": "Memora", "version": __version__,
             "time": datetime.now().isoformat(timespec="seconds"),
             "encrypted": enc["encrypted"],
-            "encryption_note": enc["reason"]}
+            "encryption_note": enc["reason"],
+            "safety_resources_ok": _svc(request).safety.data_ok}
 
 
 @router.get("/stats")

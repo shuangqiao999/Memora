@@ -23,6 +23,14 @@ def test_health(client):
     assert r.json()["status"] == "ok"
 
 
+def test_health_reports_safety_resources(client):
+    """v0.17.1（L8）：/health 暴露安全数据文件状态（包内数据齐全 → true；
+    缺失时前端/运维可发现空壳降级，无需翻日志）。"""
+    r = client.get("/api/v1/health")
+    assert r.status_code == 200
+    assert r.json()["safety_resources_ok"] is True
+
+
 def test_session_crud(client):
     r = client.post("/api/v1/sessions", json={"title": "测试会话"})
     assert r.status_code == 200

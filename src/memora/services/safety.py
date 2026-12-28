@@ -54,18 +54,31 @@ class SafetyService:
     def __init__(self, data_dir: str | Path | None = None,
                  llm_provider=None) -> None:
         base = Path(data_dir) if data_dir else _PACKAGE_DATA
+        # v0.17.1（L8 最小版）：记录数据文件加载失败。此前失败仅记日志、
+        # 静默降级——关键词扫描与危机资源全部变空壳，用户与运维毫无感知；
+        # 现经 /health 的 safety_resources_ok 暴露（降级行为本身不变：
+        # 资源文件损坏不应阻断聊天）。
+        self._data_failures: list[str] = []
         self._keywords = self._load_json(base / "crisis_keywords.json")
         self._resources = self._load_json(base / "crisis_resources.json")
         # 语义安检用模型提供器（callable → LLMClient | None）；None = 仅关键词
         self._llm_provider = llm_provider
 
-    @staticmethod
-    def _load_json(path: Path) -> dict:
+    def _load_json(self, path: Path) -> dict:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             logger.exception("安全数据文件加载失败：%s", path)
+            self._data_failures.append(path.name)
             return {}
+
+    @property
+    def data_ok(self) -> bool:
+        """安全数据文件是否全部加载成功（v0.17.1 L8）。
+
+        False = 关键词扫描与危机资源处于空壳降级（聊天不受阻断），
+        经 /health 的 safety_resources_ok 字段对外可见。"""
+        return not self._data_failures
 
     # ── 扫描 ──
 

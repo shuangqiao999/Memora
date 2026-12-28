@@ -439,7 +439,13 @@ export default function ChatPage({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, draft, notice]);
 
+  // v0.17.1：会话加载请求序号。快速连点不同会话时响应乱序到达——迟到的
+  // 旧响应会覆盖已切走会话的消息列表（侧栏高亮 A、显示 B 的消息、下一条
+  // 发错会话）。只有最新一次请求（含 newChat 作废旧响应）允许写状态。
+  const loadSeqRef = useRef(0);
+
   const loadSession = useCallback(async (id: string) => {
+    const seq = ++loadSeqRef.current;
     setSessionId(id);
     setDraft("");
     setMemoryCount(null);
@@ -453,6 +459,7 @@ export default function ChatPage({
     });
     try {
       const data = await api.getSession(id);
+      if (seq !== loadSeqRef.current) return; // 已有更新的切换/新对话：丢弃过期响应
       setMessages(
         data.messages.map((m: MessageItem) => ({
           key: String(m.id),
@@ -463,11 +470,13 @@ export default function ChatPage({
         })),
       );
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       showToast("err", `加载会话失败：${(e as Error).message}`);
     }
   }, [showToast]);
 
   const newChat = () => {
+    loadSeqRef.current++; // 作废在途的 loadSession 响应（与序号守卫同一机制）
     setSessionId("");
     setMessages([]);
     setDraft("");

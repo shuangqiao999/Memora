@@ -161,11 +161,14 @@ class SessionService:
 
     def load_context(self, session_id: str,
                      limit: int | None = None) -> tuple[str, list[dict]]:
-        """返回 (会话摘要, 最近消息列表[{role, content}])。"""
+        """返回 (会话摘要, 最近消息列表[{role, content, message_id}])。"""
         n = limit or config.context_recent_messages
         summary = self._store.get_summary(session_id)
         messages = self._store.get_recent_messages(session_id, n)
-        ctx = [{"role": m["role"], "content": m["content"]}
+        # v0.17.1（L2）：附 message_id——编排器在重新生成模式按它精确截断
+        # 历史（内容匹配在重复消息下不可靠）。
+        ctx = [{"role": m["role"], "content": m["content"],
+                "message_id": m.get("message_id", "")}
                for m in messages if m.get("content")]
         return summary, ctx
 

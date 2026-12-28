@@ -62,6 +62,8 @@ class Orchestrator:
         # 校验：目标必须是本会话最后一条 AI 回复（中间回复重跑会令其后
         # 历史失真，直接拒绝）；软删除旧回复后复用原用户消息记录。
         add_user_message = True
+        # v0.17.1（L2）：regenerate 模式被重跑提问的 message_id（截断历史用）
+        regen_question_id = ""
         if regenerate_message_id:
             old = svc.sessions.get_message_by_id(regenerate_message_id)
             if not old or old.get("session_id") != session_id \
@@ -70,19 +72,30 @@ class Orchestrator:
                        "data": {"message": "要重新生成的消息不存在"}}
                 return
             recent = svc.sessions.get_recent_messages(session_id, 500)
+            target_idx = next((i for i, m in enumerate(recent)
+                               if m.get("message_id") == regenerate_message_id),
+                              -1)
             assistants = [m for m in recent
                           if m.get("role") == "assistant"]
-            if not assistants or \
+            if target_idx < 0 or not assistants or \
                     assistants[-1].get("message_id") != regenerate_message_id:
                 yield {"event": "error",
                        "data": {"message": "只能重新生成最后一条回复"}}
                 return
-            users = [m for m in recent if m.get("role") == "user"]
-            if not users or not (users[-1].get("content") or "").strip():
+            # v0.17.1（L2）：提问取「目标回复之前紧邻的用户消息」，而非全会话
+            # 最后一条。目标回复之后若存在孤儿提问（如上一条消息模型调用失败、
+            # 提问已落库但未产生回复），旧逻辑会取到孤儿提问重跑——重新生成的
+            # 结果答非所问，原提问则永远得不到回答。
+            users_before = [m for m in recent[:target_idx]
+                            if m.get("role") == "user"]
+            if not users_before \
+                    or not (users_before[-1].get("content") or "").strip():
                 yield {"event": "error",
                        "data": {"message": "找不到可重新生成的提问"}}
                 return
-            message = users[-1]["content"]
+            question = users_before[-1]
+            message = question["content"]
+            regen_question_id = str(question.get("message_id") or "")
             user_msg = old  # 复用既有用户消息（审计与任务 payload 用）
             svc.session_service.delete_message(regenerate_message_id)
             add_user_message = False
@@ -276,7 +289,16 @@ class Orchestrator:
             recent_topics=recent_topics)
 
         llm_messages = [{"role": "system", "content": system_prompt}]
-        for m in context[:-1]:  # 最后一条即刚入库的用户消息
+        # v0.17.1（L2）：regenerate 模式把历史截断到提问为止——其后的孤儿消息
+        # （回复失败的提问等）不参与本轮，也避免与下方追加的提问重复出现
+        # （同一问题出现两次）。按 message_id 精确匹配（内容匹配不可靠）。
+        hist = context
+        if regen_question_id:
+            for i, m in enumerate(context):
+                if m.get("message_id") == regen_question_id:
+                    hist = context[:i + 1]
+                    break
+        for m in hist[:-1]:  # 最后一条即本轮提问（单独追加在下方）
             if m["role"] in ("user", "assistant") and m.get("content"):
                 llm_messages.append({"role": m["role"], "content": m["content"]})
         llm_messages.append({"role": "user", "content": message})

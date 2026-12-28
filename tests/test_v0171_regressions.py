@@ -1,10 +1,12 @@
-"""v0.17.1 综合审查回归测试（任务 outbox 合并入队 / 摘要位点）。
+"""v0.17.1 综合审查回归测试（任务 outbox 合并入队 / 摘要位点 / 安全数据状态）。
 
 对应修复：
 - M2/L7：_enqueue_embed / _enqueue_graph 由「丢弃新 id / 追加重复任务」
   改为「原地并入 pending 任务」；JobStore 新增 pending_id / update_payload。
 - L5：generate_summary 的 summary_upto 位点只推进到本批实际取回消息的
   末尾，积压超过取数窗口（500 条）时中段消息不再被静默标记「已摘要」。
+- L8（最小版）：安全数据文件加载失败由「仅日志、完全静默」改为经
+  /health 的 safety_resources_ok 暴露（降级行为本身不变）。
 """
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ import json
 import pytest
 
 from memora.services.container import Services
+from memora.services.safety import SafetyService
 
 
 @pytest.fixture()
@@ -113,3 +116,19 @@ async def test_summary_upto_advances_only_to_fetched_batch(svc, monkeypatch):
     assert last > covered  # 前提：积压超出窗口
     session = svc.sessions.get_session(sid)
     assert int(session["summary_upto"]) == covered
+
+
+# ── L8（最小版）：安全数据文件加载失败不再完全静默 ──
+
+def test_safety_data_ok_flag(tmp_path):
+    """数据文件齐全 → data_ok=True；缺失 → False（降级行为不变：空资源、
+    扫描不报错），经 /health 的 safety_resources_ok 对外暴露。"""
+    good = SafetyService()  # 包内自带数据文件齐全
+    assert good.data_ok is True
+    assert good.scan("今天天气不错").level == "ok"
+
+    bad = SafetyService(data_dir=tmp_path)  # 目录存在但缺数据文件
+    assert bad.data_ok is False
+    assert bad.resources() == {}  # 降级行为不变：空资源
+    assert bad.scan("今天天气不错").level == "ok"  # 不报错、不阻断
+
