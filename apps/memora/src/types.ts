@@ -188,6 +188,30 @@ export interface BalanceReport {
   reminders: BalanceReminder[];
 }
 
+// 心情日历（v0.16.0）：用户本人打卡 + 本地活动标注；AI 不推断心情
+export type MoodKey = "great" | "good" | "ok" | "low" | "hard";
+
+export interface MoodDay {
+  day: string;              // YYYY-MM-DD
+  mood: string;             // 打卡心情键；"" = 未打卡
+  note: string;             // 打卡备注（可空）
+  messages: number;         // 当天用户消息数（本地统计）
+  late_night: number;       // 当天深夜（0–6 点）用户消息数
+  important_days: string[]; // 当天发生的重要日子名称
+  future: boolean;          // 未来日期（禁用打卡）
+}
+
+export interface MoodCalendar {
+  month: string;            // YYYY-MM
+  today: string;            // YYYY-MM-DD
+  days: MoodDay[];
+  summary: {
+    checked: number;        // 本月打卡天数
+    messages: number;       // 本月用户消息总数
+    top_mood: string;       // 本月最常见心情键；"" = 无打卡
+  };
+}
+
 export interface AuditEvent {
   id: number;
   event_type: string;
@@ -484,6 +508,8 @@ export interface ImportReport {
   messages: { imported: number; skipped: number };
   memories: { imported: number; skipped: number };
   intimacy_evals: number;
+  important_dates: number;
+  mood_entries: number;
   persona: string;
   user_profile: string;
   audit_events: string;

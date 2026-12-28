@@ -26,6 +26,8 @@ EVENT_LABELS = {
     "persona.identity_activated": "人格已切换",
     "persona.identity_deleted": "人格已删除",
     "persona.card_imported": "人格卡已导入",
+    "mood.recorded": "心情已打卡",
+    "mood.deleted": "心情打卡已删除",
     "dates.created": "重要日子已登记",
     "dates.updated": "重要日子已修改",
     "dates.deleted": "重要日子已删除",

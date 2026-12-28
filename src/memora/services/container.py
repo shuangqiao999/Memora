@@ -23,6 +23,7 @@ from ..storage.important_date_store import ImportantDateStore
 from ..storage.intimacy_store import IntimacyStore
 from ..storage.job_store import JobStore
 from ..storage.memory_store import MemoryStore
+from ..storage.mood_store import MoodStore
 from ..storage.persona_store import PersonaStore
 from ..storage.profile_store import ProfileStore
 from ..storage.session_store import SessionStore
@@ -65,6 +66,7 @@ class Services:
         self.profiles = ProfileStore(self.db)
         self.tokens = TokenStore(self.db)  # Token 用量统计（v0.14.0）
         self.important_dates = ImportantDateStore(self.db)  # 重要日子（v0.15.0）
+        self.moods = MoodStore(self.db)  # 心情打卡（v0.16.0）
 
         # 激活人格提供器（v0.12.0 多人格隔离）：存储层未显式传
         # persona_id 的读写默认按当前激活人格过滤/归属；显式 None 为
@@ -226,8 +228,9 @@ class Services:
             "app": "Memora",
             # 明文导出声明（v0.5.0）：导出文件未加密，随文件携带提醒
             "privacy_notice": ("本文件为明文导出：包含你的聊天记录、记忆内容、"
-                               "人格档案、用户画像与亲密度历史，未经加密。"
-                               "请妥善保管，勿在公共或他人设备上打开。"),
+                               "人格档案、用户画像、亲密度历史、重要日子与"
+                               "心情打卡，未经加密。请妥善保管，勿在公共或"
+                               "他人设备上打开。"),
             "exported_at": datetime.now().isoformat(timespec="seconds"),
             "settings": self.settings.get_all(),
             "sessions": self.sessions.all_sessions_for_export(),
@@ -256,6 +259,10 @@ class Services:
             "intimacy_evals": self.intimacies.list_recent(limit=500,
                                                           persona_id=None),
             "user_profile": user_profile,
+            # 重要日子与心情打卡（v0.16.0 接线）：换机备份保真；心情
+            # 备注在导出文件中为明文（与本文件其余内容同口径）
+            "important_dates": self.important_dates.all_for_export(),
+            "mood_entries": self.moods.all_for_export(),
             "audit_events": self.audit.list_events(limit=2000),
         }
 
@@ -269,6 +276,9 @@ class Services:
           消息内容用本机密钥重新加密（导出文件为明文，密钥不随文件迁移）；
         - 人格：导入为独立新人格并激活（不覆盖现有人格）；
         - 亲密度历史：按 (created_at, score) 去重追加；
+        - 重要日子：按（名称+日期+重复方式）去重导入为独立新条目；
+          心情打卡：按日期合并，本地已有该日跳过（本地优先），备注用
+          本机密钥重新加密（v0.16.0）；
         - 用户画像/审计事件：不导入（画像可由记忆重新生成；审计是本地
           操作痕迹，不接受外部写入）。
 
@@ -327,10 +337,15 @@ class Services:
             data.get("messages") or [])
         mem_imp, mem_skip = self.memories.bulk_import(memory_rows)
         int_n = self.intimacies.bulk_import(intimacy_rows)
+        date_n = self.important_dates.bulk_import(
+            data.get("important_dates") or [])
+        mood_n = self.moods.bulk_import(data.get("mood_entries") or [])
         report["sessions"] = {"imported": s_imp, "skipped": s_skip}
         report["messages"] = {"imported": m_imp, "skipped": m_skip}
         report["memories"] = {"imported": mem_imp, "skipped": mem_skip}
         report["intimacy_evals"] = int_n
+        report["important_dates"] = date_n
+        report["mood_entries"] = mood_n
 
         n_p = len(pid_map)
         report["persona"] = f"imported({n_p})" if n_p else "skipped"
@@ -345,8 +360,8 @@ class Services:
         return report
 
     def wipe_user_data(self) -> dict:
-        """删除全部聊天数据、记忆、人格文件、用户画像、亲密度历史与
-        Token 用量统计（保留审计与隐私设置）。"""
+        """删除全部聊天数据、记忆、人格文件、用户画像、亲密度历史、
+        重要日子、心情打卡与 Token 用量统计（保留审计与隐私设置）。"""
         # v0.12.0：统计须显式全局视图（persona_id=None）——默认按激活
         # 人格过滤会让报告只算一个人格的数据，低估删除范围
         counts = {
@@ -356,6 +371,8 @@ class Services:
             "intimacy_evals": self.intimacies.count(persona_id=None),
             "user_profiles": self.profiles.count(),
             "token_usages": self.tokens.count(),
+            "important_dates": len(self.important_dates.list_all()),
+            "mood_entries": self.moods.count(),
         }
         self.sessions.wipe_all()
         self.memories.wipe_all()
@@ -363,6 +380,8 @@ class Services:
         self.profiles.wipe_all()  # 用户画像（含分项与版本）随用户数据清空
         self.intimacies.clear_all()  # 亲密度历史随用户数据一并清空
         self.tokens.clear_all()  # Token 用量统计随用户数据一并清空（v0.14.0）
+        self.important_dates.wipe_all()  # 重要日子（v0.16.0 接线补齐）
+        self.moods.wipe_all()  # 心情打卡随用户数据一并清空（v0.16.0）
         self.vectors.clear()  # 向量索引随用户数据一并清空（隐私一致性）
         self.relations.clear()  # 图谱关系边随记忆一并清空
         self.audit.add("data.deleted", object_type="user", object_id="local",

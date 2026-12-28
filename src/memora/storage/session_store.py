@@ -297,6 +297,28 @@ class SessionStore:
             (session_id,)).fetchone()
         return int(row["m"] or 0)
 
+    def daily_activity(self, start: str, end: str,
+                       late_night_until: int = 6) -> dict[str, dict[str, int]]:
+        """[start, end]（YYYY-MM-DD，含两端）内逐日活动（v0.16.0）。
+
+        返回 {day: {messages, late_night}}：用户消息数与深夜（0 点至
+        late_night_until 点）用户消息数。全局口径（所有会话与人格），
+        只统计未删除消息；无消息的日期不出现在结果里。供心情日历的
+        活动标注使用。
+        """
+        rows = self._conn.execute(
+            "SELECT substr(created_at, 1, 10) AS day,"
+            "COUNT(*) AS messages,"
+            "SUM(CASE WHEN CAST(substr(created_at, 12, 2) AS INTEGER) < ?"
+            " THEN 1 ELSE 0 END) AS late_night"
+            " FROM messages WHERE role = 'user' AND status != 'deleted'"
+            " AND substr(created_at, 1, 10) BETWEEN ? AND ?"
+            " GROUP BY day",
+            (late_night_until, start, end)).fetchall()
+        return {str(r["day"]): {"messages": int(r["messages"] or 0),
+                                "late_night": int(r["late_night"] or 0)}
+                for r in rows}
+
     def cleanup_older_than(self, days: int) -> int:
         """留存清理（设计书 §6.1：原始消息分级留存）。返回删除条数。"""
         if days <= 0:

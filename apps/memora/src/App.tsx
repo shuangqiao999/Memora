@@ -4,6 +4,7 @@ import type { PrivacySettings, PersonaProfile } from "./types";
 import ChatPage from "./pages/ChatPage";
 import MemoryPage from "./pages/MemoryPage";
 import PersonaPage from "./pages/PersonaPage";
+import CompanionPage from "./pages/CompanionPage";
 import PrivacyPage from "./pages/PrivacyPage";
 import SettingsPage from "./pages/SettingsPage";
 import TokensPage from "./pages/TokensPage";
@@ -12,13 +13,14 @@ import TokensPage from "./pages/TokensPage";
 // 仅用户打开「图谱」页时才下载解析，主包体积大幅下降、启动更快
 const GraphPage = lazy(() => import("./pages/GraphPage"));
 
-type PageKey = "chat" | "memory" | "graph" | "persona" | "privacy" | "settings" | "tokens";
+type PageKey = "chat" | "memory" | "graph" | "persona" | "companion" | "privacy" | "settings" | "tokens";
 
 const NAV: Array<{ key: PageKey; label: string; icon: string }> = [
   { key: "chat", label: "聊天", icon: "💬" },
   { key: "memory", label: "记忆", icon: "🧠" },
   { key: "graph", label: "图谱", icon: "🕸️" },
   { key: "persona", label: "人格", icon: "🎭" },
+  { key: "companion", label: "陪伴", icon: "🫂" },
   { key: "privacy", label: "隐私", icon: "🔒" },
   { key: "settings", label: "设置", icon: "⚙️" },
   { key: "tokens", label: "用量", icon: "📊" },
@@ -236,6 +238,9 @@ export default function App() {
             onChange={refreshPersona}
             showToast={showToast}
           />
+        )}
+        {page === "companion" && (
+          <CompanionPage showToast={showToast} />
         )}
         {page === "privacy" && (
           <PrivacyPage

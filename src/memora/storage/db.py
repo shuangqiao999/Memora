@@ -233,6 +233,17 @@ CREATE TABLE IF NOT EXISTS important_dates (
 -- =0 为一次性日子（考试/约定），过期不再提醒。按 date 索引供窗口过滤
 CREATE INDEX IF NOT EXISTS idx_important_dates_date
     ON important_dates(date);
+
+CREATE TABLE IF NOT EXISTS mood_entries (
+    day        TEXT PRIMARY KEY,
+    mood       TEXT NOT NULL,
+    note_enc   TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- 心情打卡（v0.16.0）：用户本人每日记录心情（day 为 YYYY-MM-DD 本地
+-- 日期，一天一条）；mood 为五档白名单键；备注与消息内容同级加密
+-- （note_enc）。AI 不推断、不评判心情。
 """
 
 # 默认隐私设置（设计书 §5.7）

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -147,3 +147,79 @@ class ImportantDateStore:
         out.sort(key=lambda x: (str(x.get("next_date", "")),
                                 str(x.get("label", ""))))
         return out
+
+    def occurring_between(self, start: str, end: str) -> dict[str, list[str]]:
+        """[start, end]（YYYY-MM-DD，含两端）内发生的重要日子映射。
+
+        返回 {YYYY-MM-DD: [名称, …]}：每年重复的按当年月日匹配（2 月 29
+        日在平年落到 2 月 28 日，与 next_occurrence 同口径）；一次性的
+        按原日期匹配。供心情日历的活动标注使用（v0.16.0）。
+        """
+        out: dict[str, list[str]] = {}
+        cur = parse_date(start)
+        end_d = parse_date(end)
+        if cur is None or end_d is None or cur > end_d:
+            return out
+        rows = self.list_all()
+        while cur <= end_d:
+            for row in rows:
+                d = parse_date(str(row.get("date", "")))
+                if d is None:
+                    continue
+                label = str(row.get("label") or "")
+                if row.get("recurring"):
+                    try:
+                        occ: date | None = d.replace(year=cur.year,
+                                                     month=cur.month)
+                    except ValueError:
+                        # 2 月 29 日：平年回退到 2 月 28 日
+                        occ = cur.replace(day=28) \
+                            if (d.month, d.day) == (2, 29) else None
+                    if occ == cur:
+                        out.setdefault(cur.isoformat(), []).append(label)
+                elif d == cur:
+                    out.setdefault(cur.isoformat(), []).append(label)
+            cur += timedelta(days=1)
+        return out
+
+    # ── 备份导出/导入/清空（v0.16.0 接线；纯本机元数据，明文）──
+
+    def all_for_export(self) -> list[dict]:
+        return self.list_all()
+
+    def bulk_import(self, rows: list[Any]) -> int:
+        """导入重要日子：按（名称+日期+重复方式）去重，已存在跳过。
+
+        导入为独立新行（新 ID），不覆盖本地已有条目。非法行静默跳过。
+        返回导入条数。rows 来自备份文件（不可信输入），逐项校验。
+        """
+        existing = {(str(r.get("label") or ""), str(r.get("date") or ""),
+                     int(r.get("recurring") or 0)) for r in self.list_all()}
+        n = 0
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            label = str(r.get("label") or "").strip()[:40]
+            d = parse_date(str(r.get("date") or ""))
+            if not label or d is None:
+                continue
+            rec = 1 if r.get("recurring") else 0
+            key = (label, d.isoformat(), rec)
+            if key in existing:
+                continue
+            existing.add(key)
+            now = _now()
+            with self._conn as conn:
+                conn.execute(
+                    "INSERT INTO important_dates (id, label, date, recurring,"
+                    " note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (uuid.uuid4().hex[:12], label, d.isoformat(), rec,
+                     str(r.get("note") or "").strip()[:200],
+                     str(r.get("created_at") or now),
+                     str(r.get("updated_at") or now)))
+            n += 1
+        return n
+
+    def wipe_all(self) -> None:
+        with self._conn as conn:
+            conn.execute("DELETE FROM important_dates")

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from urllib.parse import quote
 
@@ -20,6 +20,7 @@ from ..core import crypto, providers
 from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient, LLMError, fetch_model_list
 from ..services import companion_service
+from ..storage.important_date_store import parse_date
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["memora"])
@@ -178,6 +179,12 @@ class ImportantDatePatchRequest(BaseModel):
     note: str | None = None
 
 
+class MoodSetRequest(BaseModel):
+    """心情打卡（v0.16.0）：mood 为五档键，note 可选（加密存储）。"""
+    mood: str
+    note: str = ""
+
+
 # ── 健康与统计 ──
 
 @router.get("/health")
@@ -282,6 +289,51 @@ async def companion_balance(request: Request):
     """依赖平衡提醒：近 7 天统计 + 温和提醒（纯本地规则，零模型消耗）。"""
     svc = _svc(request)
     return companion_service.weekly_report(svc)
+
+
+# ── 心情日历（v0.16.0）：用户本人打卡 + 本地活动标注 ──
+
+@router.get("/mood/calendar")
+async def mood_calendar(request: Request, month: str = Query(default="")):
+    """某月心情日历：逐日打卡 + 活动标注（消息量/深夜量/重要日子）。
+
+    month 为 YYYY-MM（缺省本月）；心情永远由用户本人记录，AI 不推断。
+    """
+    svc = _svc(request)
+    try:
+        return companion_service.mood_calendar(svc, month)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.put("/mood/{day}")
+async def set_mood(day: str, req: MoodSetRequest, request: Request):
+    """打卡/更新某天心情（同日重复提交覆盖）；未来日期拒绝。"""
+    svc = _svc(request)
+    d = parse_date(day)
+    if d is None:
+        raise HTTPException(400, f"日期格式不正确（应为 YYYY-MM-DD）：{day}")
+    if d > date.today():
+        raise HTTPException(400, "不能打卡未来的日期")
+    try:
+        entry = svc.moods.set_entry(day, req.mood, req.note)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    # 审计只记「哪天打过卡」，不带心情与备注内容（备注加密保护的一致性）
+    svc.audit.add("mood.recorded", object_type="mood", object_id=day,
+                  actor="user")
+    return {"entry": entry}
+
+
+@router.delete("/mood/{day}")
+async def delete_mood(day: str, request: Request):
+    """删除某天的打卡；该日无打卡返回 404。"""
+    svc = _svc(request)
+    if not svc.moods.delete(day):
+        raise HTTPException(404, "该日没有心情打卡")
+    svc.audit.add("mood.deleted", object_type="mood", object_id=day,
+                  actor="user")
+    return {"ok": True}
 
 
 # ── 后台任务死信（v0.6.0）：重试超限的 outbox 任务人工处置 ──

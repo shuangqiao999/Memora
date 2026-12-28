@@ -3,10 +3,10 @@ import type {
   ActiveIdentity, AuditEvent, BalanceReport, ChatDoneEvent, ChatMemoryRef,
   ChatMetaEvent, DeadJob, EmbeddingConfig, ImportReport, ImportantDate,
   IntimacyState, LLMConfig, MemoryItem, MemoryGraph, MemoryStats,
-  MessageSearchResult, PersonaIdentity, PersonaProfile,
-  PersonaSuggestion, PersonaVersion, PrivacySettings, TTSVoice, TokenUsage,
-  UserProfileRow, UserProfileView, ProviderDef, QQConfig,
-  SafetyResources, SessionItem, MessageItem, Stats,
+  MessageSearchResult, MoodCalendar, MoodKey, PersonaIdentity,
+  PersonaProfile, PersonaSuggestion, PersonaVersion, PrivacySettings,
+  TTSVoice, TokenUsage, UserProfileRow, UserProfileView, ProviderDef,
+  QQConfig, SafetyResources, SessionItem, MessageItem, Stats,
 } from "./types";
 
 const API_BASE = import.meta.env.DEV
@@ -359,6 +359,19 @@ export const api = {
 
   // 依赖平衡提醒（v0.15.0）：近 7 天统计 + 温和提醒
   getBalanceReport: () => req<BalanceReport>("/companion/balance"),
+
+  // 心情日历（v0.16.0）：用户本人打卡 + 本地活动标注
+  getMoodCalendar: (month?: string) =>
+    req<MoodCalendar>(`/mood/calendar${month ? `?month=${encodeURIComponent(month)}` : ""}`),
+  setMood: (day: string, mood: MoodKey, note: string) =>
+    req<{ entry: { day: string; mood: string; note: string } }>(
+      `/mood/${encodeURIComponent(day)}`,
+      { method: "PUT", body: JSON.stringify({ mood, note }) },
+    ),
+  deleteMood: (day: string) =>
+    req<{ ok: boolean }>(`/mood/${encodeURIComponent(day)}`, {
+      method: "DELETE",
+    }),
 
   // 模型配置
   listProviders: () =>

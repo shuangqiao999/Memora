@@ -1,4 +1,4 @@
-"""陪伴统计服务 — 依赖平衡提醒（v0.15.0）。
+"""陪伴统计服务 — 依赖平衡提醒（v0.15.0）+ 心情日历（v0.16.0）。
 
 纯本地规则、零模型消耗：聚合近 7 天的消息活动（深夜聊天量）与依赖
 信号（safety.dependency_flagged 审计），信号明确达到阈值时生成温和的
@@ -10,10 +10,14 @@
 - 阈值保守（深夜 ≥8 条、依赖信号 ≥2 次），只在模式明确时提醒，
   避免对正常陪伴使用产生噪音；
 - 提醒文案只关怀不评判：先确认「我一直都在」，再温和邀请平衡。
+
+心情日历（v0.16.0）：用户本人打卡 + 本地活动标注（消息量/深夜量/
+重要日子），AI 不推断心情、不代记（见 mood_calendar）。
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import calendar as _calendar
+from datetime import date, datetime, timedelta
 
 # 深夜窗口：0 点至 6 点（影响睡眠，关怀重点；与消息统计 SQL 口径一致）
 LATE_NIGHT_UNTIL_HOUR = 6
@@ -58,3 +62,72 @@ def weekly_report(svc) -> dict:
                          "也希望现实里的人和事，同样好好待你。"),
             })
     return {"enabled": enabled, "stats": stats, "reminders": reminders}
+
+
+def mood_calendar(svc, month: str = "") -> dict:
+    """心情日历（v0.16.0）：某月逐日视图 = 用户打卡 + 活动标注。
+
+    month 为 YYYY-MM（缺省为本月），非法格式抛 ValueError。返回该月
+    全部日期，每天携带：
+
+    - mood / note：用户本人打卡（可为空；AI 不推断、不代记）；
+    - messages / late_night：当天用户消息数与深夜（0–6 点）消息数
+      （本地统计，全局口径：所有会话与人格，未删除消息）；
+    - important_days：当天发生的重要日子名称（每年重复按当年月日，
+      闰年回退与重要日子模块同口径）；
+    - future：是否未来日期（前端禁用打卡）。
+
+    另附 summary：打卡天数 / 消息总数 / 最常见心情（键，无打卡为空）。
+    """
+    today = date.today()
+    if month:
+        try:
+            first = datetime.strptime(month.strip(), "%Y-%m")
+        except ValueError:
+            raise ValueError(f"月份格式不正确（应为 YYYY-MM）：{month}") \
+                from None
+    else:
+        first = today.replace(day=1)
+    y, mo = first.year, first.month
+    start = date(y, mo, 1)
+    end = date(y, mo, _calendar.monthrange(y, mo)[1])
+    start_iso, end_iso = start.isoformat(), end.isoformat()
+
+    entries = {e["day"]: e
+               for e in svc.moods.list_between(start_iso, end_iso)}
+    activity = svc.sessions.daily_activity(
+        start_iso, end_iso, late_night_until=LATE_NIGHT_UNTIL_HOUR)
+    important = svc.important_dates.occurring_between(start_iso, end_iso)
+
+    days: list[dict] = []
+    cur = start
+    while cur <= end:
+        iso = cur.isoformat()
+        e = entries.get(iso)
+        a = activity.get(iso) or {}
+        days.append({
+            "day": iso,
+            "mood": str(e.get("mood") or "") if e else "",
+            "note": str(e.get("note") or "") if e else "",
+            "messages": int(a.get("messages", 0)),
+            "late_night": int(a.get("late_night", 0)),
+            "important_days": list(important.get(iso, [])),
+            "future": cur > today,
+        })
+        cur += timedelta(days=1)
+
+    checked = [d for d in days if d["mood"]]
+    counts: dict[str, int] = {}
+    for d in checked:
+        counts[d["mood"]] = counts.get(d["mood"], 0) + 1
+    top_mood = max(counts, key=lambda k: counts[k]) if counts else ""
+    return {
+        "month": f"{y:04d}-{mo:02d}",
+        "today": today.isoformat(),
+        "days": days,
+        "summary": {
+            "checked": len(checked),
+            "messages": sum(int(d["messages"]) for d in days),
+            "top_mood": top_mood,
+        },
+    }
