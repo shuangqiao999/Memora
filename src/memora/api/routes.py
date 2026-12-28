@@ -116,6 +116,35 @@ class LLMConfigRequest(BaseModel):
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+    # 模型降级链（v0.16.0）：[{base_url, api_key, model}, …]；
+    # 地址/Key 留空复用主模型配置
+    fallbacks: list[dict] = []
+
+
+def _clean_fallback_request(requested: list[dict], saved: list[dict],
+                            primary_key: str) -> list[dict]:
+    """规范化请求中的备用模型列表（保存/测试共用）。
+
+    丢弃无模型名项；Key 留空或为掩码时复用已保存的同名备用 Key，
+    找不到则复用主模型 Key（与主模型 Key 的掩码规则一致）。
+    """
+    saved_map = {str(f.get("model")): str(f.get("api_key") or "")
+                 for f in saved if isinstance(f, dict)}
+    out: list[dict] = []
+    for fb in (requested or []):
+        if len(out) >= providers.MAX_FALLBACKS:
+            break
+        if not isinstance(fb, dict):
+            continue
+        model = str(fb.get("model") or "").strip()
+        if not model:
+            continue
+        key = str(fb.get("api_key") or "").strip()
+        if not key or key.startswith("****"):
+            key = saved_map.get(model) or primary_key
+        out.append({"base_url": str(fb.get("base_url") or "").strip(),
+                    "api_key": key, "model": model})
+    return out
 
 
 class EmbeddingConfigRequest(BaseModel):
@@ -1024,6 +1053,11 @@ async def get_llm_config(request: Request):
     s = providers.load_llm_settings(svc.data_dir)
     return {"provider": s.provider, "base_url": s.base_url,
             "api_key": _mask_key(s.api_key), "model": s.model,
+            # 降级链回显（v0.16.0）：备用 Key 同样掩码
+            "fallbacks": [{"base_url": f.get("base_url", ""),
+                           "api_key": _mask_key(f.get("api_key", "")),
+                           "model": f.get("model", "")}
+                          for f in s.fallbacks],
             "configured": s.is_configured()}
 
 
@@ -1037,8 +1071,11 @@ async def save_llm_config(req: LLMConfigRequest, request: Request):
         api_key = old.api_key
     if req.provider and req.provider not in providers.PROVIDER_CATALOG:
         raise HTTPException(400, "未知的模型供应商")
+    fallbacks = _clean_fallback_request(req.fallbacks, old.fallbacks,
+                                        api_key)
     s = providers.LLMSettings(provider=req.provider, base_url=req.base_url,
-                              api_key=api_key, model=req.model)
+                              api_key=api_key, model=req.model,
+                              fallbacks=fallbacks)
     providers.save_llm_settings(svc.data_dir, s)
     return {"ok": True, "configured": s.is_configured()}
 
@@ -1056,7 +1093,10 @@ async def test_llm_config(req: LLMConfigRequest, request: Request):
     model = req.model.strip() or saved.model
     if not base or not model:
         return {"ok": False, "message": "请先填写服务地址和模型名称"}
-    client = LLMClient(base, key, model, record_usage=svc.tokens.record)
+    # 降级链一并测试（v0.16.0）：备用 Key 掩码/留空按保存值解析
+    fallbacks = _clean_fallback_request(req.fallbacks, saved.fallbacks, key)
+    client = LLMClient(base, key, model, record_usage=svc.tokens.record,
+                       fallbacks=fallbacks)
     ok, message = await client.test_connection()
     return {"ok": ok, "message": message}
 

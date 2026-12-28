@@ -257,11 +257,19 @@ export interface ProviderDef {
   needs_key: boolean;
 }
 
+// 备用模型（v0.16.0 模型降级链）：主模型失败时按序切换
+export interface FallbackModel {
+  base_url: string;  // 留空 = 复用主模型服务地址
+  api_key: string;   // 留空 = 复用主模型 Key
+  model: string;     // 备用模型名称（必填）
+}
+
 export interface LLMConfig {
   provider: string;
   base_url: string;
   api_key: string;
   model: string;
+  fallbacks: FallbackModel[];
   configured: boolean;
 }
 

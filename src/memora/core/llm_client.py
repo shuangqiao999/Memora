@@ -170,6 +170,7 @@ class LLMClient:
         max_retries: int | None = None,
         record_usage: Callable[
             [str, str, int, int, int, int], None] | None = None,
+        fallbacks: list[dict] | None = None,
     ):
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
@@ -181,6 +182,26 @@ class LLMClient:
         # 用量记录钩子（容器注入 TokenStore.record）：
         # (scene, model, prompt, completion, total, reasoning)
         self._record_usage = record_usage
+        # 模型降级链（v0.16.0）：主模型调用失败时按序切换备用模型。
+        # 备用客户端自身不再带降级（链只有一层）；重试关闭——主模型
+        # 已按配置重试过，降级链应快速换模型而非再等退避。
+        # 地址/Key 留空的备用项复用主模型端点（同一服务多模型场景）。
+        self._fallbacks: list[LLMClient] = [
+            LLMClient(
+                (fb.get("base_url") or "").strip() or self.base_url,
+                (fb.get("api_key") or "").strip() or self.api_key,
+                str(fb.get("model") or "").strip(),
+                max_retries=0,
+                record_usage=self._record_usage,
+            )
+            for fb in (fallbacks or [])
+            if isinstance(fb, dict) and str(fb.get("model") or "").strip()
+        ]
+
+    @property
+    def fallback_models(self) -> list[str]:
+        """备用模型名列表（设置页回显/状态展示用）。"""
+        return [fb.model for fb in self._fallbacks]
 
     # ── 内部工具 ──
 
@@ -269,13 +290,10 @@ class LLMClient:
 
     # ── 公开接口 ──
 
-    async def chat(
-        self,
-        messages: list[dict[str, Any]],
-        temperature: float = 0.7,
-        max_tokens: int = 2048,
-        scene: str = "unknown",
-    ) -> str:
+    async def _chat_once(self, messages: list[dict[str, Any]],
+                         temperature: float, max_tokens: int,
+                         scene: str) -> str:
+        """单次非流式调用（不含降级切换）。"""
         payload = {
             "model": self.model,
             "messages": messages,
@@ -289,6 +307,42 @@ class LLMClient:
         self._record(scene, data.get("usage") if isinstance(data, dict) else None)
         return self._extract_content(data)
 
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.7,
+        max_tokens: int = 2048,
+        scene: str = "unknown",
+    ) -> str:
+        """非流式调用；失败时按序切换备用模型（v0.16.0 降级链）。
+
+        chat_json 建立在 chat 之上，自动继承降级能力。
+        """
+        try:
+            return await self._chat_once(messages, temperature,
+                                         max_tokens, scene)
+        except LLMError as e:
+            return await self._chat_fallback(e, messages, temperature,
+                                             max_tokens, scene)
+
+    async def _chat_fallback(self, first_err: LLMError,
+                             messages: list[dict[str, Any]],
+                             temperature: float, max_tokens: int,
+                             scene: str) -> str:
+        """主模型失败后逐个尝试备用模型；全部失败抛出最后一个错误。"""
+        err = first_err
+        for fb in self._fallbacks:
+            logger.warning("模型调用失败，降级到备用模型 %s：%s",
+                           fb.model, str(err)[:120])
+            try:
+                return await fb._chat_once(messages, temperature,
+                                           max_tokens, scene)
+            except LLMError as e:
+                err = e
+                logger.warning("备用模型 %s 也失败：%s",
+                               fb.model, str(e)[:120])
+        raise err
+
     async def chat_stream(
         self,
         messages: list[dict[str, Any]],
@@ -297,6 +351,47 @@ class LLMClient:
         scene: str = "unknown",
     ) -> AsyncIterator[str]:
         """流式输出，逐块 yield 文本增量。
+
+        模型降级链（v0.16.0）：失败时仅在尚未输出任何内容的前提下才
+        允许切换备用模型——已开始输出后重发会造成内容重复；
+        stream_options 兼容降级见 _stream_with_options。
+        """
+        yielded = False
+        try:
+            async for piece in self._stream_with_options(
+                    messages, temperature, max_tokens, scene):
+                yielded = True
+                yield piece
+        except LLMError as e:
+            if yielded or not self._fallbacks:
+                raise
+            err = e
+            for fb in self._fallbacks:
+                logger.warning("模型流式调用失败，降级到备用模型 %s：%s",
+                               fb.model, str(err)[:120])
+                started = False
+                try:
+                    async for piece in fb._stream_with_options(
+                            messages, temperature, max_tokens, scene):
+                        started = True
+                        yield piece
+                    return
+                except LLMError as e2:
+                    if started:
+                        raise  # 备用模型已开始输出，不可再换（内容会重复）
+                    err = e2
+                    logger.warning("备用模型 %s 流式也失败：%s",
+                                   fb.model, str(e2)[:120])
+            raise err from None
+
+    async def _stream_with_options(
+        self,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        max_tokens: int,
+        scene: str,
+    ) -> AsyncIterator[str]:
+        """单次流式调用（不含降级切换）。
 
         附带 stream_options.include_usage 以获取流末尾 chunk 的用量
         （OpenAI 兼容约定）；服务器不识别该字段而返回 400/422 时，
@@ -406,16 +501,24 @@ class LLMClient:
         return result
 
     async def test_connection(self) -> tuple[bool, str]:
-        """连通性测试，返回 (成功与否, 说明)。"""
+        """连通性测试（含降级链），返回 (成功与否, 说明)。
+
+        先试主模型，失败按序试备用模型（v0.16.0）；成功时说明中
+        标明来自哪个模型，全部失败时汇总各模型错误片段。
+        """
         if not self.base_url or not self.model:
             return False, "请先填写服务地址和模型名称"
-        try:
-            reply = await self.chat(
-                [{"role": "user", "content": "你好，请回复「连接成功」"}],
-                temperature=0.0, max_tokens=32, scene="test",
-            )
-            return True, f"连接成功。模型回复：{reply[:60]}"
-        except LLMError as e:
-            return False, str(e)[:200]
-        except Exception as e:  # noqa: BLE001
-            return False, f"连接失败：{e}"[:200]
+        failures: list[str] = []
+        for i, c in enumerate([self, *self._fallbacks]):
+            try:
+                reply = await c._chat_once(
+                    [{"role": "user", "content": "你好，请回复「连接成功」"}],
+                    0.0, 32, "test")
+                if i == 0:
+                    return True, f"连接成功。模型回复：{reply[:60]}"
+                return True, f"备用模型 {c.model} 可用。模型回复：{reply[:60]}"
+            except LLMError as e:
+                failures.append(f"{c.model or c.base_url}：{str(e)[:80]}")
+            except Exception as e:  # noqa: BLE001
+                failures.append(f"{c.model or c.base_url}：{e}"[:100])
+        return False, "连接失败：" + "；".join(failures)[:200]

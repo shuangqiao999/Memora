@@ -153,12 +153,17 @@ class Services:
     # ── 模型适配 ──
 
     def get_llm(self) -> LLMClient | None:
-        """按当前持久化配置构建 LLM 客户端；未配置返回 None。"""
+        """按当前持久化配置构建 LLM 客户端；未配置返回 None。
+
+        含模型降级链（v0.16.0）：配置了 fallbacks 时主模型失败自动
+        按序切换备用模型。
+        """
         s = load_llm_settings(self.data_dir)
         base, key, model = resolve(s)
         if not base or not model:
             return None
-        return LLMClient(base, key, model, record_usage=self.tokens.record)
+        return LLMClient(base, key, model, record_usage=self.tokens.record,
+                         fallbacks=s.fallbacks)
 
     def llm_configured(self) -> bool:
         return self.get_llm() is not None

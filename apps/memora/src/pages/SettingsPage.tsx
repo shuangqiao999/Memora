@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { EmbeddingConfig, ImportantDate, LLMConfig, PrivacySettings, ProviderDef, QQConfig, SessionItem, TTSVoice } from "../types";
+import type { EmbeddingConfig, FallbackModel, ImportantDate, LLMConfig, PrivacySettings, ProviderDef, QQConfig, SessionItem, TTSVoice } from "../types";
 import { Badge, SectionTitle } from "../components";
 
 const RELEASES_URL =
@@ -30,7 +30,7 @@ interface Props {
 export default function SettingsPage({ showToast, onSettingsChange }: Props) {
   const [providers, setProviders] = useState<ProviderDef[]>([]);
   const [cfg, setCfg] = useState<Omit<LLMConfig, "configured">>({
-    provider: "", base_url: "", api_key: "", model: "",
+    provider: "", base_url: "", api_key: "", model: "", fallbacks: [],
   });
   const [configured, setConfigured] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -247,6 +247,7 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
         setCfg({
           provider: cur.provider, base_url: cur.base_url,
           api_key: cur.api_key, model: cur.model,
+          fallbacks: cur.fallbacks || [],
         });
         setConfigured(cur.configured);
         setEmb({
@@ -275,6 +276,14 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
       base_url: p && !c.base_url.trim() ? p.base_url : c.base_url,
     }));
     setTestResult(null);
+  };
+
+  // 备用模型编辑（v0.16.0 模型降级链）：按行内补丁更新
+  const updateFb = (i: number, patch: Partial<FallbackModel>) => {
+    setCfg((c) => ({
+      ...c,
+      fallbacks: c.fallbacks.map((fb, j) => (j === i ? { ...fb, ...patch } : fb)),
+    }));
   };
 
   const doTest = async () => {
@@ -556,6 +565,67 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
                   ))}
                 </div>
               )}
+            </div>
+
+            {/* 模型降级链（v0.16.0）：主模型失败时按序切换备用模型 */}
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <span className="text-xs text-slate-400">
+                  备用模型（降级链，最多 3 个）
+                </span>
+                <button
+                  className="text-xs text-amber-400 hover:text-amber-300 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                  disabled={cfg.fallbacks.length >= 3}
+                  onClick={() => setCfg({
+                    ...cfg,
+                    fallbacks: [...cfg.fallbacks,
+                      { base_url: "", api_key: "", model: "" }],
+                  })}
+                >
+                  ＋ 添加备用
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-600 mb-2">
+                主模型调用失败（网络错误 / 限流 / 服务端错误）时，按顺序自动切换到
+                备用模型；地址与 Key 留空则复用主模型配置（适合同一服务下的多个模型）。
+              </div>
+              {cfg.fallbacks.map((fb, i) => (
+                <div
+                  key={i}
+                  className="space-y-1.5 mb-2 border border-slate-800 rounded-lg p-2"
+                >
+                  <input
+                    className="input !py-1 text-xs"
+                    value={fb.model}
+                    placeholder="备用模型名称（必填）"
+                    onChange={(e) => updateFb(i, { model: e.target.value })}
+                  />
+                  <input
+                    className="input !py-1 text-xs"
+                    value={fb.base_url}
+                    placeholder="API 地址（留空 = 复用主模型）"
+                    onChange={(e) => updateFb(i, { base_url: e.target.value })}
+                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      className="input !py-1 text-xs flex-1"
+                      type="password"
+                      value={fb.api_key}
+                      placeholder="API Key（留空 = 复用主模型）"
+                      onChange={(e) => updateFb(i, { api_key: e.target.value })}
+                    />
+                    <button
+                      className="btn-ghost !py-1 text-xs !text-rose-300"
+                      onClick={() => setCfg({
+                        ...cfg,
+                        fallbacks: cfg.fallbacks.filter((_, j) => j !== i),
+                      })}
+                    >
+                      移除
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
 
             {testResult && (

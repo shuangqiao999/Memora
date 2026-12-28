@@ -9,10 +9,37 @@ from __future__ import annotations
 import json
 import logging
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# 降级链最多备用模型数（API 层稳健上限；设置页 UI 限 3 个）
+MAX_FALLBACKS = 5
+
+
+def _clean_fallbacks(raw: Any) -> list[dict]:
+    """规范化备用模型列表（备份文件/请求体属不可信输入）。
+
+    仅保留 model 非空的字典项；地址与 Key 可留空（运行时复用主模型
+    配置）；截断到 MAX_FALLBACKS 条。
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw:
+        if len(out) >= MAX_FALLBACKS:
+            break
+        if not isinstance(item, dict):
+            continue
+        model = str(item.get("model") or "").strip()
+        if not model:
+            continue
+        out.append({"base_url": str(item.get("base_url") or "").strip(),
+                    "api_key": str(item.get("api_key") or "").strip(),
+                    "model": model})
+    return out
 
 
 @dataclass
@@ -59,6 +86,9 @@ class LLMSettings:
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+    # 模型降级链（v0.16.0）：[{base_url, api_key, model}, …]；
+    # 地址/Key 留空表示复用主模型配置，model 必填
+    fallbacks: list[dict] = field(default_factory=list)
 
     def is_configured(self) -> bool:
         base, _, _model = resolve(self)
@@ -74,6 +104,7 @@ class LLMSettings:
             base_url=str(data.get("base_url", "")),
             api_key=str(data.get("api_key", "")),
             model=str(data.get("model", "")),
+            fallbacks=_clean_fallbacks(data.get("fallbacks")),
         )
 
 
