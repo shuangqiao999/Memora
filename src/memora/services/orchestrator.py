@@ -253,13 +253,24 @@ class Orchestrator:
             except Exception:
                 logger.exception("用户画像读取失败（本轮跳过画像注入）")
 
+        # ── 4c. 话题连续性（v0.16.0）：近 7 天其他活跃会话的摘要片段，
+        #     供自然衔接参考；无痕会话与不记忆模式不跨会话读取 ──
+        recent_topics: list[dict] = []
+        if svc.settings.get("memory_enabled", True) and not memory_off:
+            try:
+                recent_topics = svc.session_service.recent_topics(
+                    session_id, persona_id=pid)
+            except Exception:
+                logger.exception("最近话题读取失败（本轮跳过话题连续性）")
+
         # ── 5/6. 人格编译 + Prompt 组装（设计书 §7.4 顺序；v0.12.0：
         #     人格文件与亲密度都取会话归属人格，切换即时生效）──
         profile = svc.persona_service.get_or_create(pid)
         system_prompt = svc.persona_service.compile_system_prompt(
             profile["persona"], memories=injected, session_summary=summary,
             safety=safety, emotion=emotion, user_profile=profile_text,
-            intimacy_row=svc.intimacies.latest(pid))
+            intimacy_row=svc.intimacies.latest(pid),
+            recent_topics=recent_topics)
 
         llm_messages = [{"role": "system", "content": system_prompt}]
         for m in context[:-1]:  # 最后一条即刚入库的用户消息

@@ -183,6 +183,44 @@ class SessionStore:
             return ""
         return crypto.decrypt(row["summary_enc"] or "")
 
+    def recent_topic_context(self, exclude_session_id: str = "",
+                             persona_id: Any = _UNSET,
+                             days: int = 7, limit: int = 3) -> list[dict]:
+        """最近聊过的话题（v0.16.0 话题连续性）：近 N 天活跃的其他会话摘要。
+
+        口径（与记忆/画像注入的隐私边界一致）：
+        - 只取同归属人格的会话（不跨人格）；
+        - 排除当前会话与无痕会话（memory_disabled）；
+        - 只取已有非空摘要的会话，按最近活动倒序，最多 limit 条；
+        - 摘要解密后截断 120 字——仅作自然衔接参考，不整段注入。
+        """
+        cutoff = (datetime.now() - timedelta(days=max(1, days))).isoformat(
+            timespec="seconds")
+        sql = ("SELECT id, title, summary_enc, updated_at FROM sessions"
+               " WHERE summary_enc != '' AND memory_disabled = 0"
+               " AND updated_at >= ?")
+        params: list[Any] = [cutoff]
+        pid = self.resolve_persona(persona_id)
+        if pid:
+            sql += " AND persona_id = ?"
+            params.append(pid)
+        if exclude_session_id:
+            sql += " AND id != ?"
+            params.append(exclude_session_id)
+        sql += " ORDER BY updated_at DESC LIMIT ?"
+        params.append(max(1, limit))
+        rows = self._conn.execute(sql, params).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            summary = (crypto.decrypt(r["summary_enc"] or "") or "").strip()
+            if not summary:
+                continue
+            out.append({"session_id": r["id"],
+                        "title": r["title"] or "未命名会话",
+                        "summary": summary[:120],
+                        "updated_at": r["updated_at"]})
+        return out
+
     def update_emotion(self, session_id: str, emotion: str) -> None:
         with self._conn as conn:
             conn.execute(

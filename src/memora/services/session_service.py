@@ -169,6 +169,18 @@ class SessionService:
                for m in messages if m.get("content")]
         return summary, ctx
 
+    def recent_topics(self, exclude_session_id: str = "",
+                      persona_id: str | None = None,
+                      days: int = 7, limit: int = 3) -> list[dict]:
+        """话题连续性（v0.16.0）：近 N 天活跃的其他会话摘要。
+
+        供编排注入作自然衔接参考（摘要截断，非全文）；按会话归属
+        人格口径，排除当前会话与无痕会话。
+        """
+        pid = persona_id or self._store.resolve_persona()
+        return self._store.recent_topic_context(
+            exclude_session_id, persona_id=pid, days=days, limit=limit)
+
     def schedule_summary_if_needed(self, session_id: str) -> bool:
         """消息积累到阈值时入队摘要任务；返回是否入队。"""
         session = self._store.get_session(session_id)

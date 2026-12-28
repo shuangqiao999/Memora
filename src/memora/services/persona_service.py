@@ -141,6 +141,7 @@ class PersonaService:
         emotion: str = "",
         user_profile: str = "",
         intimacy_row: dict | None = None,
+        recent_topics: list[dict] | None = None,
     ) -> str:
         st = persona.get("stable_traits", {}) or {}
         up = persona.get("user_preferences", {}) or {}
@@ -214,6 +215,18 @@ class PersonaService:
         if user_profile and user_profile.strip():
             parts.append("\n".join(
                 [prompts.PROFILE_INJECTION_NOTE, user_profile.strip()]))
+
+        # 5c. 最近聊过的话题（v0.16.0 话题连续性：近 7 天其他活跃会话的
+        #     摘要片段，仅作自然衔接参考；不主动罗列、不生硬提起）
+        if recent_topics:
+            topic_lines = ["【最近聊过的话题】（供衔接参考）"]
+            for t in recent_topics:
+                title = (t.get("title") or "").strip() or "之前的对话"
+                topic_lines.append(f"- 「{title}」：{t.get('summary', '')}")
+            topic_lines.append(
+                "只有当用户自然提及相关内容时，才顺着这些话题自然接话；"
+                "不要主动罗列或生硬提起。")
+            parts.append("\n".join(topic_lines))
 
         # 6. 当前关系状态（来自自动亲密度评估，取代原手动 relationship_state；
         #    v0.12.0：编排层传入会话归属人格的最新评估行，关系语气不跨人格）
