@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -1255,8 +1256,11 @@ async def save_qq_config(req: QQConfigRequest, request: Request):
                                              "configured": s.is_configured()})
     runner = getattr(request.app.state, "qq_runner", None)
     if runner is not None:
-        # 按新配置幂等重启（未启用/凭据不全时内部停止旧实例并返回 False）
-        runner.start()
+        # 按新配置幂等重启（未启用/凭据不全时内部停止旧实例并返回 False）。
+        # start() 内部对旧线程 join/close 最长阻塞约 10s（见 _stop_locked），
+        # 直接在事件循环线程跑会冻结并发的 SSE 聊天流与健康检查——放线程池
+        # （start 自带 threading.Lock，跨线程安全）。
+        await asyncio.to_thread(runner.start)
     st = runner.status() if runner is not None else {
         "running": False, "last_error": "", "started_at": ""}
     return {"ok": True, "configured": s.is_configured(), **st}
@@ -1463,14 +1467,24 @@ async def asr_transcribe(request: Request):
     （10MB）。识别是阻塞 CPU 工作 → 放线程池，不阻塞事件循环。
     失败绝不抛异常：返回 ok=False + 友好原因。
     """
-    import asyncio
-
     svc = _svc(request)
     from ..core import asr
     if not svc.settings.get("asr_enabled", True):
         return {"ok": False,
                 "message": "本地语音识别已关闭，可在「隐私与设置」中开启"}
-    body = await request.body()
+    # 流式读取 + 超限即断（v0.17.1）：此前 await request.body() 会把整个请求
+    # 体先缓冲进内存、再由 asr 校验上限——超大请求体在被拒绝前即可造成内存
+    # 峰值。现边读边累计，超过上限立即返回，不进入识别。
+    chunks: list[bytes] = []
+    total = 0
+    async for part in request.stream():
+        total += len(part)
+        if total > asr.MAX_AUDIO_BYTES:
+            return {"ok": False,
+                    "message": "录音文件过大"
+                               f"（上限 {asr.MAX_AUDIO_BYTES // (1024 * 1024)}MB）"}
+        chunks.append(part)
+    body = b"".join(chunks)
     ok, text = await asyncio.to_thread(asr.transcribe_wav, body)
     if ok:
         return {"ok": True, "text": text}

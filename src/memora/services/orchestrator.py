@@ -177,7 +177,10 @@ class Orchestrator:
         if safety.level == "crisis_high":
             # 高级危机：模板优先，不走模型自由生成（设计书 §5.6）
             reply = svc.safety.crisis_response()
-            svc.session_service.add_user_message(session_id, message, trace_id)
+            # v0.17.1：regenerate 模式复用既有用户消息（add_user_message=False），
+            # 此处若无条件再加会把提问重复落库（与常规路径的守卫一致）。
+            if add_user_message:
+                svc.session_service.add_user_message(session_id, message, trace_id)
             svc.session_service.add_assistant_message(session_id, reply, trace_id)
             svc.audit.add("safety.triggered", object_type="session",
                           object_id=session_id,
@@ -320,6 +323,13 @@ class Orchestrator:
             yield {"event": "error",
                    "data": {"message": "模型输出出现异常，请重试。",
                             "trace_id": trace_id}}
+            # v0.17.1：与 LLMError 路径对齐补发 done（failed），否则客户端
+            # 收不到「流已结束」信号，「是否正常结束」语义不一致。
+            yield {"event": "done",
+                   "data": {"session_id": session_id, "trace_id": trace_id,
+                            "safety_level": safety.level,
+                            "memory_count": len(injected), "llm_configured": True,
+                            "failed": True}}
             return
 
         reply_text = "".join(pieces).strip()
@@ -327,6 +337,12 @@ class Orchestrator:
             yield {"event": "error",
                    "data": {"message": "模型没有返回内容，请重试。",
                             "trace_id": trace_id}}
+            # v0.17.1：与 LLMError 路径对齐补发 done（failed）。
+            yield {"event": "done",
+                   "data": {"session_id": session_id, "trace_id": trace_id,
+                            "safety_level": safety.level,
+                            "memory_count": len(injected), "llm_configured": True,
+                            "failed": True}}
             return
 
         # ── 8. 后置安全检查（设计书 §5.5-8）──
@@ -352,15 +368,18 @@ class Orchestrator:
             session_id, reply_text, trace_id)
 
         # ── 10. 异步任务入队（设计书 §11.2：不阻塞聊天；无痕会话不抽取记忆）──
-        if (config.extraction_enabled
-                and svc.settings.get("memory_enabled", True)
-                and not memory_off):
-            svc.jobs.enqueue("extract", {
-                "session_id": session_id,
-                "message_ids": [user_msg.get("message_id", ""),
-                                assistant_msg.get("message_id", "")],
-            })
+        # v0.17.1：入队统一包进 try——此前 extract 入队裸奔，DB 异常会穿透
+        # SSE 生成器（客户端收不到 done/error、回复流被破坏）。入队失败只应
+        # 损失后台任务，不应影响已成功落库的回复。
         try:
+            if (config.extraction_enabled
+                    and svc.settings.get("memory_enabled", True)
+                    and not memory_off):
+                svc.jobs.enqueue("extract", {
+                    "session_id": session_id,
+                    "message_ids": [user_msg.get("message_id", ""),
+                                    assistant_msg.get("message_id", "")],
+                })
             if svc.session_service.schedule_summary_if_needed(session_id):
                 pass  # summarize 任务已入队
             if svc.settings.get("persona_llm_suggest", True) and \

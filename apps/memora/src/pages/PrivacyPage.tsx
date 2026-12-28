@@ -411,7 +411,7 @@ export default function PrivacyPage({
                 className="input flex-1"
                 value={topicInput}
                 onChange={(e) => setTopicInput(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && addTopic()}
+                onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && addTopic()}
                 placeholder="输入话题后回车添加"
               />
               <button className="btn-ghost" onClick={addTopic}>

@@ -384,7 +384,7 @@ export default function GraphPage({ settings, onSettingsChange, showToast }: Pro
                         color: kind === "relation" ? "#fbbf24" : "#94a3b8",
                       }}
                     >
-                      {kind === "relation" ? label || "相关" : `相似 ${(node.degree && "") || ""}${""}`}
+                      {kind === "relation" ? label || "相关" : "相似"}
                     </span>
                   </div>
                   <div className="text-xs text-slate-300 leading-snug line-clamp-2">

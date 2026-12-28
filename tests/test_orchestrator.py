@@ -223,3 +223,32 @@ async def test_llm_safety_off_by_default(svc):
         pass
 
     assert fake.json_calls == 0
+
+
+# ── v0.17.1：流式失败路径一致性回归（L3）──
+
+class BrokenStreamLLM(FakeLLM):
+    """替身：产出若干增量后抛非 LLMError 的通用异常（模拟连接被重置等）。"""
+
+    async def chat_stream(self, messages, temperature=0.7, max_tokens=1024,
+                          scene="unknown"):
+        self.stream_calls.append(messages)
+        yield "部分内容"
+        raise RuntimeError("连接被重置")
+
+
+async def test_stream_generic_error_still_emits_done(svc):
+    """v0.17.1（L3）：通用异常路径在 error 后同样补发 done(failed)，与
+    LLMError 路径一致——客户端需要「流已结束」信号，此前只发 error 就
+    return，「是否正常结束」语义不一致。"""
+    fake = BrokenStreamLLM()
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+
+    events = []
+    async for ev in svc.orchestrator.chat("", "你好"):
+        events.append(ev)
+    kinds = [e["event"] for e in events]
+    assert "error" in kinds
+    assert "done" in kinds
+    done = next(e for e in events if e["event"] == "done")
+    assert done["data"].get("failed") is True

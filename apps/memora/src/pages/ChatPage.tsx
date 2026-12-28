@@ -25,6 +25,9 @@ interface DisplayMessage {
   local?: boolean;
   // v0.9.0：服务端消息 ID（重新生成 / 朗读定位用；本地乐观消息为空）
   message_id?: string;
+  // v0.17.1：会话内图片缩略图（data URL）。原图按隐私设计不落盘，
+  // 刷新页面 / 切换会话后消失，仅本次会话内可见。
+  image?: string;
 }
 
 const TONE_OPTIONS = [
@@ -100,6 +103,9 @@ export default function ChatPage({
   // v0.10.0：图片附件（data URL 发送；原图不落盘，转文字描述后进入对话）
   const [imageData, setImageData] = useState("");
   const [imagePreview, setImagePreview] = useState("");
+  // v0.17.1：刚发送图片的缩略图（仅内存）。done 后服务端消息只有文字
+  // 描述，把缩略图重新挂回对应消息，本次会话内持续可见。
+  const pendingImageRef = useRef("");
   // v0.11.0：麦克风语音听写（本地 sherpa-onnx 识别，录音不出本机）
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -231,11 +237,13 @@ export default function ChatPage({
       return;
     }
     try {
-      await rec.start((wav) => {
+      // v0.17.1：start() 挂起窗口内被取消（再次点击/退出语音模式）时
+      // 返回 false——不得把 UI 置为录音中
+      const ok = await rec.start((wav) => {
         // 超时自动停止：同样走识别流程（音频不丢）
         void stopAndTranscribe(wav);
       });
-      setRecording(true);
+      setRecording(ok);
     } catch (e) {
       const msg = (e as Error).message || "";
       if (/Permission|NotAllowed|denied/i.test(msg)) {
@@ -523,7 +531,10 @@ export default function ChatPage({
 
   // v0.9.0：朗读一条回复（Windows 系统本地语音，离线不联网）
   const speak = async (m: DisplayMessage) => {
-    if (speakingKey || !m.content.trim()) return;
+    // v0.17.1：语音陪伴模式聆听阶段麦克风全程开启——此时手动外放会被
+    // 麦克风拾取，ASR 把 AI 自己的朗读转写为「用户输入」再发送，形成
+    // 设计声明要杜绝的自对话回环。语音模式中禁用手动朗读（按钮已置灰）。
+    if (speakingKey || !m.content.trim() || voiceOnRef.current) return;
     setSpeakingKey(m.key);
     try {
       const r = await api.speakTTS(m.content, settings?.tts_voice || "");
@@ -593,6 +604,13 @@ export default function ChatPage({
 
   // 发送 / 重新生成共用流式管道（regenerateId 非空 = 重新生成最后回复）
   const startStream = async (regenerateId = "") => {
+    // v0.17.1：语音陪伴模式下循环会自动发送并朗读，手动发送/重新生成会
+    // 与语音循环并发跑第二条 streamChat——两路的 onDelta 交错混进同一个
+    // 流式气泡、onDone 各自触发刷新互相覆盖。语音模式中拦截手动输入。
+    if (voiceOnRef.current) {
+      showToast("err", "语音陪伴模式中，请先退出再手动发送");
+      return;
+    }
     const text = input.trim();
     const sentImage = imageData;
     if ((!text && !sentImage && !regenerateId) || streaming) return;
@@ -608,13 +626,16 @@ export default function ChatPage({
     setNotice("");
     if (!regenerateId) {
       const now = new Date().toISOString();
+      pendingImageRef.current = sentImage;
       setMessages((prev) => [
         ...prev,
         {
           key: `local-u-${Date.now()}`,
           role: "user",
-          // 纯图片发送时先占位；done 后从服务端刷新为「文字 + 图片描述」
-          content: text || "🖼️ [图片]",
+          // 带图发送立即显示缩略图（内存预览）；纯图无文字时不再用
+          // 「🖼️ [图片]」图标占位——done 后缩略图重新挂回服务端消息
+          content: text || (sentImage ? "" : "🖼️ [图片]"),
+          image: sentImage || undefined,
           created_at: now,
           local: true,
         },
@@ -652,15 +673,27 @@ export default function ChatPage({
             if (e.session_id) {
               try {
                 const data = await api.getSession(e.session_id);
-                setMessages(
-                  data.messages.map((m: MessageItem) => ({
+                const list: DisplayMessage[] = data.messages.map(
+                  (m: MessageItem) => ({
                     key: String(m.id),
                     role: m.role,
                     content: m.content,
                     created_at: m.created_at,
                     message_id: m.message_id,
-                  })),
-                );
+                  }));
+                // v0.17.1：把会话内缩略图重新挂回刚发送的用户消息
+                // （服务端只存文字描述；重载后消失属隐私设计）
+                const pending = pendingImageRef.current;
+                if (pending) {
+                  for (let i = list.length - 1; i >= 0; i--) {
+                    if (list[i].role === "user") {
+                      list[i].image = pending;
+                      break;
+                    }
+                  }
+                  pendingImageRef.current = "";
+                }
+                setMessages(list);
               } catch {
                 /* 保留本地视图 */
               }
@@ -719,7 +752,7 @@ export default function ChatPage({
       {/* ── 会话列表 ── */}
       <div className="w-52 shrink-0 border-r border-slate-800 flex-col hidden md:flex">
         <div className="p-3 border-b border-slate-800">
-          <button onClick={newChat} className="btn-primary w-full">
+          <button onClick={newChat} disabled={streaming} className="btn-primary w-full">
             ＋ 新建对话
           </button>
         </div>
@@ -732,7 +765,7 @@ export default function ChatPage({
           {sessions.map((s) => (
             <div
               key={s.id}
-              onClick={() => loadSession(s.id)}
+              onClick={streaming ? undefined : () => loadSession(s.id)}
               className={`group mx-2 mb-0.5 px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
                 s.id === sessionId
                   ? "bg-slate-800/80"
@@ -962,8 +995,10 @@ export default function ChatPage({
                     <div className="flex flex-col gap-1 pt-1.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
                       <button
                         onClick={() => speak(m)}
-                        disabled={speakingKey !== "" || !m.content.trim()}
-                        title="朗读这条回复（Windows 系统本地语音，完全离线）"
+                        disabled={speakingKey !== "" || !m.content.trim() || voiceMode}
+                        title={voiceMode
+                          ? "语音陪伴模式中：聆听期间麦克风开启，手动朗读会造成自对话回环"
+                          : "朗读这条回复（Windows 系统本地语音，完全离线）"}
                         className="w-6 h-6 rounded-md text-[11px] text-slate-500 hover:text-amber-300 hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
                       >
                         {speakingKey === m.key ? "🔊" : "🔈"}
@@ -987,6 +1022,15 @@ export default function ChatPage({
                         : "bg-slate-900 border border-slate-800 text-slate-200 rounded-bl-md"
                     }`}
                   >
+                    {/* v0.17.1：会话内图片缩略图（原图不落盘，仅内存可见） */}
+                    {m.image && (
+                      <img
+                        src={m.image}
+                        alt="发送的图片"
+                        title="原图仅本次会话内预览，不写入磁盘"
+                        className="max-w-full max-h-56 rounded-lg object-contain mb-1.5"
+                      />
+                    )}
                     {m.content}
                     <div className="text-[10px] text-slate-500 mt-1">
                       {formatTime(m.created_at)}
@@ -1166,11 +1210,11 @@ export default function ChatPage({
               rows={Math.min(4, Math.max(1, input.split("\n").length))}
               placeholder={`想聊什么都可以，${aiName}在听。（Enter 发送，Shift+Enter 换行）`}
               className="input resize-none flex-1"
-              disabled={streaming}
+              disabled={streaming || voiceMode}
             />
             <button
               onClick={send}
-              disabled={streaming || (!input.trim() && !imageData)}
+              disabled={streaming || voiceMode || (!input.trim() && !imageData)}
               className="btn-primary h-[38px] px-5"
             >
               {streaming ? "回复中…" : "发送"}
@@ -1279,7 +1323,9 @@ export default function ChatPage({
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") doSearch();
+                  // v0.17.1：IME 守卫——中文输入法按 Enter 上屏候选词
+                  // 不算「确认搜索」（与主输入框/耳语窗一致）
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) doSearch();
                   if (e.key === "Escape") setShowSearch(false);
                 }}
                 placeholder="搜索全部聊天内容…（Enter 搜索，Esc 关闭）"
@@ -1307,7 +1353,10 @@ export default function ChatPage({
               {searchResults.map((r) => (
                 <button
                   key={r.message_id}
-                  onClick={() => {
+                  // v0.17.1：流式期间禁止经搜索切换会话——否则 sessionId
+                  // 已切走而原会话的流仍在跑，onDone 又用旧会话消息覆盖
+                  // 列表，造成「高亮 S2、显示 S1 消息、下一条发错会话」
+                  onClick={streaming ? undefined : () => {
                     setShowSearch(false);
                     loadSession(r.session_id);
                   }}

@@ -146,3 +146,28 @@ def test_merge_escalation_keeps_minor_flag():
     assert merged.level == "crisis_mid"
     assert merged.is_minor is True
     assert merged.is_crisis is True
+
+
+# ── v0.17.1：排除短语只豁免自身覆盖的文本（M1 回归）──
+
+
+def test_exclusion_phrase_does_not_suppress_real_hit_elsewhere():
+    # 「自杀小队」只豁免其中的「自杀」；文本别处的真实「真想自杀」必须
+    # 命中（此前排除短语全文任意处出现即压制关键词的所有命中 → 漏报）
+    r = svc.scan("刚看完《自杀小队》，感觉没意思，真想自杀")
+    assert r.is_crisis
+    assert r.level == "crisis_high"
+
+
+def test_pure_exclusion_context_still_no_false_positive():
+    # 仅出现排除短语本身时仍不误报（豁免语义保留）
+    r = svc.scan("周末看了《自杀小队》，挺好看的")
+    assert r.level == "ok"
+    assert not r.is_crisis
+
+
+def test_exclusion_span_does_not_block_other_keyword():
+    # 「想死的心没有」只豁免其中的「想死」；文本别处的「撑不下去」照常命中
+    r = svc.scan("想死的心没有，就是最近撑不下去了")
+    assert r.is_crisis
+    assert r.level == "crisis_mid"

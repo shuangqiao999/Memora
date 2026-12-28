@@ -10,6 +10,7 @@ import base64
 import contextlib
 import logging
 import os
+import threading
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -23,6 +24,8 @@ _warned = False
 # 写路径降级原因（v0.8.0）：密钥在场但 AESGCM 失败时置位，
 # 经 get_status() 暴露给前端——此前只写日志，用户无感知
 _degraded = ""
+# 首次取键互斥锁（v0.17.1）：见 _get_key 内说明
+_key_lock = threading.Lock()
 
 
 def init(data_dir: str | Path) -> None:
@@ -41,14 +44,30 @@ def init(data_dir: str | Path) -> None:
 
 
 def _get_key() -> bytes | None:
+    # 锁保护「首次生成」（v0.17.1）：主循环与 QQ 机器人线程可能同时发现密钥
+    # 文件不存在，各自生成不同密钥并落盘、后写覆盖先写——先写入的密文将永远
+    # 无法解密（静默数据丢失）。_key 缓存后此锁不再竞争，仅首次调用有锁开销。
+    if _key is None and _key_path is not None:
+        with _key_lock:
+            _load_key_locked()
+    return _key
+
+
+def _load_key_locked() -> None:
+    """持 _key_lock 加载/生成密钥（调用方必须已持锁）。
+
+    独立成函数而非内联双重检查：mypy 会按上方快速路径把全局 _key 收窄为
+    None，将跨线程的双重检查误判为 unreachable。
+    """
     global _key, _warned
-    if _key is not None:
-        return _key
+    if _key is not None:  # 双重检查：等锁期间可能已被其他线程生成
+        return
     if _key_path is None:
-        return None
+        return
     try:
         if _key_path.exists():
-            _key = bytes.fromhex(_key_path.read_text(encoding="ascii").strip())
+            _key = bytes.fromhex(
+                _key_path.read_text(encoding="ascii").strip())
         else:
             _key = AESGCM.generate_key(bit_length=256)
             _key_path.parent.mkdir(parents=True, exist_ok=True)
@@ -57,11 +76,9 @@ def _get_key() -> bytes | None:
                 os.chmod(_key_path, 0o600)
         if len(_key) != 32:
             raise ValueError("密钥长度异常")
-        return _key
     except Exception:
         logger.exception("加密密钥加载/生成失败，本次运行降级为明文存储")
         _warned = True
-        return None
 
 
 def encrypt(plaintext: str) -> str:

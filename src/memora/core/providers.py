@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,11 @@ class LLMSettings:
 
 _CONFIG_FILENAME = "memora_config.json"
 
+# 配置落盘写锁（v0.17.1）：主循环（保存模型配置）与 QQ 机器人线程
+# （remember_push_target）会并发写同一个 memora_config.json。锁串行化
+# 「写临时文件 → 原子替换」，避免两个写者交错写同一临时文件。
+_save_lock = threading.Lock()
+
 
 def _config_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / _CONFIG_FILENAME
@@ -130,10 +136,17 @@ def _load_raw(data_dir: str | Path) -> dict:
 def _save_raw(data_dir: str | Path, data: dict) -> None:
     path = _config_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    # 原子写（v0.17.1）：写同目录临时文件后 os.replace 原子改名，并发读者
+    # （主循环 get_llm / QQ 线程）要么见完整旧文件、要么见完整新文件，绝不
+    # 是半截——此前裸 write_text 可能让读者读到截断文件，异常处理后按「空
+    # 配置」处理（瞬时表现为「模型未配置」）。写锁防两写者交错写同一临时文件。
+    with _save_lock:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
 
 
 def load_llm_settings(data_dir: str | Path) -> LLMSettings:

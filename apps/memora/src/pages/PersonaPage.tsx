@@ -509,7 +509,9 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") createIdentity();
+                  // v0.17.1：中文 IME 上屏候选词的 Enter 不应触发创建（且会立即
+                  // 激活新人格），加 isComposing 守卫。
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) createIdentity();
                 }}
                 placeholder="新分人格的名字，例如：树洞模式 / 元气搭子"
                 maxLength={20}

@@ -763,12 +763,26 @@ class MemoryService:
     # ── 语义索引（混合检索：worker 异步向量化，sqlite-vec 存储）──
 
     def _enqueue_embed(self, memory_ids: list[str]) -> None:
-        """入队向量化任务（去重：同一时刻仅保留一个 embed_memory 任务）。"""
+        """入队向量化任务（去重：并入既有 pending 任务，不丢新 id）。
+
+        v0.17.1：此前「已有同类型任务在排队/执行中」就直接丢弃新 id——
+        embed 任务 payload 入队时固化，新确认/新编辑的记忆长期没有向量
+        （update_content 更糟：旧向量已删、新向量没入队，语义检索完全
+        消失，直至重启 backfill）。现改为：有 pending 任务则原地合并
+        id 进其 payload；仅有 running 任务时另起新任务（worker 串行，
+        安全且最多并存 1 running + 1 pending，有界）。
+        """
         if self._jobs is None or not memory_ids:
             return
         try:
-            if not self._jobs.has_pending("embed_memory"):
+            pid = self._jobs.pending_id("embed_memory")
+            if pid is None:
                 self._jobs.enqueue("embed_memory", {"memory_ids": memory_ids})
+                return
+            existing = self._jobs.pending_payload("embed_memory") or {}
+            merged = list(dict.fromkeys(
+                (existing.get("memory_ids") or []) + list(memory_ids)))
+            self._jobs.update_payload(pid, {"memory_ids": merged})
         except Exception:
             logger.warning("向量化任务入队失败", exc_info=True)
 
@@ -783,16 +797,27 @@ class MemoryService:
             logger.warning("向量回填任务入队失败", exc_info=True)
 
     def _enqueue_graph(self, memory_ids: list[str]) -> None:
-        """入队图谱 LLM 关系抽取任务（仅当设置开启；去重合并）。"""
+        """入队图谱 LLM 关系抽取任务（仅当设置开启；合并入既有 pending 任务）。
+
+        v0.17.1：两处修正——① 合并改为原地更新既有 pending 任务的 payload，
+        此前「并入后再 enqueue 新任务、旧任务不取消」导致同一批记忆被重复
+        LLM 抽取（白耗 token）；② 截断改为「新 id 优先」，此前旧 pending id
+        在前，merged[:20] 最可能截掉最新确认的记忆（其永远没有图谱边）。
+        """
         if self._jobs is None or not memory_ids:
             return
         try:
             if not self._settings.get("graph_llm_edges", False):
                 return
-            pending = self._jobs.pending_payload("graph_extract") or {}
+            pid = self._jobs.pending_id("graph_extract")
+            if pid is None:
+                self._jobs.enqueue(
+                    "graph_extract", {"memory_ids": list(memory_ids)[:20]})
+                return
+            existing = self._jobs.pending_payload("graph_extract") or {}
             merged = list(dict.fromkeys(
-                (pending.get("memory_ids") or []) + list(memory_ids)))
-            self._jobs.enqueue("graph_extract", {"memory_ids": merged[:20]})
+                list(memory_ids) + (existing.get("memory_ids") or [])))[:20]
+            self._jobs.update_payload(pid, {"memory_ids": merged})
         except Exception:
             logger.warning("图谱关系任务入队失败", exc_info=True)
 
@@ -829,6 +854,12 @@ class MemoryService:
         except Exception as e:
             self._vectors.set_error(str(e))
             raise  # 交由任务系统记录失败（后续回填可补偿）
+        # v0.17.1：embedding 服务异常时可能返回空 data（不抛错）。直接取
+        # vecs[0] 探测维度会 IndexError 进死信；此处明确报错兜底
+        # （与 ensure_table 失败路径一致，后续回填自愈）。
+        if not vecs or not vecs[0]:
+            self._vectors.set_error("Embedding 服务返回空向量")
+            return {"embedded": 0, "requested": len(items)}
         table_ok, rebuilt = self._vectors.ensure_table(
             client.model, len(vecs[0]))
         if not table_ok:
@@ -874,6 +905,12 @@ class MemoryService:
         except Exception as e:
             logger.warning("向量回填探测失败：%s", e)
             self._vectors.set_error(str(e))
+            result["pending"] = len(valid)
+            return result
+        # v0.17.1：探测返回空 data 时 probe[0] 会 IndexError（在探测 try 之外，
+        # 会以晦涩异常进死信）；与探测失败同路径优雅兜底。
+        if not probe or not probe[0]:
+            self._vectors.set_error("Embedding 服务返回空向量")
             result["pending"] = len(valid)
             return result
         probe_dim = len(probe[0])

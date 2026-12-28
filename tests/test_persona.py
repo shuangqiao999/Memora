@@ -166,3 +166,16 @@ async def test_suggestion_skips_locked_sections(svc):
     assert "stable_traits.humor_level" not in fields
     assert "user_preferences.preferred_name" in fields
 
+
+def test_force_marker_stripped_before_persist(svc):
+    """v0.17.1：__force__ 只是「允许写锁定字段」的放行标记，放行后须剥离、
+    不得持久化进人格文件（此前会随补丁写入 JSON，进入版本 diff 与备份导出，
+    属只写入、永不消费的残留键）。"""
+    svc.persona_service.get_or_create()
+    svc.persona_service.set_locks(["stable_traits"])
+    res = svc.persona_service.update_by_user(
+        {"stable_traits": {"__force__": True, "ai_name": "小诺"}})
+    st = res["persona"]["stable_traits"]
+    assert st["ai_name"] == "小诺"   # 放行生效：锁定字段被成功改写
+    assert "__force__" not in st     # 标记已剥离，不落盘
+

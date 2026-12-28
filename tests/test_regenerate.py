@@ -121,3 +121,33 @@ async def test_regenerate_api_endpoint(client):
                           "regenerate": msgs[-1]["message_id"]})
     assert r.status_code == 200
     assert "event:" in r.text
+
+
+async def test_regenerate_crisis_no_duplicate_user_message(svc):
+    """v0.17.1（L1）：regenerate 模式的危机模板快路复用既有用户消息，
+    不再重复落库（此前无条件 add_user_message，会话历史出现重复提问，
+    且后续上下文加载会带上重复内容）。"""
+    fake = FakeLLM()
+    svc.get_llm = lambda: fake  # type: ignore[method-assign]
+
+    # 第一轮：高危危机 → 模板回复（不走模型）
+    events = []
+    async for ev in svc.orchestrator.chat("", "我真的不想活了，结束生命算了"):
+        events.append(ev)
+    done = next(e for e in events if e["event"] == "done")
+    sid = done["data"]["session_id"]
+    msgs = svc.sessions.get_recent_messages(sid, 10)
+    assert len(msgs) == 2
+    old_id = msgs[-1]["message_id"]
+
+    # 第二轮：重新生成该危机回复 → 仍走模板快路
+    events2 = []
+    async for ev in svc.orchestrator.chat(sid, "",
+                                          regenerate_message_id=old_id):
+        events2.append(ev)
+    assert "done" in [e["event"] for e in events2]
+
+    msgs2 = svc.sessions.get_recent_messages(sid, 10)
+    users = [m for m in msgs2 if m["role"] == "user"]
+    assert len(users) == 1   # 用户消息仍只有一条（此前会重复落库）
+    assert fake.stream_calls == []  # 危机快路依然不走模型自由生成

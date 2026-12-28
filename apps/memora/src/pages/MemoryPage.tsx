@@ -139,14 +139,16 @@ export default function MemoryPage({
     }
   };
 
-  const act = async (fn: () => Promise<unknown>, okMsg: string) => {
+  const act = async (fn: () => Promise<unknown>, okMsg: string): Promise<boolean> => {
     try {
       await fn();
       showToast("ok", okMsg);
       load();
       onMemoryChange();
+      return true;
     } catch (e) {
       showToast("err", (e as Error).message);
+      return false;
     }
   };
 
@@ -221,13 +223,15 @@ export default function MemoryPage({
       return;
     }
     const target = conflictFor;
-    await act(
+    // v0.17.1：仅在裁决成功后才关闭对话框——此前 act 内部吞掉异常、永不
+    // reject，导致失败时对话框也关闭、用户填写的合并文本丢失。
+    const ok = await act(
       () => api.resolveConflict(target.id, action, mergeText.trim()),
       action === "merge" ? "已合并为一条记忆并生效"
         : action === "overwrite" ? "新记忆已生效，冲突旧记忆已删除"
           : "两条记忆都已保留",
     );
-    setConflictFor(null);
+    if (ok) setConflictFor(null);
   };
 
   return (
@@ -315,7 +319,7 @@ export default function MemoryPage({
           </div>
           <select
             value={typeFilter}
-            onChange={(e) => setTypeFilter(e.target.value)}
+            onChange={(e) => { setTypeFilter(e.target.value); setSelected([]); }}
             className="input !w-auto !py-1 text-xs"
           >
             <option value="">全部类型</option>
@@ -325,7 +329,7 @@ export default function MemoryPage({
           </select>
           <input
             value={queryInput}
-            onChange={(e) => setQueryInput(e.target.value)}
+            onChange={(e) => { setQueryInput(e.target.value); setSelected([]); }}
             placeholder="🔍 搜索记忆内容或原话…"
             className="input !w-52 !py-1 text-xs"
           />

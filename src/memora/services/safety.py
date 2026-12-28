@@ -111,19 +111,49 @@ class SafetyService:
     @staticmethod
     def _find_hits(text: str, keywords: list[str],
                    exclusions: list[str]) -> list[str]:
-        """关键词命中检测；前置排除字（累死/忙死…）与重叠排除短语防误报。"""
+        """关键词命中检测；前置排除字（累死/忙死…）与重叠排除短语防误报。
+
+        v0.17.1：排除短语只豁免「它自己覆盖的那段文本」（按命中位置判定），
+        不再因全文任意处出现就压制关键词的所有命中；且遍历关键词的全部出现
+        位置——此前只查首次出现，首次被豁免即漏掉后续真实命中（如「看完
+        《自杀小队》后真想自杀」会整体漏报危机，属安全缺陷）。
+        """
         hits = []
         for kw in keywords:
-            i = text.find(kw)
-            if i < 0:
+            if not kw:
                 continue
-            prefix = text[max(0, i - 1):i]
-            if any(prefix.endswith(ch) for ch in _EXCLUSION_PREFIXES):
-                continue
-            if any(e and e in text and (e in kw or kw in e) for e in exclusions):
-                continue
-            hits.append(kw)
+            spans = SafetyService._exclusion_spans(text, kw, exclusions)
+            found = False
+            start = 0
+            while True:
+                i = text.find(kw, start)
+                if i < 0:
+                    break
+                start = i + len(kw)
+                prefix = text[max(0, i - 1):i]
+                if any(prefix.endswith(ch) for ch in _EXCLUSION_PREFIXES):
+                    continue
+                if any(s <= i and i + len(kw) <= e for s, e in spans):
+                    continue  # 该次命中完整落在排除短语内部（如「自杀小队」中的「自杀」）
+                found = True
+                break
+            if found:
+                hits.append(kw)
         return hits
+
+    @staticmethod
+    def _exclusion_spans(text: str, kw: str,
+                         exclusions: list[str]) -> list[tuple[int, int]]:
+        """排除短语在 text 中与 kw 有子串重叠（任一方向）的全部出现区间。"""
+        spans: list[tuple[int, int]] = []
+        for e in exclusions:
+            if not e or (e not in kw and kw not in e):
+                continue
+            j = text.find(e)
+            while j >= 0:
+                spans.append((j, j + len(e)))
+                j = text.find(e, j + 1)
+        return spans
 
     # ── LLM 语义安检（可选增强路）──
 

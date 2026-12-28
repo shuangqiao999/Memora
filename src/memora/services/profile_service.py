@@ -526,7 +526,9 @@ class ProfileService:
         block_reason = ""
         if not self._memory_on():
             block_reason = "memory_off"
-        elif self._minor_flag():
+        elif self._minor_flag(pid):
+            # v0.17.1：与 can_generate 同用目标人格的标记——此前无参调用
+            # 取的是激活人格，view(persona_id=其他人格) 时两者自相矛盾
             block_reason = "minor"
         elif len(sources) < MIN_SOURCES:
             block_reason = "insufficient"

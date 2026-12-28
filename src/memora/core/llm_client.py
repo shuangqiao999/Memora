@@ -16,14 +16,31 @@ from ..config import config
 
 logger = logging.getLogger(__name__)
 
-_global_sem: asyncio.Semaphore | None = None
+# 按事件循环分桶的并发信号量（v0.17.1）：Python 3.10+ 的 asyncio.Semaphore
+# 会在「首次 acquire」的事件循环上绑定（_LoopBoundMixin），从另一个循环使用
+# 直接抛 RuntimeError。本应用有两个循环都会调用 LLM——主 uvicorn 循环与 QQ
+# 机器人独立线程循环（qq_bot._thread_main 的 new_event_loop）——共享单一全局
+# 信号量会让后到的一侧「所有」LLM 调用失败（桌面聊天或 QQ 回复全部兜底报
+# 「模型输出出现异常」，且极难排查）。故按循环分桶、各循环独立并发上限。
+# 变量名/类型保留模块级 dict | None：测试以置 None 复位（见 test_llm_client
+# / test_token_usage 的 _isolate fixture），None 时下方按需重建。
+_global_sem: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
 
 
 def _ensure_sem() -> asyncio.Semaphore:
     global _global_sem
+    loop = asyncio.get_running_loop()
     if _global_sem is None:
-        _global_sem = asyncio.Semaphore(max(1, config.llm_max_concurrent))
-    return _global_sem
+        _global_sem = {}
+    sem = _global_sem.get(loop)
+    if sem is None:
+        # 清理已关闭的循环，避免字典无界增长（QQ 机器人反复重启会新建循环）；
+        # is_closed 仅是属性读取，GIL 下跨线程安全。
+        for dead in [lp for lp in _global_sem if lp.is_closed()]:
+            del _global_sem[dead]
+        sem = _global_sem[loop] = asyncio.Semaphore(
+            max(1, config.llm_max_concurrent))
+    return sem
 
 
 class LLMError(Exception):

@@ -299,13 +299,18 @@ class PersonaService:
         locked = set(profile.get("locked_fields") or [])
 
         # 锁定字段保护（设计书 §5.4：用户锁定字段不得自动修改；
-        # 手动编辑同样跳过锁定节，除非补丁显式带 __unlock__ 标记）
+        # 手动编辑同样跳过锁定节，除非补丁显式带 __force__ 标记）
         effective: dict[str, Any] = {}
         for key, value in patch.items():
             top = key.split(".")[0]
             if top in locked and "__force__" not in (value if isinstance(value, dict) else {}):
                 logger.info("跳过锁定字段：%s", key)
                 continue
+            # v0.17.1：__force__ 只是「允许写锁定字段」的放行标记，放行后
+            # 剥离再交给 apply_patch——否则它会随补丁持久化进人格文件，
+            # 进入版本 diff 与备份导出（只写入、永不消费的残留键）。
+            if isinstance(value, dict) and "__force__" in value:
+                value = {k: v for k, v in value.items() if k != "__force__"}
             effective[key] = value
         new_persona = apply_patch(persona, effective)
         new_persona["version"] = int(old_persona.get("version", 1)) + 1

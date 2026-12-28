@@ -142,3 +142,31 @@ def test_health_carries_encryption_status(client):
     # v0.8.0 新增：加密状态（测试环境密钥可用 → True）
     assert data["encrypted"] is True
     assert data["encryption_note"] == ""
+
+
+def test_concurrent_first_key_fetch_yields_single_key(crypto_state, tmp_path):
+    """v0.17.1 竞态回归：多线程同时首次取密钥只能产生一把密钥。
+
+    此前无锁时两个线程可同时发现密钥文件缺失、各自生成不同密钥并落盘，
+    后写覆盖先写——先写入的密文将永远无法解密（静默数据丢失）。主循环与
+    QQ 机器人线程正是这种并发场景（_get_key 的 _key_lock 双重检查修复）。
+    """
+    import threading
+
+    crypto.init(tmp_path)
+    results: list = []
+    barrier = threading.Barrier(8)
+
+    def _worker():
+        barrier.wait()  # 最大化竞争窗口：8 线程同时进入 _get_key
+        results.append(crypto._get_key())
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    keys = [k for k in results if k is not None]
+    assert keys, "密钥应全部生成成功"
+    assert all(k is keys[0] for k in keys)
+    assert (tmp_path / "secret.key").exists()

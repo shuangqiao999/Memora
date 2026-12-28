@@ -352,3 +352,36 @@ async def test_test_connection_error_path(monkeypatch):
     client = LLMClient("http://svc/v1", model="m")
     ok, msg = await client.test_connection()
     assert not ok and "401" in msg
+
+
+# ── v0.17.1 H1 回归：信号量按事件循环分桶 ─────────────────────
+
+def test_ensure_sem_bucketed_per_loop():
+    """两个独立事件循环各得各的信号量。
+
+    此前单一全局信号量会让后创建循环的所有 LLM 调用失败（跨循环
+    RuntimeError）——桌面聊天（主循环）与 QQ 机器人（独立线程循环）
+    并存时必炸，且极难排查。
+    """
+    first: list[asyncio.Semaphore] = []
+    second: list[asyncio.Semaphore] = []
+
+    async def _grab(bucket: list) -> None:
+        bucket.append(llm_client._ensure_sem())
+
+    asyncio.run(_grab(first))   # 循环 A（asyncio.run 返回时关闭）
+    asyncio.run(_grab(second))  # 循环 B：A 已关闭被清理，另起新的
+    assert len(first) == 1 and len(second) == 1
+    assert first[0] is not second[0]
+
+
+def test_ensure_sem_shared_within_same_loop():
+    """同一循环内的并发协程共享一个信号量（并发上限仍有效）。"""
+    async def _grab():
+        return llm_client._ensure_sem()
+
+    async def _main():
+        a, b = await asyncio.gather(_grab(), _grab())
+        assert a is b
+
+    asyncio.run(_main())

@@ -154,6 +154,30 @@ class JobStore:
         except Exception:
             return {}
 
+    def pending_id(self, kind: str) -> str | None:
+        """同类型最早排队（pending）任务的 id；无则 None（合并入队用）。
+
+        仅 pending：running 任务的 payload 已被 worker 领取固化，无法原地
+        合并——调用方此时应另起新任务（worker 串行执行，安全）。
+        """
+        row = self._conn.execute(
+            "SELECT id FROM jobs WHERE kind = ? AND status = 'pending' "
+            "ORDER BY id ASC LIMIT 1", (kind,)).fetchone()
+        return str(row["id"]) if row else None
+
+    def update_payload(self, job_id: str, payload: dict) -> bool:
+        """原地更新 pending 任务的 payload（合并入队，v0.17.1）。
+
+        仅对 pending 生效（running/done/dead 返回 False）：避免「合并后追加
+        新任务、旧任务仍执行」造成的重复处理，也避免新 id 被直接丢弃。
+        """
+        with self._conn as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET payload_json = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (json.dumps(payload, ensure_ascii=False), _now(), job_id))
+            return cur.rowcount > 0
+
     def purge_finished(self, done_days: int = 30, dead_days: int = 90) -> int:
         """定期清理已完成任务（v0.8.0）：jobs 表只增不减，无界增长治理。
 

@@ -37,6 +37,18 @@ def _auth_required() -> bool:
             or getattr(sys, "frozen", False))
 
 
+# 鉴权豁免的只读端点（精确匹配，v0.17.1）：桌面壳 Rust 侧轮询托盘通知 /
+# 宠物窗口 / 耳语状态用，只含时间戳与布尔、无任何用户数据。旧实现用
+# startswith 前缀匹配，未来若新增 /api/v1/health-xxx 等相近路由会被静默
+# 豁免；改为精确集合，尾斜杠归一后比对。
+_AUTH_EXEMPT_EXACT = frozenset({
+    "/api/v1/health",
+    "/api/v1/proactive/last",
+    "/api/v1/pet/state",
+    "/api/v1/whisper/state",
+})
+
+
 class _AuthMiddleware:
     """纯 ASGI 本地 token 鉴权中间件（v0.8.0）。
 
@@ -50,17 +62,11 @@ class _AuthMiddleware:
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "http":
             path = scope.get("path", "")
+            # 尾斜杠归一后与精确豁免集合比对（见 _AUTH_EXEMPT_EXACT）：
+            # 前缀匹配会放行相近的新路由，精确匹配更安全。
+            norm = path.rstrip("/") or "/"
             if (path.startswith("/api/v1/")
-                    and not path.startswith("/api/v1/health")
-                    # 主动关心时间戳只读端点（v0.11.0）：桌面壳 Rust 侧
-                    # 轮询弹托盘通知用，只含一个时间戳、无任何用户数据
-                    and not path.startswith("/api/v1/proactive/last")
-                    # 桌面宠物开关只读端点（v0.17.0）：桌面壳 Rust 侧
-                    # 轮询决定宠物窗口创建/销毁，只含一个布尔、无用户数据
-                    and not path.startswith("/api/v1/pet/state")
-                    # 耳语状态只读端点（v0.17.0）：桌面壳 Rust 侧轮询
-                    # 快捷键开关与发送完成通知，只含开关/时间戳、无用户数据
-                    and not path.startswith("/api/v1/whisper/state")
+                    and norm not in _AUTH_EXEMPT_EXACT
                     and _auth_required()):
                 headers = {k.lower(): v
                            for k, v in (scope.get("headers") or [])}

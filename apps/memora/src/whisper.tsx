@@ -69,15 +69,25 @@ function Whisper() {
         /* 会话列表失败按新会话处理 */
       }
       let finished = false;
+      // v0.17.1：onError 里 throw 会被 streamChat 内部包裹 dispatch 的
+      // try/catch（本意只防半包/坏包）吞掉，导致失败仍走「已发送 ✓」分支。
+      // 改为记录错误、待 streamChat 返回后再抛（此时已脱离流内 catch，不会被
+      // 吞）；并检查 done 事件的 failed 标志兜底——否则模型调用失败会误报
+      // 「已发送」、真实错误信息丢失。
+      let failedMsg = "";
       await streamChat(
         { session_id: sessionId, message: msg },
         {
           onDelta: (t) => setReply((r) => r + t),
           onNotice: (e) => setNotice(e.message || ""),
-          onDone: () => { finished = true; },
-          onError: (e) => { throw new Error(e.message || "发送失败"); },
+          onDone: (e) => {
+            finished = true;
+            if (e.failed) failedMsg = failedMsg || "模型调用失败，请重试";
+          },
+          onError: (e) => { failedMsg = e.message || "发送失败"; },
         },
       );
+      if (failedMsg) throw new Error(failedMsg);
       if (!finished) throw new Error("连接中断，请重试");
       setText("");
       setPhase("done");
@@ -96,7 +106,9 @@ function Whisper() {
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    // v0.17.1：中文 IME 按 Enter 上屏候选词也会触发本回调，会把半成品拼音
+    // 当消息发送（消耗 token、写入会话）。isComposing 守卫（与 ChatPage 一致）。
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void send();
     }

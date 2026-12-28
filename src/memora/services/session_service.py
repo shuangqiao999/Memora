@@ -200,6 +200,10 @@ class SessionService:
             return False
         upto = int(session.get("summary_upto") or 0)
         rows = self._store.get_messages(session_id, limit=500, after_id=upto)
+        # v0.17.1：位点只推进到「本批实际取回消息」的末尾。此前用全表最新
+        # rowid——积压 >500 条时未取回的中段消息被一并标记「已摘要」，从滚动
+        # 摘要中永久消失（与 worker._handle_extract 的推进口径对齐）。
+        covered_upto = max((int(r["id"]) for r in rows), default=upto)
         rows = [r for r in rows if r.get("content") and r["role"] in ("user", "assistant")]
         if len(rows) < 4:
             return False
@@ -227,11 +231,12 @@ class SessionService:
         if not summary:
             return False
         last_rowid = self._store.last_message_rowid(session_id)
-        self._store.set_summary(session_id, summary, last_rowid)
+        summary_upto = min(covered_upto, last_rowid)
+        self._store.set_summary(session_id, summary, summary_upto)
         # 摘要中的危机信号 → 更新会话情绪基线（设计书审查报告 P2-14）
         if "危机信号" in summary:
             self._store.update_emotion(session_id, "low")
-        logger.info("会话 %s 摘要已更新（至消息 #%d）", session_id, last_rowid)
+        logger.info("会话 %s 摘要已更新（至消息 #%d）", session_id, summary_upto)
         return True
 
     # ── 留存清理（设计书 §6.1）──

@@ -200,3 +200,26 @@ def test_index_html_direct_access_is_raw(svc, fake_dist):
     r = c.get("/index.html")
     assert r.status_code == 200
     assert "__MEMORA_TOKEN__" not in r.text
+
+
+# ── v0.17.1：鉴权豁免精确匹配回归（L4）─────────────────────────
+
+def test_desktop_exempt_is_exact_not_prefix(desktop_app):
+    """豁免从 startswith 前缀匹配改为精确集合：相近的新路由不再被静默
+    豁免；豁免端点的尾斜杠变体归一后仍豁免。"""
+    c = _client(desktop_app)
+    # 精确豁免仍生效
+    assert c.get("/api/v1/health").status_code == 200
+    # 尾斜杠变体：鉴权层不再 401 拦截（归一后豁免）。路由层对尾斜杠
+    # 变体回 404（Starlette 嵌套路由的既有行为）——非鉴权层职责。
+    assert c.get("/api/v1/health/").status_code != 401
+    # 相近前缀路由：中间件先行拦截（401），不再被静默放行
+    assert c.get("/api/v1/health-check").status_code == 401
+    assert c.get("/api/v1/proactive/latest").status_code == 401
+
+
+def test_desktop_pet_whisper_state_exempt(desktop_app):
+    """桌面壳轮询宠物/耳语窗状态（只含时间戳与布尔、无用户数据），同样豁免。"""
+    c = _client(desktop_app)
+    assert c.get("/api/v1/pet/state").status_code == 200
+    assert c.get("/api/v1/whisper/state").status_code == 200
