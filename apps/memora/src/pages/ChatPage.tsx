@@ -106,6 +106,9 @@ export default function ChatPage({
   // v0.17.1：刚发送图片的缩略图（仅内存）。done 后服务端消息只有文字
   // 描述，把缩略图重新挂回对应消息，本次会话内持续可见。
   const pendingImageRef = useRef("");
+  // v0.17.2：在途聊天流的中止句柄。组件卸载 / 切换会话 / 退出语音模式时
+  // 中止旧流，避免客户端已离开而后端仍继续消耗 LLM 生成。
+  const streamAbortRef = useRef<AbortController | null>(null);
   // v0.11.0：麦克风语音听写（本地 sherpa-onnx 识别，录音不出本机）
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -162,10 +165,12 @@ export default function ChatPage({
     setBalanceDismissed(true);
   };
 
-  // 组件卸载兜底释放麦克风（语音陪伴模式一并停循环）
+  // 组件卸载兜底：释放麦克风（语音陪伴模式一并停循环）+ 中止在途聊天流
+  // （否则离开聊天页后后端仍会继续生成，白白消耗 LLM）。
   useEffect(() => () => {
     voiceOnRef.current = false;
     recorderRef.current?.dispose();
+    streamAbortRef.current?.abort();
   }, []);
 
   // 停止录音 → 上传本机识别，返回识别文本（失败为空串）。
@@ -340,6 +345,10 @@ export default function ChatPage({
         let reply = "";
         let failed = "";
         let done = false;
+        // v0.17.2：持有中止句柄——退出语音模式 / 组件卸载时可中断本流，
+        // 避免后端在客户端已停止后继续消耗 LLM 生成。
+        const abortCtrl = new AbortController();
+        streamAbortRef.current = abortCtrl;
         try {
           await streamChat(
             { session_id: sid, message: msg },
@@ -356,6 +365,7 @@ export default function ChatPage({
               onDone: (e) => { done = true; if (e.session_id) sid = e.session_id; },
               onError: (e) => { failed = e.message; },
             },
+            abortCtrl.signal,
           );
         } catch (e) {
           failed = (e as Error).message;
@@ -413,6 +423,8 @@ export default function ChatPage({
   const toggleVoiceMode = () => {
     if (voiceOnRef.current) {
       voiceOnRef.current = false;
+      // v0.17.2：若此刻正在流式生成，中止之（否则后端继续空耗 LLM）
+      streamAbortRef.current?.abort();
       const rec = recorderRef.current;
       if (rec?.recording) void stopAndTranscribe(undefined, true);
       return;
@@ -457,6 +469,10 @@ export default function ChatPage({
       if (old) URL.revokeObjectURL(old);
       return "";
     });
+    // v0.17.2：切换会话即作废上一会话的在途图片缩略图与流式回复——避免旧
+    // 缩略图挂到新会话、旧流继续消耗 LLM 并覆盖新会话视图。
+    pendingImageRef.current = "";
+    streamAbortRef.current?.abort();
     try {
       const data = await api.getSession(id);
       if (seq !== loadSeqRef.current) return; // 已有更新的切换/新对话：丢弃过期响应
@@ -490,6 +506,9 @@ export default function ChatPage({
       if (old) URL.revokeObjectURL(old);
       return "";
     });
+    // v0.17.2：新对话即作废上一会话的在途图片缩略图与流式回复。
+    pendingImageRef.current = "";
+    streamAbortRef.current?.abort();
     textareaRef.current?.focus();
   };
 
@@ -588,8 +607,12 @@ export default function ChatPage({
       showToast("err", "图片过大（上限 8MB）");
       return;
     }
+    // v0.17.2：读图是异步的（大图可达数百毫秒）。期间若切换了会话
+    // （loadSeqRef 递增），丢弃本次结果，避免图片挂到错误的会话输入框。
+    const seqAtPick = loadSeqRef.current;
     const reader = new FileReader();
     reader.onload = () => {
+      if (seqAtPick !== loadSeqRef.current) return; // 已切换会话：作废
       const url = String(reader.result || "");
       if (!url.startsWith("data:image/")) return;
       setImageData(url);
@@ -650,6 +673,12 @@ export default function ChatPage({
         },
       ]);
     }
+    // v0.17.2：每次发送/重新生成先中止可能残留的旧流，并持有新流的中止句柄
+    // （组件卸载 / 切换会话 / 退出语音模式时可中断，避免后端在客户端离开后
+    // 继续空耗 LLM）。
+    streamAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    streamAbortRef.current = abortCtrl;
     try {
       await streamChat(
         {
@@ -716,6 +745,7 @@ export default function ChatPage({
           },
           onError: (e) => setNotice(e.message),
         },
+        abortCtrl.signal,
       );
     } catch (e) {
       setNotice(`发送失败：${(e as Error).message}`);

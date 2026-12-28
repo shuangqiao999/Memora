@@ -75,7 +75,7 @@ class AuditStore:
         trace_id: str = "",
         actor: str = "user",
     ) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO audit_events (event_type, actor, object_type, "
                 "object_id, detail_json, trace_id, created_at) "

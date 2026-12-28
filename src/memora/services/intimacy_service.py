@@ -53,10 +53,14 @@ class IntimacyService:
         store,
         sessions,
         llm_factory: Callable[[], LLMClient | None],
+        settings=None,
     ) -> None:
         self._store = store
         self._sessions = sessions
         self._llm = llm_factory
+        # v0.17.2（M2）：全局设置存储（evaluate 执行期复查 memory_enabled
+        # 用）；可选——不传时仅复查会话级 memory_disabled。
+        self._settings = settings
 
     async def evaluate(self, session_id: str) -> dict | None:
         """评估某会话最近聊天窗口并追加结果；无法评估时返回 None。
@@ -66,6 +70,15 @@ class IntimacyService:
         """
         session = self._sessions.get(session_id) if session_id else None
         if session is None:
+            return None
+        # v0.17.2（M2）：执行期复查记忆开关（双保险，对齐 _handle_extract）。
+        # 任务排队 / LLM 调用期间用户可能关闭了全局记忆或把本会话切为无痕，
+        # 此时不得留下关系痕迹——亲密度行会持续被编排器注入系统提示词，
+        # 「无痕」承诺不能因队列时序被打破。
+        if session.get("memory_disabled"):
+            return None
+        if self._settings is not None and \
+                not self._settings.get("memory_enabled", True):
             return None
         pid = str(session.get("persona_id") or "local")
         messages = self._sessions.get_messages(session_id,

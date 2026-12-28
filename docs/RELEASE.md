@@ -27,7 +27,7 @@ python scripts/check_version_sync.py   # 验证 6 处一致
 # 后端：锁文件环境 + 测试 + lint + 类型检查
 python -m uv sync --extra dev --frozen
 .\.venv\Scripts\python.exe -m pytest tests -q
-python -m ruff check src tests scripts
+.\.venv\Scripts\python.exe -m ruff check src tests scripts packaging
 .\.venv\Scripts\python.exe -m mypy
 
 # 前端：类型检查 + 构建
@@ -36,17 +36,23 @@ Set-Location apps\memora; npm.cmd run build; Set-Location ..\..
 
 ### 4. 打包（Windows）
 
+> **v0.17.2 起打包统一使用项目 `.venv`**：此前文档让打包走全局 python，
+> 与测试/类型检查所用环境（`.venv`）可能不是同一个——版本漂移时会出现
+> 「测试全过、打出的包起不来」。以下命令全部显式用 `.venv` 解释器。
+
 ```powershell
-# 0) 语音识别依赖与模型（v0.11.0 起；缺 sherpa-onnx 或模型时打出的包
-#    无语音功能但其余照常，spec 会打印警告）
-python -m pip install sherpa-onnx          # 装进全局 python（PyInstaller 用它）
-python packaging\fetch_asr_model.py        # 下载 Paraformer 模型（~78MB，幂等）
+# 0) 项目环境（含语音 extra 依赖）+ 打包工具 + 语音模型
+python -m uv sync --extra dev --extra voice --frozen
+#    （PyInstaller 不入 dev extra——避免 CI 也安装它；装进 .venv 即可）
+.\.venv\Scripts\python.exe -m pip install pyinstaller
+.\.venv\Scripts\python.exe packaging\fetch_asr_model.py   # ~78MB，幂等，含 SHA-256 校验
+#    缺 sherpa-onnx 或模型时打出的包无语音功能但其余照常，spec 会打印警告
 
 # 1) 前端构建（产物 apps/memora/dist 由 Memora.spec 自动打进后端包）
 Set-Location apps\memora; npm.cmd run build; Set-Location ..\..
 
 # 2) PyInstaller 打后端（onedir，产物 dist-package\Memora\）
-python -m PyInstaller packaging\Memora.spec --noconfirm --distpath dist-package
+.\.venv\Scripts\python.exe -m PyInstaller packaging\Memora.spec --noconfirm --distpath dist-package
 
 # 3) 清空 Tauri 资源目录并复制后端产物（exe 改名 memora-backend.exe）
 Remove-Item apps\memora\src-tauri\resources\memora-backend\* -Recurse -Force
@@ -114,10 +120,11 @@ Release 摘要从 CHANGELOG 对应小节复制。
 1. 在仓库 Settings → Secrets 添加对应凭据（如 `AZURE_SIGNING_ENDPOINT`、
    `AZURE_SIGNING_ACCOUNT` 等）；
 2. 把占位段落里的 `if: false` 改为真实条件，填入 signtool / Azure 签名命令；
-3. 在打包脚本（NSIS 之后）对 `Memora-Setup-*.exe` 与 `Memora.exe` 签名；
+3. 在打包脚本（NSIS 之后）对 NSIS 安装包（`Memora_X.Y.Z_x64-setup.exe`，
+   见 `target\release\bundle\nsis\`）与便携版 `Memora.exe` 签名；
 4. 可选：对便携 zip 内的 exe 也签名，并对 zip 本身做 `signtool sign /fd sha256`。
 
-验证签名：`signtool verify /pa /v Memora-Setup-0.8.0.exe`。
+验证签名：`signtool verify /pa /v Memora_0.8.0_x64-setup.exe`。
 
 ## 三、回滚策略
 

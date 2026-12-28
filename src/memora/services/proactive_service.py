@@ -183,6 +183,12 @@ async def _push_to_qq(svc, session_id: str, text: str) -> None:
 
 async def run(svc) -> bool:
     """执行主动关心任务：生成一条关怀消息写入目标会话并投递。"""
+    # v0.17.2（L1）：执行期复查开关（与 due() 的入队时检查对齐）。任务排队
+    # /生成期间用户可能关闭了主动关心或记忆（无痕模式），此时不得生成投递。
+    if not svc.settings.get("proactive_enabled", False):
+        return False
+    if not svc.settings.get("memory_enabled", True):
+        return False
     if in_quiet_hours(svc):
         # 任务在静默时段开始前已入队、执行时进入静默：顺延不生成
         # （proactive_last_at 未变，时段结束后 due() 会重新入队）

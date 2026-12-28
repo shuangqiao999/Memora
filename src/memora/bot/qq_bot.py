@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..core import asr, vision
-from ..core.providers import _load_raw, _save_raw
+from ..core.providers import _load_raw, _rmw_lock, _save_raw
 
 logger = logging.getLogger(__name__)
 
@@ -191,10 +191,12 @@ def load_qq_settings(data_dir: str | Path) -> QQBotSettings:
 
 
 def save_qq_settings(data_dir: str | Path, s: QQBotSettings) -> None:
-    # 合并写入：保留文件中聊天模型 / embedding 等其他键
-    raw = _load_raw(data_dir)
-    raw["qq_bot"] = s.to_dict()
-    _save_raw(data_dir, raw)
+    # 合并写入：保留文件中聊天模型 / embedding 等其他键。整体持读-改-写锁
+    # （v0.17.2）：与主循环保存模型配置并发时不以旧快照覆盖对方的更新。
+    with _rmw_lock:
+        raw = _load_raw(data_dir)
+        raw["qq_bot"] = s.to_dict()
+        _save_raw(data_dir, raw)
 
 
 # ── 主动推送目标（v0.11.0）：会话 ID → openid 映射 ──
@@ -214,17 +216,20 @@ def remember_push_target(data_dir: str | Path, session_id: str,
                          kind: str, openid: str) -> None:
     """记录/更新会话的推送目标；无变化不写盘。失败不阻断消息处理。"""
     try:
-        raw = _load_raw(data_dir)
-        targets = raw.get(_TARGETS_KEY)
-        if not isinstance(targets, dict):
-            targets = {}
-        cur = targets.get(session_id)
-        if (isinstance(cur, dict) and cur.get("kind") == kind
-                and cur.get("openid") == openid):
-            return
-        targets[session_id] = {"kind": kind, "openid": openid}
-        raw[_TARGETS_KEY] = targets
-        _save_raw(data_dir, raw)
+        # 整体持读-改-写锁（v0.17.2）：与主循环保存模型配置并发时不以旧快照
+        # 覆盖对方的更新（丢配置方向不可自愈，必须串行化整个读-改-写）。
+        with _rmw_lock:
+            raw = _load_raw(data_dir)
+            targets = raw.get(_TARGETS_KEY)
+            if not isinstance(targets, dict):
+                targets = {}
+            cur = targets.get(session_id)
+            if (isinstance(cur, dict) and cur.get("kind") == kind
+                    and cur.get("openid") == openid):
+                return
+            targets[session_id] = {"kind": kind, "openid": openid}
+            raw[_TARGETS_KEY] = targets
+            _save_raw(data_dir, raw)
     except Exception:
         logger.exception("记录 QQ 推送目标失败（不影响消息处理）")
 
@@ -372,6 +377,11 @@ class QQBotRunner:
         self._client = None
         self._stopping = False
         self._gen_lock: asyncio.Lock | None = None  # 惰性创建（bot 线程循环内）
+        # 生成锁绑定的事件循环（v0.17.2）：机器人重启（保存配置触发）会换新
+        # 线程新循环，旧锁仍绑在已关闭的循环上——跨循环竞争获取会抛
+        # RuntimeError 且锁在 try 之外，导致消息石沉大海。_respond 检测到循环
+        # 变化即重建锁（见 _respond）。
+        self._gen_loop: asyncio.AbstractEventLoop | None = None
         self._seen: OrderedDict[str, None] = OrderedDict()
         self.last_error = ""
         self.started_at = ""
@@ -534,6 +544,10 @@ class QQBotRunner:
         thread = self._thread
         self._thread = None
         self._stopping = True
+        # v0.17.2：生成锁随实例废弃——重启后按新循环重建（_respond 亦兜底检测
+        # 循环变化）。_seen 去重表跨重启保留是正确设计（防平台重发），不动。
+        self._gen_lock = None
+        self._gen_loop = None
         client = self._client
         # client 尚未就绪（线程刚起步）：最多等 2 秒等它出现
         if client is None and thread is not None and thread.is_alive():
@@ -771,12 +785,23 @@ class QQBotRunner:
             return f"[用户发送了一张图片]（{desc}）"
         return f"[用户发送了一张图片] {desc}"
 
+    def _gen_lock_for_loop(self) -> asyncio.Lock:
+        """返回绑定当前事件循环的生成锁；循环变化即重建（v0.17.2）。
+
+        机器人重启（保存配置触发）会换新线程新循环，若沿用绑在已关闭旧循环
+        上的锁，并发回复时竞争获取会抛 RuntimeError——该锁在 _respond 的
+        try 之外，异常直接冲出，且此时消息已被去重消费（用户侧石沉大海）。
+        """
+        loop = asyncio.get_running_loop()
+        if self._gen_lock is None or self._gen_loop is not loop:
+            self._gen_lock = asyncio.Lock()
+            self._gen_loop = loop
+        return self._gen_lock
+
     async def _respond(self, message, *, content: str, session_id: str,
                        title: str) -> None:
         """生成回复并分片发送；生成失败/超时回复兜底文案。"""
-        if self._gen_lock is None:
-            self._gen_lock = asyncio.Lock()
-        async with self._gen_lock:
+        async with self._gen_lock_for_loop():
             try:
                 reply = await asyncio.wait_for(
                     self._generate_reply(session_id, content, title),

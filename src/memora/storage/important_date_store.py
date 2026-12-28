@@ -82,7 +82,7 @@ class ImportantDateStore:
             raise ValueError(f"日期格式不正确（应为 YYYY-MM-DD）：{date_str}")
         date_id = uuid.uuid4().hex[:12]
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO important_dates (id, label, date, recurring,"
                 " note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -109,7 +109,7 @@ class ImportantDateStore:
         new_rec = (cur["recurring"] if recurring is None
                    else (1 if recurring else 0))
         new_note = cur["note"] if note is None else str(note).strip()[:200]
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE important_dates SET label = ?, date = ?,"
                 " recurring = ?, note = ?, updated_at = ? WHERE id = ?",
@@ -117,7 +117,7 @@ class ImportantDateStore:
         return self.get(date_id)
 
     def delete(self, date_id: str) -> bool:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM important_dates WHERE id = ?", (date_id,))
         return cur.rowcount > 0
@@ -209,7 +209,7 @@ class ImportantDateStore:
                 continue
             existing.add(key)
             now = _now()
-            with self._conn as conn:
+            with self._db.transaction() as conn:
                 conn.execute(
                     "INSERT INTO important_dates (id, label, date, recurring,"
                     " note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -221,5 +221,5 @@ class ImportantDateStore:
         return n
 
     def wipe_all(self) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM important_dates")

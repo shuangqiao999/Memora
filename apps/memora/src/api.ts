@@ -526,12 +526,22 @@ export async function streamChat(
     image?: string;
   },
   handlers: ChatStreamHandlers,
+  // v0.17.2：可选中止信号。组件卸载 / 切换会话 / 退出语音模式时中止，避免
+  // 客户端已离开而后端仍继续消耗 LLM 生成。中止属主动行为：静默退出。
+  signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`${API_BASE}/chat/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...authHeaders() },
-    body: JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/chat/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (e) {
+    if (signal?.aborted) return; // 主动中止：静默退出，不上报错误
+    throw e;
+  }
   if (!res.ok || !res.body) {
     let msg = `请求失败（HTTP ${res.status}）`;
     try {
@@ -582,27 +592,34 @@ export async function streamChat(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buffer.indexOf("\n\n")) >= 0) {
-      const raw = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 2);
-      let event = "message";
-      let data = "";
-      for (const line of raw.split("\n")) {
-        if (line.startsWith("event:")) event = line.slice(6).trim();
-        else if (line.startsWith("data:")) data += line.slice(5).trim();
-      }
-      if (!data) continue;
-      try {
-        dispatch(event, JSON.parse(data));
-      } catch {
-        /* 忽略半包/坏包 */
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buffer.indexOf("\n\n")) >= 0) {
+        const raw = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        let event = "message";
+        let data = "";
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trim();
+        }
+        if (!data) continue;
+        try {
+          dispatch(event, JSON.parse(data));
+        } catch {
+          /* 忽略半包/坏包 */
+        }
       }
     }
+  } catch (e) {
+    // 连接被主动中止（组件卸载 / 切换会话 / 退出语音模式）：静默退出，
+    // 不作为错误上报；其它异常照常抛出。
+    if (signal?.aborted) return;
+    throw e;
   }
 }
 

@@ -64,7 +64,7 @@ class ProfileStore:
     def create(self, profile_id: str = "local", **fields: Any) -> dict:
         """新建画像行（默认 off）；已存在则更新给定字段。"""
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO user_profiles (id, updated_at) "
                 "VALUES (?, ?)", (profile_id, now))
@@ -89,7 +89,7 @@ class ProfileStore:
             return False
         sets.append("updated_at = ?")
         params.extend([_now(), profile_id])
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 f"UPDATE user_profiles SET {', '.join(sets)} WHERE id = ?",
                 params)
@@ -126,7 +126,7 @@ class ProfileStore:
             return None
         iid = uuid.uuid4().hex[:16]
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO profile_items (id, profile_id, category, text, "
                 "source_memory_ids_json, confidence, status, created_at, "
@@ -163,14 +163,14 @@ class ProfileStore:
             return False
         sets.append("updated_at = ?")
         params.extend([_now(), item_id])
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 f"UPDATE profile_items SET {', '.join(sets)} WHERE id = ?",
                 params)
             return cur.rowcount > 0
 
     def delete_item(self, item_id: str) -> bool:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute("DELETE FROM profile_items WHERE id = ?",
                                (item_id,))
             return cur.rowcount > 0
@@ -186,7 +186,7 @@ class ProfileStore:
             params.append(only)
         else:
             sql += " AND status != 'rejected'"
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(sql, params)
             return cur.rowcount
 
@@ -196,14 +196,14 @@ class ProfileStore:
 
     def delete_by_status(self, profile_id: str, status: str) -> int:
         """删除指定状态的全部分项（旧候选清理 / 旧 active 归档后清除）。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM profile_items WHERE profile_id = ? AND status = ?",
                 (profile_id, status))
             return cur.rowcount
 
     def clear_items(self, profile_id: str) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM profile_items WHERE profile_id = ?",
                          (profile_id,))
 
@@ -213,7 +213,7 @@ class ProfileStore:
                         items: list[dict], operator: str = "user",
                         reason: str = "") -> str:
         vid = uuid.uuid4().hex[:16]
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO profile_versions (id, profile_id, version, "
                 "summary, content_json, operator, reason, created_at) "
@@ -258,7 +258,7 @@ class ProfileStore:
     def wipe_profile(self, profile_id: str) -> None:
         """物理删除某人格的画像主行、分项与版本（v0.12.0 人格级联删除
         与画像删除共用；绝不影响其他人格的画像）。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM profile_items WHERE profile_id = ?",
                          (profile_id,))
             conn.execute("DELETE FROM profile_versions WHERE profile_id = ?",
@@ -267,7 +267,7 @@ class ProfileStore:
                          (profile_id,))
 
     def wipe_all(self) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM profile_items")
             conn.execute("DELETE FROM profile_versions")
             conn.execute("DELETE FROM user_profiles")

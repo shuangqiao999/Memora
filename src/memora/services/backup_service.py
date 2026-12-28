@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -143,7 +144,17 @@ def run_backup(svc) -> dict:
     name = _new_name(d)
     path = d / name
     payload = json.dumps(data, ensure_ascii=False, indent=2)
-    path.write_text(payload, encoding="utf-8")
+    # v0.17.2（M3）：原子写——同目录临时文件 + os.replace 改名。写入中途
+    # 进程被杀 / 磁盘满会在合法时间戳文件名下残留截断文件：出现在列表、
+    # 占用保留名额、恢复时失败。失败时清理半成品并照常向上抛。
+    tmp = path.with_name(name + ".tmp")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
     removed = _apply_retention(svc, d)
     svc.settings.set("auto_backup_last_at",
                      datetime.now().isoformat(timespec="seconds"))

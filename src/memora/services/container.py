@@ -98,7 +98,8 @@ class Services:
             self.memories, self.vectors, self.relations, self.settings,
             self.get_llm)
         self.intimacy_service = IntimacyService(
-            self.intimacies, self.session_service, lambda: self.get_llm())
+            self.intimacies, self.session_service, lambda: self.get_llm(),
+            settings=self.settings)  # v0.17.2（M2）：执行期复查记忆开关
         self.profile_service = ProfileService(
             self.profiles, self.memories, self.audit, self.get_llm,
             settings_store=self.settings, job_store=self.jobs,

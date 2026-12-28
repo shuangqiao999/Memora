@@ -534,6 +534,11 @@ async def chat_stream(req: ChatRequest, request: Request):
             payload = json.dumps({"message": f"服务内部错误：{e}"},
                                  ensure_ascii=False)
             yield f"event: error\ndata: {payload}\n\n"
+            # v0.17.2（L3）：补发收尾 done(failed)，与编排器「error 必伴随
+            # done」的契约对齐——前端以 done 判定「流已结束」，缺它时客户端
+            # 只能等物理流关闭，语义不一致。
+            done_payload = json.dumps({"failed": True}, ensure_ascii=False)
+            yield f"event: done\ndata: {done_payload}\n\n"
 
     return StreamingResponse(
         gen(), media_type="text/event-stream",

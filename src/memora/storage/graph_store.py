@@ -37,7 +37,7 @@ class RelationStore:
         if not source_id or not target_id or source_id == target_id:
             return False
         a, b = sorted((source_id, target_id))
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             row = conn.execute(
                 "SELECT id, relation FROM memory_relations "
                 "WHERE source_id = ? AND target_id = ?", (a, b)).fetchone()
@@ -62,14 +62,14 @@ class RelationStore:
 
     def delete_for(self, memory_id: str) -> int:
         """删除与某记忆相关的全部关系边（记忆删除/禁用时调用）。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM memory_relations WHERE source_id = ? OR target_id = ?",
                 (memory_id, memory_id))
             return cur.rowcount
 
     def clear(self) -> int:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute("DELETE FROM memory_relations")
             return cur.rowcount
 

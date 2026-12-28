@@ -55,7 +55,7 @@ class VectorStore:
             return default
 
     def _meta_set(self, key: str, value: str) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO vec_meta(key, value_json) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
@@ -99,7 +99,7 @@ class VectorStore:
                 except sqlite3.OperationalError:
                     need_rebuild = True  # 元信息在但表缺失（异常状态自愈）
             if need_rebuild:
-                with self._conn as conn:
+                with self._db.transaction() as conn:
                     conn.execute(f"DROP TABLE IF EXISTS {_TABLE}")
                     conn.execute(
                         f"CREATE VIRTUAL TABLE {_TABLE} USING vec0("
@@ -123,7 +123,7 @@ class VectorStore:
         try:
             import sqlite_vec
 
-            with self._conn as conn:
+            with self._db.transaction() as conn:
                 conn.execute(
                     f"DELETE FROM {_TABLE} WHERE memory_id = ?", (memory_id,))
                 conn.execute(
@@ -139,7 +139,7 @@ class VectorStore:
             return 0
         n = 0
         try:
-            with self._conn as conn:
+            with self._db.transaction() as conn:
                 for mid in memory_ids:
                     cur = conn.execute(
                         f"DELETE FROM {_TABLE} WHERE memory_id = ?", (mid,))
@@ -153,7 +153,7 @@ class VectorStore:
         if not self.available:
             return
         try:
-            with self._conn as conn:
+            with self._db.transaction() as conn:
                 conn.execute(f"DELETE FROM {_TABLE}")
         except sqlite3.OperationalError:
             pass  # 表尚不存在

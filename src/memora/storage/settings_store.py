@@ -27,7 +27,7 @@ class SettingsStore:
         return self._db.conn
 
     def _seed_defaults(self) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             for key, value in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value_json, updated_at) "
@@ -45,7 +45,7 @@ class SettingsStore:
             return default
 
     def set(self, key: str, value: Any) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, "

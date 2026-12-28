@@ -75,7 +75,7 @@ class MemoryStore:
         if scope not in MEMORY_SCOPES:
             scope = "global"
         user_id = item.get("user_id") or self.resolve_persona() or "local"
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO memories (id, user_id, session_id, type, "
                 "content, detail, source_message_ids, confidence, sensitivity, "
@@ -204,7 +204,7 @@ class MemoryStore:
             return False
         sets.append("updated_at = ?")
         params.extend([_now(), memory_id])
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 f"UPDATE memories SET {', '.join(sets)} WHERE id = ?", params)
             return cur.rowcount > 0
@@ -215,7 +215,7 @@ class MemoryStore:
 
     def purge(self, memory_id: str) -> bool:
         """物理删除（硬删行；仅记忆服务对过期记忆调用，v0.4.1）。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute("DELETE FROM memories WHERE id = ?",
                                (memory_id,))
             return cur.rowcount > 0
@@ -310,7 +310,7 @@ class MemoryStore:
 
     def mark_expired(self) -> int:
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "UPDATE memories SET status = 'expired' WHERE status IN "
                 "('candidate', 'confirmed') AND expires_at != '' AND expires_at < ?",
@@ -360,7 +360,7 @@ class MemoryStore:
             (persona_id,)).fetchall()
         ids = [str(r["id"]) for r in rows]
         if ids:
-            with self._conn as conn:
+            with self._db.transaction() as conn:
                 conn.execute("DELETE FROM memories WHERE user_id = ?",
                              (persona_id,))
         return ids
@@ -391,7 +391,7 @@ class MemoryStore:
         return imported, skipped
 
     def wipe_all(self) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM memories")
 
     def encrypt_plaintext_legacy(self) -> int:
@@ -403,7 +403,7 @@ class MemoryStore:
         rows = self._conn.execute(
             "SELECT id, content, detail FROM memories").fetchall()
         n = 0
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             for r in rows:
                 content = r["content"] or ""
                 detail = r["detail"] or ""

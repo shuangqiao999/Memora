@@ -37,7 +37,7 @@ class JobStore:
     def enqueue(self, kind: str, payload: dict | None = None) -> str:
         jid = uuid.uuid4().hex[:16]
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO jobs (id, kind, payload_json, status, created_at, "
                 "updated_at) VALUES (?, ?, ?, 'pending', ?, ?)",
@@ -47,7 +47,7 @@ class JobStore:
     def claim_next(self) -> dict | None:
         """原子地领取一个待处理任务（含崩溃恢复：running 超时重置）。"""
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             # 恢复长时间处于 running 的孤儿任务（进程崩溃）
             conn.execute(
                 "UPDATE jobs SET status = 'pending', updated_at = ? "
@@ -69,7 +69,7 @@ class JobStore:
         return d
 
     def mark_done(self, job_id: str) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE jobs SET status = 'done', updated_at = ? WHERE id = ?",
                 (_now(), job_id))
@@ -82,7 +82,7 @@ class JobStore:
         （'pending' / 'dead'）。错误文本经 logmask 脱敏后落库
         （异常串可能回显请求内容，与日志脱敏同一原则）。
         """
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             row = conn.execute(
                 "SELECT attempts FROM jobs WHERE id = ?", (job_id,)).fetchone()
             attempts = (int(row["attempts"]) if row else 0) + 1
@@ -115,7 +115,7 @@ class JobStore:
 
     def retry_dead(self, job_id: str) -> bool:
         """人工重试死信：重置为 pending 并清零计数。仅对 dead 状态生效。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "UPDATE jobs SET status = 'pending', attempts = 0, "
                 "updated_at = ? WHERE id = ? AND status = 'dead'",
@@ -124,7 +124,7 @@ class JobStore:
 
     def discard_dead(self, job_id: str) -> bool:
         """丢弃死信（物理删行）。仅对 dead 状态生效。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM jobs WHERE id = ? AND status = 'dead'", (job_id,))
             return cur.rowcount > 0
@@ -171,7 +171,7 @@ class JobStore:
         仅对 pending 生效（running/done/dead 返回 False）：避免「合并后追加
         新任务、旧任务仍执行」造成的重复处理，也避免新 id 被直接丢弃。
         """
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "UPDATE jobs SET payload_json = ?, updated_at = ? "
                 "WHERE id = ? AND status = 'pending'",
@@ -189,7 +189,7 @@ class JobStore:
             timespec="seconds")
         dead_cut = (now - timedelta(days=dead_days)).isoformat(
             timespec="seconds")
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             c1 = conn.execute(
                 "DELETE FROM jobs WHERE status = 'done' AND updated_at < ?",
                 (done_cut,))

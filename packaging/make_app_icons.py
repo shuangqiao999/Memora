@@ -7,9 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PIL import Image
-
 from make_icon import draw  # 同目录模块
+from PIL import Image
 
 OUT_DIR = Path(__file__).parent.parent / "apps" / "memora" / "src-tauri" / "icons"
 ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]

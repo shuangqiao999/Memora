@@ -179,21 +179,30 @@ export default function MemoryPage({
     setSelected((prev) => prev.includes(id)
       ? prev.filter((x) => x !== id) : [...prev, id]);
 
+  // v0.17.2：批量操作防重入——请求期间禁用按钮，避免同一批 id 重复提交
+  // 造成「成功 N 失败 N」的误导提示。
+  const [bulkBusy, setBulkBusy] = useState(false);
+
   const bulkAct = async (action: "confirm" | "delete") => {
-    if (!selected.length) return;
-    const ids = [...selected];
-    const results = await Promise.allSettled(ids.map((id) =>
-      action === "confirm" ? api.confirmMemory(id) : api.deleteMemory(id)));
-    const ok = results.filter((r) => r.status === "fulfilled").length;
-    const fail = ids.length - ok;
-    const label = action === "confirm" ? "确认" : "删除";
-    showToast(fail ? "err" : "ok",
-      fail ? `批量${label}：成功 ${ok} 条，失败 ${fail} 条`
-        : `已${label} ${ok} 条记忆`);
-    setSelected([]);
-    setBulkMode(false);
-    load();
-    onMemoryChange();
+    if (!selected.length || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      const ids = [...selected];
+      const results = await Promise.allSettled(ids.map((id) =>
+        action === "confirm" ? api.confirmMemory(id) : api.deleteMemory(id)));
+      const ok = results.filter((r) => r.status === "fulfilled").length;
+      const fail = ids.length - ok;
+      const label = action === "confirm" ? "确认" : "删除";
+      showToast(fail ? "err" : "ok",
+        fail ? `批量${label}：成功 ${ok} 条，失败 ${fail} 条`
+          : `已${label} ${ok} 条记忆`);
+      setSelected([]);
+      setBulkMode(false);
+      load();
+      onMemoryChange();
+    } finally {
+      setBulkBusy(false);
+    }
   };
 
   const startEdit = (m: MemoryItem) => {
@@ -626,12 +635,14 @@ export default function MemoryPage({
           <span className="text-xs text-slate-300">已选 {selected.length} 条</span>
           <button
             className="btn-primary !py-1 text-xs"
+            disabled={bulkBusy}
             onClick={() => bulkAct("confirm")}
           >
             批量确认
           </button>
           <button
             className="btn-danger !py-1 text-xs"
+            disabled={bulkBusy}
             onClick={() => bulkAct("delete")}
           >
             批量删除

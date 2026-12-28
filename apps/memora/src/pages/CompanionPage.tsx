@@ -68,7 +68,7 @@ export default function CompanionPage({ showToast }: {
     setConfirmDel(false);
   };
 
-  const load = useCallback(async (m: string) => {
+  const load = useCallback(async (m: string, keepDay?: string) => {
     try {
       const [r, rep] = await Promise.all([
         api.getMoodCalendar(m),
@@ -76,10 +76,19 @@ export default function CompanionPage({ showToast }: {
       ]);
       setCal(r);
       setMonthly(rep);
-      // 自动选中今天（仅当查看的月份包含今天）
-      const today = r.days.find((d) => d.day === r.today);
-      if (today) selectDay(today);
-      else { setSelected(""); setMoodDraft(""); setNoteDraft(""); }
+      // v0.17.2：保存/删除后若指定 keepDay，优先保留当前选中的日子（用新
+      // 日历数据回填），避免选择被重置回今天、草稿被今日数据覆盖导致误改。
+      const keep = keepDay
+        ? r.days.find((d) => d.day === keepDay && !d.future)
+        : undefined;
+      if (keep) {
+        selectDay(keep);
+      } else {
+        // 自动选中今天（仅当查看的月份包含今天）
+        const today = r.days.find((d) => d.day === r.today);
+        if (today) selectDay(today);
+        else { setSelected(""); setMoodDraft(""); setNoteDraft(""); }
+      }
     } catch (e) {
       showToast("err", (e as Error).message);
     }
@@ -99,7 +108,9 @@ export default function CompanionPage({ showToast }: {
     try {
       await api.setMood(selected, moodDraft, noteDraft.trim());
       showToast("ok", `已记录 ${Number(selected.slice(5, 7))}月${Number(selected.slice(8, 10))}日 的心情：${MOOD_META[moodDraft].label}`);
-      await load(month);
+      // v0.17.2：保存后保留当前选中的日子（而非跳回今天），避免草稿被今日
+      // 数据覆盖、连锁误改今日打卡。
+      await load(month, selected);
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {

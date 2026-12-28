@@ -135,12 +135,15 @@ export default function UserProfileCard({
     if (!window.confirm("关闭后将停止把画像注入回复（数据保留，可重新生成）。确定关闭吗？")) {
       return;
     }
+    setBusy(true);
     try {
       await api.disableProfile();
       showToast("ok", "用户画像已关闭");
       await load();
     } catch (e) {
       showToast("err", (e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -148,6 +151,7 @@ export default function UserProfileCard({
     if (!window.confirm("将永久删除画像、分项与版本历史，不可恢复。确定删除吗？")) {
       return;
     }
+    setBusy(true);
     try {
       await api.deleteProfile();
       showToast("ok", "用户画像已删除");
@@ -155,6 +159,8 @@ export default function UserProfileCard({
       await load();
     } catch (e) {
       showToast("err", (e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -249,7 +255,8 @@ export default function UserProfileCard({
               {busy ? "生成中…" : "生成画像"}
             </button>
             {profile && (
-              <button className="btn-danger !py-1.5 text-xs" onClick={doDelete}>
+              <button className="btn-danger !py-1.5 text-xs"
+                disabled={busy} onClick={doDelete}>
                 删除画像
               </button>
             )}
@@ -323,10 +330,12 @@ export default function UserProfileCard({
               <button className="btn-ghost !py-1 text-xs" disabled={busy} onClick={doGenerate}>
                 重新生成
               </button>
-              <button className="btn-ghost !py-1 text-xs" onClick={doDisable}>
+              <button className="btn-ghost !py-1 text-xs"
+                disabled={busy} onClick={doDisable}>
                 关闭
               </button>
-              <button className="btn-danger !py-1 text-xs" onClick={doDelete}>
+              <button className="btn-danger !py-1 text-xs"
+                disabled={busy} onClick={doDelete}>
                 删除
               </button>
             </div>

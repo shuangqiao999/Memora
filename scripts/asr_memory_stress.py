@@ -70,6 +70,15 @@ def main() -> int:
     if not sys.platform.startswith("win"):
         print("仅支持 Windows（依赖 psapi 工作集查询）")
         return 2
+    # v0.17.2：轮数先行校验（此前非法参数直接抛栈、0/负数会静默跑空轮）
+    try:
+        rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 30
+    except ValueError:
+        print(f"用法：python scripts/asr_memory_stress.py [轮数]（轮数须为正整数，收到：{sys.argv[1]!r}）")
+        return 2
+    if rounds < 1:
+        print(f"轮数至少为 1（收到：{rounds}）")
+        return 2
     model_dir = os.environ.get(
         "MEMORA_ASR_MODEL_DIR", str(_ROOT / "packaging" / "models" / "asr"))
     os.environ["MEMORA_ASR_MODEL_DIR"] = model_dir
@@ -79,7 +88,6 @@ def main() -> int:
     if not asr.available():
         print(f"模型或 sherpa-onnx 不可用（模型目录：{model_dir}）")
         return 2
-    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 30
     wav = _make_wav()
     print(f"模型目录：{model_dir}")
     print(f"合成 WAV：{len(wav) / 1048576:.2f}MB / 4s × {rounds} 轮\n")

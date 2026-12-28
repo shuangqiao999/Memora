@@ -20,13 +20,13 @@ jobs:
       - name: 按锁文件安装依赖（可复现）
         run: uv sync --extra dev --frozen
 
-      - name: ruff 检查（零容忍门禁）
-        run: uv run ruff check src tests scripts
+      - name: ruff 检查（零容忍门禁；v0.17.2 起覆盖 packaging/）
+        run: uv run ruff check src tests scripts packaging
 
-      - name: mypy 类型检查（storage / crypto / llm_client 严格模式）
+      - name: mypy 类型检查（storage / crypto / llm_client / 入口与配置，严格模式）
         run: uv run mypy
 
-      - name: pytest（全离线，279+ 项）
+      - name: pytest（全离线，700+ 项）
         run: uv run pytest tests -q
 
       - name: 版本号一致性检查（6 处文件）
@@ -52,6 +52,32 @@ jobs:
 
       - name: tsc + vite 构建
         run: npm run build
+
+  # ── Rust 壳编译校验（v0.17.2）：main.rs 近一千行（进程生命周期/FFI/
+  # 多窗口）此前在 CI 中零校验；release 配置才能覆盖
+  # #[cfg(not(debug_assertions))] 的守护/导航/宠物轮询代码。
+  # generate_context! 需要前端 dist 产物，故先构建前端。
+  rust:
+    name: Rust 壳（release 编译检查）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/memora/package-lock.json
+
+      - name: 前端构建（generate_context 需要 dist）
+        working-directory: apps/memora
+        run: |
+          npm ci
+          npm run build
+
+      - name: cargo check（release）
+        working-directory: apps/memora/src-tauri
+        run: cargo check --release
 
   # ── 代码签名占位（v0.8.0 预留，默认跳过）──
   # 当前发布产物未签名（证书需付费，见 docs/RELEASE.md 第二节）。

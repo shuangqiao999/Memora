@@ -1,6 +1,6 @@
 [project]
 name = "memora"
-version = "0.17.1"
+version = "0.17.2"
 description = "Memora — 聊天陪伴式 AI 工具：长期记忆 + 动态人格 + 用户可控"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -73,6 +73,9 @@ files = [
     "src/memora/core/vision.py",
     "src/memora/core/asr.py",
     "src/memora/core/source_selection.py",
+    # v0.17.2：入口与全局配置纳入（两者已满足严格模式，防回归）
+    "src/memora/main.py",
+    "src/memora/config.py",
 ]
 ignore_missing_imports = true
 check_untyped_defs = true

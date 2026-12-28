@@ -10,8 +10,11 @@ token_usages（Token 用量统计，v0.14.0：每次模型调用一行，按场�
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -282,9 +285,20 @@ class Database:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: sqlite3.Connection | None = None
+        # v0.17.2：事务级串行化。单连接被主循环 / QQ 线程 / worker 线程共享，
+        # sqlite3 的 `with conn:` 提交/回滚的是连接上「全部」未提交语句——并发
+        # 写事务会互相连带提交或回滚（如备份恢复的长事务回滚掉 QQ 刚写的消息，
+        # 或短事务提前提交半截导入）。此锁把每个写事务（transaction()）变成
+        # 互斥临界区；RLock 允许同线程嵌套重入。
+        self._tx_lock = threading.RLock()
+        self._closed = False
         self._init()
 
     def _get_conn(self) -> sqlite3.Connection:
+        if self._closed:
+            # close() 后拒绝惰性重开（v0.17.2）：存活的 QQ 线程若在此后再写，
+            # 会打到一条应用以为已关闭、实际被新建的连接上，造成静默数据丢失。
+            raise RuntimeError("数据库已关闭")
         if self._conn is None:
             # check_same_thread=False：请求处理可能与建连线程不同；WAL 短事务安全
             #（参照 StrategyForge session_store 模式）。
@@ -300,6 +314,17 @@ class Database:
     @property
     def conn(self) -> sqlite3.Connection:
         return self._get_conn()
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """串行化写事务（v0.17.2）：整个 with 块先持有事务锁，再进入 sqlite3
+        的连接事务上下文。各 store 的写路径应使用本方法而非直接 `with
+        self._conn:`，避免多线程在共享连接上交错提交/回滚彼此未提交的事务。
+        """
+        if self._closed:
+            raise RuntimeError("数据库已关闭")
+        with self._tx_lock, self._get_conn() as conn:
+            yield conn
 
     def _init(self) -> None:
         with self._get_conn() as conn:
@@ -382,6 +407,7 @@ class Database:
             "(SELECT 1 FROM persona_catalog)", (now, now))
 
     def close(self) -> None:
+        self._closed = True
         if self._conn:
             self._conn.close()
             self._conn = None

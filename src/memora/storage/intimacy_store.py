@@ -53,7 +53,7 @@ class IntimacyStore:
     def add(self, score: int, level: str, reason: str,
             session_id: str = "", persona_id: Any = _UNSET) -> dict:
         pid = self.resolve_persona(persona_id) or "local"
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "INSERT INTO intimacy_evals (score, level, reason, "
                 "session_id, persona_id, created_at) "
@@ -118,7 +118,7 @@ class IntimacyStore:
 
     def purge_persona(self, persona_id: str) -> int:
         """硬删某人格的全部评估历史（v0.12.0 人格级联删除）。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM intimacy_evals WHERE persona_id = ?",
                 (persona_id,))
@@ -133,7 +133,7 @@ class IntimacyStore:
         返回实际导入条数。
         """
         n = 0
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             for r in rows:
                 if not isinstance(r, dict):
                     continue
@@ -161,5 +161,5 @@ class IntimacyStore:
         return n
 
     def clear_all(self) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM intimacy_evals")

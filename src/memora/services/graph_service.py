@@ -227,6 +227,12 @@ class GraphService:
             new_m = by_id.get(mid)
             if not new_m:
                 continue
+            # v0.17.2（L4）：跳过其它人格的记忆——合并任务可能跨人格
+            # （合并源不按人格过滤），而关系边只在同一人格内绘制；候选池
+            # 已按锚定人格过滤，此处不再过滤会把其它人格的记忆画边到
+            # 锚定人格的候选池上，违反人格隔离不变量。
+            if str(new_m.get("user_id") or "local") != anchor_pid:
+                continue
             new_line = f"[{mid}] {(new_m.get('content', '') or '')[:80]}"
             try:
                 data = await client.chat_json(

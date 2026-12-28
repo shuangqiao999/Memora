@@ -57,7 +57,7 @@ class SessionStore:
         sid = uuid.uuid4().hex[:16]
         now = _now()
         pid = self.resolve_persona(persona_id) or "local"
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO sessions (id, title, created_at, updated_at, "
                 "persona_id) VALUES (?, ?, ?, ?, ?)",
@@ -76,7 +76,7 @@ class SessionStore:
             return existing
         now = _now()
         pid = self.resolve_persona(persona_id) or "local"
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO sessions (id, title, created_at, "
                 "updated_at, persona_id) VALUES (?, ?, ?, ?, ?)",
@@ -104,7 +104,7 @@ class SessionStore:
         返回删除的会话数。会话名下的记忆由记忆存储按归属人格
         （memories.user_id）一并硬删，两条路径互不重叠。
         """
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             sids = [str(r["id"]) for r in conn.execute(
                 "SELECT id FROM sessions WHERE persona_id = ?",
                 (persona_id,)).fetchall()]
@@ -123,14 +123,14 @@ class SessionStore:
         return dict(row) if row else None
 
     def rename_session(self, session_id: str, title: str) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
                 (title, _now(), session_id))
 
     def set_memory_disabled(self, session_id: str, disabled: bool) -> bool:
         """设置无痕会话标记（不读不写长期记忆）。返回是否命中会话。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "UPDATE sessions SET memory_disabled = ?, updated_at = ? "
                 "WHERE id = ?",
@@ -138,18 +138,18 @@ class SessionStore:
             return cur.rowcount > 0
 
     def touch_session(self, session_id: str) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE sessions SET updated_at = ? WHERE id = ?",
                 (_now(), session_id))
 
     def delete_session(self, session_id: str) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
     def set_summary(self, session_id: str, summary: str, upto_message_id: int) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE sessions SET summary_enc = ?, summary_upto = ?, "
                 "updated_at = ? WHERE id = ?",
@@ -157,7 +157,7 @@ class SessionStore:
 
     def set_extract_upto(self, session_id: str, rowid: int) -> None:
         """推进记忆增量抽取位点（已抽取到的消息 rowid；审查意见 #2）。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE sessions SET extract_upto = ? WHERE id = ?",
                 (int(rowid), session_id))
@@ -168,7 +168,7 @@ class SessionStore:
         「不记忆模式」全局关闭期间产生的消息视为不可抽取——重新开启
         记忆后不补抽；返回受影响的会话数。
         """
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "UPDATE sessions SET extract_upto = ("
                 "  SELECT COALESCE(MAX(id), 0) FROM messages "
@@ -222,7 +222,7 @@ class SessionStore:
         return out
 
     def update_emotion(self, session_id: str, emotion: str) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE sessions SET emotion = ? WHERE id = ?", (emotion, session_id))
 
@@ -239,7 +239,7 @@ class SessionStore:
     ) -> dict:
         mid = uuid.uuid4().hex[:16]
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO messages (message_id, session_id, role, content_enc, "
                 "sensitivity, status, trace_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -288,7 +288,7 @@ class SessionStore:
         return dict(row) if row else None
 
     def delete_message(self, message_id: str) -> bool:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "UPDATE messages SET status = 'deleted' WHERE message_id = ?",
                 (message_id,))
@@ -376,7 +376,7 @@ class SessionStore:
         else:
             cutoff = (datetime.now() - timedelta(days=days)).isoformat(
                 timespec="seconds")
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM messages WHERE created_at < ?", (cutoff,))
             return cur.rowcount
@@ -447,7 +447,7 @@ class SessionStore:
         """批量导入会话（导出格式：summary 为明文，persona_id 为备份
         内的人格归属；v0.12.0 起由导入方重映射到本机新人格 ID）。"""
         imported = skipped = 0
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             for r in rows:
                 if not isinstance(r, dict):
                     skipped += 1
@@ -482,7 +482,7 @@ class SessionStore:
         """批量导入消息（导出格式：content 为明文，导入时用本机密钥
         重新加密）。孤儿消息（来源会话不存在）计入跳过。"""
         imported = skipped = 0
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             for r in rows:
                 if not isinstance(r, dict):
                     skipped += 1
@@ -511,6 +511,6 @@ class SessionStore:
 
     def wipe_all(self) -> None:
         """删除全部会话与消息（保留用户/审计/设置）。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM messages")
             conn.execute("DELETE FROM sessions")

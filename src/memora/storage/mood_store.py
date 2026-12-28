@@ -75,7 +75,7 @@ class MoodStore:
         day_iso = d.isoformat()
         now = _now()
         note_enc = crypto.encrypt(str(note or "").strip()[:_NOTE_MAX])
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO mood_entries (day, mood, note_enc, created_at,"
                 " updated_at) VALUES (?, ?, ?, ?, ?)"
@@ -86,7 +86,7 @@ class MoodStore:
         return self.get(day_iso) or {}
 
     def delete(self, day: str) -> bool:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM mood_entries WHERE day = ?", (day,))
         return cur.rowcount > 0
@@ -97,7 +97,7 @@ class MoodStore:
         return int(row["n"]) if row else 0
 
     def wipe_all(self) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM mood_entries")
 
     # ── 备份导出/导入（与消息同级的加密语义）──
@@ -124,7 +124,7 @@ class MoodStore:
             if d is None or mood not in MOOD_LEVELS:
                 continue
             day_iso = d.isoformat()
-            with self._conn as conn:
+            with self._db.transaction() as conn:
                 exists = conn.execute(
                     "SELECT 1 FROM mood_entries WHERE day = ?",
                     (day_iso,)).fetchone()

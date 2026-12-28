@@ -96,7 +96,10 @@ class Orchestrator:
             question = users_before[-1]
             message = question["content"]
             regen_question_id = str(question.get("message_id") or "")
-            user_msg = old  # 复用既有用户消息（审计与任务 payload 用）
+            # v0.17.2（L5）：应绑定原用户消息记录（question），而非被软删除
+            # 的 assistant 消息（old）——否则后置危机审计的 object_id 与
+            # extract 任务的 payload 都指向错误对象。
+            user_msg = question
             svc.session_service.delete_message(regenerate_message_id)
             add_user_message = False
             svc.audit.add("message.regenerated", object_type="message",

@@ -116,6 +116,14 @@ _CONFIG_FILENAME = "memora_config.json"
 # 「写临时文件 → 原子替换」，避免两个写者交错写同一临时文件。
 _save_lock = threading.Lock()
 
+# 配置读-改-写整体互斥（v0.17.2）：_save_lock 只串行化「写盘一刻」，但
+# 「读快照 → 改一个键 → 整文件写回」跨主循环与 QQ 线程并发时，后写者会以
+# 自己读到的旧快照覆盖先写者的更新（如换模型保存成功后又被 QQ 线程的旧
+# 快照写回、配置静默回退）。此锁把整个读-改-写包成临界区。四个写者共用：
+# save_llm_settings / save_embedding_settings（本模块）与 save_qq_settings /
+# remember_push_target（qq_bot 导入本锁）。
+_rmw_lock = threading.RLock()
+
 
 def _config_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / _CONFIG_FILENAME
@@ -154,10 +162,12 @@ def load_llm_settings(data_dir: str | Path) -> LLMSettings:
 
 
 def save_llm_settings(data_dir: str | Path, settings: LLMSettings) -> None:
-    # 合并写入：保留文件中 "embedding" 等其他键
-    raw = _load_raw(data_dir)
-    raw.update(settings.to_dict())
-    _save_raw(data_dir, raw)
+    # 合并写入：保留文件中 "embedding" 等其他键。整体持读-改-写锁（v0.17.2）：
+    # 与 QQ 线程并发写同一配置文件时，不以旧快照覆盖对方的更新。
+    with _rmw_lock:
+        raw = _load_raw(data_dir)
+        raw.update(settings.to_dict())
+        _save_raw(data_dir, raw)
 
 
 def resolve(settings: LLMSettings) -> tuple[str, str, str]:
@@ -217,9 +227,12 @@ def load_embedding_settings(data_dir: str | Path) -> EmbeddingSettings:
 
 def save_embedding_settings(data_dir: str | Path,
                             emb: EmbeddingSettings) -> None:
-    raw = _load_raw(data_dir)
-    raw["embedding"] = emb.to_dict()
-    _save_raw(data_dir, raw)
+    # 整体持读-改-写锁（v0.17.2）：与 save_llm_settings / QQ 线程并发时
+    # 不以旧快照覆盖对方的更新。
+    with _rmw_lock:
+        raw = _load_raw(data_dir)
+        raw["embedding"] = emb.to_dict()
+        _save_raw(data_dir, raw)
 
 
 def resolve_embeddings(embedding: EmbeddingSettings,

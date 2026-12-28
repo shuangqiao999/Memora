@@ -88,7 +88,9 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=["tkinter", "matplotlib", "numpy", "pandas", "scipy",
-              "PyQt5", "PySide6", "IPython", "jupyter"],
+              "PyQt5", "PySide6", "IPython", "jupyter",
+              # v0.17.2：开发期类型检查工具，运行期无用（约 50MB）
+              "mypy", "mypy.platform", "mypy.extensions"],
     noarchive=False,
 )
 

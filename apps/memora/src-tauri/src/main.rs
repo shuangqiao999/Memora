@@ -416,6 +416,15 @@ fn spawn_backend_page_navigator(handle: tauri::AppHandle) {
             return;
         }
         launcher_log("警告: 60s 内后端未就绪，停留在内嵌页面（API 可能返回 401）");
+        // v0.17.2（L6）：60s 超时弹一次托盘通知——此前完全静默（只写
+        // launcher.log），用户面对一个 API 全部 401 的界面无从知晓原因。
+        use tauri_plugin_notification::NotificationExt;
+        let _ = handle
+            .notification()
+            .builder()
+            .title("Memora · 记忆伴侣")
+            .body("后端服务未能就绪，部分功能可能不可用，请尝试重启应用")
+            .show();
     });
 }
 
@@ -573,6 +582,13 @@ fn spawn_pet_watcher(handle: tauri::AppHandle) {
             // FastAPI JSONRenderer 默认无空格分隔符；两种写法都认
             let enabled = body.contains("\"enabled\":true")
                 || body.contains("\"enabled\": true");
+            // v0.17.2（L5/L7）：窗口实际存在性对账——宠物窗被外部销毁
+            // （Alt+F4 关闭、创建瞬时失败等）时视为未显示，让下方分支
+            // 重建。否则 shown 恒为 true，宠物直到用户把开关关了再开
+            // 才恢复；创建瞬时失败也由此自动重试。
+            if enabled && handle.get_webview_window("pet").is_none() {
+                shown = false;
+            }
             if enabled == shown {
                 continue;
             }
@@ -817,6 +833,8 @@ fn spawn_backend_watchdog(handle: tauri::AppHandle) {
         let mut fails = 0u32;
         let mut restarts = 0u32;
         let mut healthy_since = std::time::Instant::now();
+        // v0.17.2（L6）：崩溃风暴超限暂停自动重启时只通知一次，避免每 15s 弹一条
+        let mut storm_notified = false;
         loop {
             std::thread::sleep(WATCHDOG_INTERVAL);
             let healthy = probe_backend_health()
@@ -830,6 +848,7 @@ fn spawn_backend_watchdog(handle: tauri::AppHandle) {
                 // 持续健康满 reset 窗口 → 重置连续重启计数
                 if healthy_since.elapsed() >= WATCHDOG_HEALTHY_RESET {
                     restarts = 0;
+                    storm_notified = false;  // 恢复后允许新一轮风暴再通知
                     healthy_since = std::time::Instant::now();
                 }
                 continue;
@@ -841,6 +860,18 @@ fn spawn_backend_watchdog(handle: tauri::AppHandle) {
             fails = 0;
             if restarts >= WATCHDOG_MAX_RESTARTS {
                 launcher_log("守护: 后端反复崩溃，已暂停自动重启（请手动重启应用排查）");
+                if !storm_notified {
+                    storm_notified = true;
+                    // v0.17.2（L6）：自动修复已暂停时弹一次托盘通知——
+                    // 此前完全静默，用户面对全 401 的界面无从知晓原因。
+                    use tauri_plugin_notification::NotificationExt;
+                    let _ = handle
+                        .notification()
+                        .builder()
+                        .title("Memora · 记忆伴侣")
+                        .body("后端服务反复出错，已暂停自动修复，请重启应用或联系客服")
+                        .show();
+                }
                 continue;
             }
             restarts += 1;
@@ -914,7 +945,6 @@ fn main() {
         "Memora 桌面壳启动 (v{})",
         env!("CARGO_PKG_VERSION")
     ));
-    launch_backend();
 
     let app = tauri::Builder::default()
         // v0.11.0：放行 WebView 麦克风权限（语音听写）。Tauri 2 默认不放行，
@@ -947,11 +977,25 @@ fn main() {
         // 点击关闭 → 最小化到托盘（托盘菜单可退出）
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // v0.17.2（L5）：宠物窗无装饰无关闭按钮，Alt+F4 是唯一关闭
+                // 途径——不做「关闭→隐藏」拦截，放行默认销毁（隐藏会留下
+                // 僵尸窗口，宠物直到用户把设置开关关了再开才恢复可见）。
+                // watcher 侧另有窗口不存在即重建的兜底（见 spawn_pet_watcher），
+                // 「宠物窗存在性」始终向设置开关收敛。
+                if window.label() == "pet" {
+                    return;
+                }
                 api.prevent_close();
                 let _ = window.hide();
             }
         })
         .setup(|app| {
+            // v0.17.2（L4）：后端拉起放在插件初始化（尤其单实例）之后。此前
+            // 在 main() 里最先执行——重复启动的副作用（杀旧后端/拉新后端）
+            // 发生在单实例门禁之前：次实例被插件终止前仍会干扰健康后端
+            // （旧版壳误开时会 taskkill 掉现行实例的后端）。移入 setup 后，
+            // 次实例在单实例插件初始化阶段即退出，根本不会触碰后端。
+            launch_backend();
             // 托盘初始化失败只记日志，不中断应用启动
             if let Err(e) = setup_tray(app) {
                 launcher_log(&format!("警告: 托盘初始化失败（不影响主功能）: {}", e));

@@ -44,7 +44,7 @@ class PersonaStore:
         pending: list[dict] | None = None,
     ) -> None:
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO persona_profiles (user_id, persona_json, version, "
                 "locked_fields, pending_json, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
@@ -67,7 +67,7 @@ class PersonaStore:
     ) -> dict:
         vid = uuid.uuid4().hex[:16]
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO persona_versions (id, user_id, version, persona_json, "
                 "diff_json, reason, source_refs, operator, created_at) "
@@ -101,7 +101,7 @@ class PersonaStore:
         return dict(row) if row else None
 
     def wipe_all(self) -> None:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM persona_profiles")
             conn.execute("DELETE FROM persona_versions")
             conn.execute("DELETE FROM persona_catalog")
@@ -147,7 +147,7 @@ class PersonaStore:
     def set_active(self, persona_id: str) -> bool:
         """切换激活人格（事务内先清后设；目标不存在返回 False）。"""
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             hit = conn.execute(
                 "SELECT 1 FROM persona_catalog WHERE persona_id = ?",
                 (persona_id,)).fetchone()
@@ -161,21 +161,21 @@ class PersonaStore:
 
     def add_catalog_entry(self, persona_id: str, name: str) -> None:
         now = _now()
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO persona_catalog "
                 "(persona_id, name, is_active, created_at, updated_at) "
                 "VALUES (?, ?, 0, ?, ?)", (persona_id, name, now, now))
 
     def rename_catalog_entry(self, persona_id: str, name: str) -> bool:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "UPDATE persona_catalog SET name = ?, updated_at = ? "
                 "WHERE persona_id = ?", (name, _now(), persona_id))
             return cur.rowcount > 0
 
     def remove_catalog_entry(self, persona_id: str) -> bool:
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             cur = conn.execute(
                 "DELETE FROM persona_catalog WHERE persona_id = ?",
                 (persona_id,))
@@ -183,7 +183,7 @@ class PersonaStore:
 
     def delete_persona_data(self, persona_id: str) -> None:
         """物理删除一个人格的文件与全部版本历史。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM persona_profiles WHERE user_id = ?",
                          (persona_id,))
             conn.execute("DELETE FROM persona_versions WHERE user_id = ?",

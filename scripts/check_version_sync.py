@@ -18,7 +18,12 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _read(rel: str) -> str:
-    return (ROOT / rel).read_bytes().decode("utf-8")
+    raw = (ROOT / rel).read_bytes()
+    # v0.17.2：BOM 显式拒绝——此前 BOM 会让 pyproject 正则静默失配（报
+    # "?"）、让 json.loads 抛裸栈，排查体验差且语义不明。
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise RuntimeError(f"{rel} 带有 UTF-8 BOM（本项目要求 UTF-8 无 BOM）")
+    return raw.decode("utf-8")
 
 
 def current_versions() -> dict[str, str]:
@@ -51,7 +56,12 @@ def current_versions() -> dict[str, str]:
 
 
 def main() -> int:
-    versions = current_versions()
+    try:
+        versions = current_versions()
+    except (OSError, RuntimeError, ValueError) as e:
+        # v0.17.2：BOM / 编码 / 缺文件等异常转为清晰 FAIL（不再裸栈）
+        print(f"FAIL: 读取版本文件失败：{e}")
+        return 1
     values = set(versions.values())
     for rel, ver in versions.items():
         print(f"  {rel}: {ver}")

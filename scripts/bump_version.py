@@ -28,17 +28,20 @@ FILES = [
 
 
 def main() -> int:
-    if len(sys.argv) != 2 or not re.match(r"^\d+\.\d+\.\d+", sys.argv[1]):
+    # v0.17.2：$ 锚定——此前 "0.17.2abc"、"1.2.3.4" 这类非法号也放行，
+    # 会把脏版本号写进全部 6 处文件
+    if len(sys.argv) != 2 or not re.match(r"^\d+\.\d+\.\d+$", sys.argv[1]):
         print("用法：python scripts/bump_version.py <新版本号，如 0.8.0>")
         return 2
     new = sys.argv[1]
 
     # 第一遍：内存替换 + 校验
-    staged: list[tuple[Path, bytes]] = []
+    staged: list[tuple[Path, bytes, bytes]] = []  # (路径, 新内容, 原内容)
     old_versions: set[str] = set()
     for rel, pattern in FILES:
         p = ROOT / rel
-        text = p.read_bytes().decode("utf-8")
+        orig = p.read_bytes()
+        text = orig.decode("utf-8")
         hits = re.findall(pattern, text)
         if len(hits) != 1:
             print(f"FAIL: {rel} 匹配 {len(hits)} 处（应为 1），中止，未写任何文件")
@@ -53,16 +56,26 @@ def main() -> int:
         if data.startswith(b"\xef\xbb\xbf"):
             print(f"FAIL: {rel} 将产生 BOM，中止")
             return 1
-        staged.append((p, data))
+        staged.append((p, data, orig))
 
     if len(old_versions) != 1:
         print(f"FAIL: 当前版本号不一致 {old_versions}，请先手工对齐")
         return 1
 
-    # 第二遍：统一写入
+    # 第二遍：统一写入（v0.17.2：任一文件写入失败 → 回滚已写文件，
+    # 不留半升级状态；此前写一半失败会让 6 处版本号分裂）
     old = old_versions.pop()
-    for p, data in staged:
-        p.write_bytes(data)
+    for idx, (p, data, _) in enumerate(staged):
+        try:
+            p.write_bytes(data)
+        except OSError as e:
+            print(f"FAIL: {p.relative_to(ROOT)} 写入失败：{e}")
+            for rp, _, rorig in staged[:idx]:  # 按原始字节尽力回滚
+                try:
+                    rp.write_bytes(rorig)
+                except OSError:
+                    print(f"  警告: 回滚 {rp.relative_to(ROOT)} 失败，请手工恢复")
+            return 1
         print(f"  {p.relative_to(ROOT)}: {old} -> {new}")
     print(f"OK: 已升级 {old} -> {new}（请运行 check_version_sync.py 验证）")
     return 0

@@ -47,7 +47,7 @@ class TokenStore:
         total = _to_int(total_tokens) or prompt + completion
         # 思考 tokens 为输出 tokens 的子集（OpenAI 约定），钳制上限防脏数据
         reasoning = min(_to_int(reasoning_tokens), completion)
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO token_usages (scene, model, prompt_tokens,"
                 " completion_tokens, total_tokens, reasoning_tokens,"
@@ -70,7 +70,7 @@ class TokenStore:
         # 按天聚合在 SQL 端按窗口过滤（命中 idx_token_created；总计仍覆盖全史）
         cutoff = ((datetime.now() - timedelta(days=max(1, days) - 1))
                   .date().isoformat() + "T00:00:00")
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             row = conn.execute(f"SELECT {agg} FROM token_usages").fetchone()
             totals = dict(row) if row else {
                 "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
@@ -115,5 +115,5 @@ class TokenStore:
 
     def clear_all(self) -> None:
         """清空全部用量统计（隐私中心「删除全部数据」联动）。"""
-        with self._conn as conn:
+        with self._db.transaction() as conn:
             conn.execute("DELETE FROM token_usages")

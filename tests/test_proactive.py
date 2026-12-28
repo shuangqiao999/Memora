@@ -207,6 +207,8 @@ async def test_run_qq_push_failure_does_not_break(svc):
 
     svc.get_llm = lambda: FakeLLM()  # type: ignore[method-assign]
     svc.qq_bot_push = _boom  # type: ignore[method-assign,assignment]
+    # v0.17.2：run() 执行期复查开关——测试须显式开启（断言不变）
+    svc.settings.set("proactive_enabled", True)
     ok = await proactive_service.run(svc)
     assert ok is True
     assert svc.settings.get("proactive_last_at")
@@ -227,6 +229,8 @@ async def test_run_desktop_session_no_push(svc):
 
 async def test_run_no_llm_returns_false(svc):
     _with_history(svc)
+    # v0.17.2：run() 执行期复查开关——开启后本测试才真正走「无 LLM」路径
+    svc.settings.set("proactive_enabled", True)
     svc.get_llm = lambda: None  # type: ignore[method-assign]
     assert await proactive_service.run(svc) is False
 
@@ -234,6 +238,8 @@ async def test_run_no_llm_returns_false(svc):
 async def test_run_llm_error_propagates_for_retry(svc):
     # 模型故障向上抛 → worker 有界重试 / 死信，不在服务层吞掉
     _with_history(svc)
+    # v0.17.2：run() 执行期复查开关——测试须显式开启（断言不变）
+    svc.settings.set("proactive_enabled", True)
     svc.get_llm = lambda: FailLLM()  # type: ignore[method-assign]
     with pytest.raises(LLMError):
         await proactive_service.run(svc)

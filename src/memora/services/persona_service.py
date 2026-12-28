@@ -468,6 +468,13 @@ class PersonaService:
             return []
 
         suggestions = result.get("suggestions", []) if isinstance(result, dict) else []
+        # v0.17.2（M1）：LLM 调用返回后重新读取最新档案。await 窗口内用户
+        # 可能经 PATCH /persona 编辑了人格、或采纳/拒绝了提议；save_profile
+        # 是全量 UPSERT，用调用前的过期快照写回会把这些改动静默回滚
+        # （persona 退回旧版本、已采纳的提议复活）。重读与落盘之间无 await，
+        # 单事件循环下安全。
+        profile = self.get_or_create(user_id)
+        persona = profile["persona"]
         existing_pending = profile.get("pending") or []
         existing_keys = {(s.get("field"), str(s.get("value")))
                          for s in existing_pending}
@@ -717,12 +724,22 @@ class PersonaService:
         pid_map: dict[str, str] = {}
         imported_pids: list[str] = []
         target_active: str | None = None
+        # v0.17.2（L2）：强制硬性上限（与 create_identity / import_card
+        # 对齐）——批量导入是唯一绕过 MAX_PERSONAS 的路径。超出名额的条目
+        # 跳过并记日志；其旧 ID 不进 pid_map，导入方 _remap 对未映射旧 ID
+        # 保持原值兜底，数据不丢失。
+        slots = max(0, self.MAX_PERSONAS - self._store.count_catalog())
+        skipped_overflow = 0
         for e in entries:
             if not isinstance(e, dict):
                 continue
             persona = e.get("persona")
             if not isinstance(persona, dict) or not persona:
                 continue
+            if slots <= 0:
+                skipped_overflow += 1
+                continue
+            slots -= 1
             old_pid = str(e.get("persona_id")
                           or persona.get("user_id")
                           or persona.get("persona_id") or "local")
