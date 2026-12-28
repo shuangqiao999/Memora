@@ -98,6 +98,24 @@ class IntimacyStore:
         row = self._conn.execute(sql, params).fetchone()
         return int(row["c"]) if row else 0
 
+    def stats_between(self, start: str, end: str) -> dict:
+        """[start, end]（YYYY-MM-DD，含两端）内的亲密度变化。
+
+        全局口径（所有人格），返回 {evaluations, first_score, last_score,
+        delta}：窗口内首末次评估分与变化量；窗口内无评估时分数与变化
+        为 None。供陪伴月报使用（v0.16.0）。
+        """
+        rows = self._conn.execute(
+            "SELECT score FROM intimacy_evals"
+            " WHERE substr(created_at, 1, 10) BETWEEN ? AND ?"
+            " ORDER BY id", (start, end)).fetchall()
+        scores = [int(r["score"]) for r in rows]
+        if not scores:
+            return {"evaluations": 0, "first_score": None,
+                    "last_score": None, "delta": None}
+        return {"evaluations": len(scores), "first_score": scores[0],
+                "last_score": scores[-1], "delta": scores[-1] - scores[0]}
+
     def purge_persona(self, persona_id: str) -> int:
         """硬删某人格的全部评估历史（v0.12.0 人格级联删除）。"""
         with self._conn as conn:

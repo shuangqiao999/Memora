@@ -242,6 +242,22 @@ class MemoryStore:
             "GROUP BY session_id").fetchall()
         return {r["session_id"]: int(r["c"]) for r in rows}
 
+    def count_created_between(self, start: str, end: str) -> dict[str, int]:
+        """[start, end]（YYYY-MM-DD，含两端）内新增的记忆数。
+
+        全局口径（所有人格），排除已软删除；返回 {total, confirmed}。
+        供陪伴月报使用（v0.16.0）。
+        """
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS total,"
+            " COALESCE(SUM(CASE WHEN status = 'confirmed'"
+            " THEN 1 ELSE 0 END), 0) AS confirmed"
+            " FROM memories WHERE status != 'deleted'"
+            " AND substr(created_at, 1, 10) BETWEEN ? AND ?",
+            (start, end)).fetchone()
+        return {"total": int(row["total"] or 0) if row else 0,
+                "confirmed": int(row["confirmed"] or 0) if row else 0}
+
     def find_similar(self, content: str, limit: int = 5,
                      persona_id: Any = _UNSET) -> list[dict]:
         """去重/冲突检测用：内容子串/被包含的已有记忆。

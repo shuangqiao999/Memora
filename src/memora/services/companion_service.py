@@ -13,6 +13,9 @@
 
 心情日历（v0.16.0）：用户本人打卡 + 本地活动标注（消息量/深夜量/
 重要日子），AI 不推断心情、不代记（见 mood_calendar）。
+
+陪伴月报（v0.16.0）：某月本地聚合小结——聊天/打卡/记忆/亲密度/
+重要日子/Token 消耗，一页看完（见 monthly_report）。
 """
 from __future__ import annotations
 
@@ -64,6 +67,21 @@ def weekly_report(svc) -> dict:
     return {"enabled": enabled, "stats": stats, "reminders": reminders}
 
 
+def _month_bounds(month: str) -> tuple[date, date]:
+    """解析 YYYY-MM（缺省为本月）→（首日, 末日）；非法格式抛 ValueError。"""
+    today = date.today()
+    if month:
+        try:
+            first = datetime.strptime(month.strip(), "%Y-%m")
+        except ValueError:
+            raise ValueError(f"月份格式不正确（应为 YYYY-MM）：{month}") \
+                from None
+    else:
+        first = today.replace(day=1)
+    y, mo = first.year, first.month
+    return date(y, mo, 1), date(y, mo, _calendar.monthrange(y, mo)[1])
+
+
 def mood_calendar(svc, month: str = "") -> dict:
     """心情日历（v0.16.0）：某月逐日视图 = 用户打卡 + 活动标注。
 
@@ -80,17 +98,7 @@ def mood_calendar(svc, month: str = "") -> dict:
     另附 summary：打卡天数 / 消息总数 / 最常见心情（键，无打卡为空）。
     """
     today = date.today()
-    if month:
-        try:
-            first = datetime.strptime(month.strip(), "%Y-%m")
-        except ValueError:
-            raise ValueError(f"月份格式不正确（应为 YYYY-MM）：{month}") \
-                from None
-    else:
-        first = today.replace(day=1)
-    y, mo = first.year, first.month
-    start = date(y, mo, 1)
-    end = date(y, mo, _calendar.monthrange(y, mo)[1])
+    start, end = _month_bounds(month)
     start_iso, end_iso = start.isoformat(), end.isoformat()
 
     entries = {e["day"]: e
@@ -122,7 +130,7 @@ def mood_calendar(svc, month: str = "") -> dict:
         counts[d["mood"]] = counts.get(d["mood"], 0) + 1
     top_mood = max(counts, key=lambda k: counts[k]) if counts else ""
     return {
-        "month": f"{y:04d}-{mo:02d}",
+        "month": f"{start.year:04d}-{start.month:02d}",
         "today": today.isoformat(),
         "days": days,
         "summary": {
@@ -130,4 +138,52 @@ def mood_calendar(svc, month: str = "") -> dict:
             "messages": sum(int(d["messages"]) for d in days),
             "top_mood": top_mood,
         },
+    }
+
+
+def monthly_report(svc, month: str = "") -> dict:
+    """陪伴月报（v0.16.0）：某月的本地聚合小结，一页看完这个月。
+
+    全部纯本地统计、零模型消耗、不含聊天内容：
+
+    - chats：用户消息数 / 深夜消息数 / 活跃天数 / 新建会话数；
+    - mood：打卡天数与五档分布（用户本人的打卡，AI 不推断）；
+    - memories：新增记忆数（总数与已确认数，排除软删除）；
+    - intimacy：窗口内首末次评估分与变化量（全局口径；无评估为
+      None）；
+    - important_days：当月发生的重要日子 [{day, labels}]；
+    - tokens：当月模型调用次数与总消耗（本地计量元数据）。
+    """
+    start, end = _month_bounds(month)
+    start_iso, end_iso = start.isoformat(), end.isoformat()
+
+    activity = svc.sessions.daily_activity(
+        start_iso, end_iso, late_night_until=LATE_NIGHT_UNTIL_HOUR)
+    chats = {
+        "messages": sum(int(a["messages"]) for a in activity.values()),
+        "late_night": sum(int(a["late_night"]) for a in activity.values()),
+        "active_days": len(activity),
+        "new_sessions": svc.sessions.count_created_between(start_iso,
+                                                           end_iso),
+    }
+
+    entries = svc.moods.list_between(start_iso, end_iso)
+    dist: dict[str, int] = {}
+    for e in entries:
+        key = str(e.get("mood") or "")
+        dist[key] = dist.get(key, 0) + 1
+
+    occ = svc.important_dates.occurring_between(start_iso, end_iso)
+    important_days = [{"day": d, "labels": list(labels)}
+                      for d, labels in sorted(occ.items())]
+
+    return {
+        "month": f"{start.year:04d}-{start.month:02d}",
+        "chats": chats,
+        "mood": {"checked": len(entries), "distribution": dist},
+        "memories": svc.memories.count_created_between(start_iso, end_iso),
+        "intimacy": svc.intimacies.stats_between(start_iso, end_iso),
+        "important_days": important_days,
+        "tokens": svc.tokens.totals_between(
+            f"{start.year:04d}-{start.month:02d}"),
     }

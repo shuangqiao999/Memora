@@ -212,6 +212,30 @@ export interface MoodCalendar {
   };
 }
 
+// 陪伴月报（v0.16.0）：某月本地聚合小结（纯本地统计，零模型消耗）
+export interface MonthlyReport {
+  month: string;            // YYYY-MM
+  chats: {
+    messages: number;       // 用户消息总数
+    late_night: number;     // 深夜（0–6 点）消息数
+    active_days: number;    // 有聊天的天数
+    new_sessions: number;   // 新建会话数
+  };
+  mood: {
+    checked: number;              // 打卡天数
+    distribution: Record<string, number>;  // 五档键 → 次数
+  };
+  memories: { total: number; confirmed: number };  // 新增记忆（排除软删除）
+  intimacy: {
+    evaluations: number;
+    first_score: number | null;
+    last_score: number | null;
+    delta: number | null;
+  };
+  important_days: Array<{ day: string; labels: string[] }>;
+  tokens: { calls: number; total_tokens: number };  // 本地计量元数据
+}
+
 export interface AuditEvent {
   id: number;
   event_type: string;

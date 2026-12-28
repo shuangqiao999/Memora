@@ -3,10 +3,10 @@ import type {
   ActiveIdentity, AuditEvent, BalanceReport, ChatDoneEvent, ChatMemoryRef,
   ChatMetaEvent, DeadJob, EmbeddingConfig, ImportReport, ImportantDate,
   IntimacyState, LLMConfig, MemoryItem, MemoryGraph, MemoryStats,
-  MessageSearchResult, MoodCalendar, MoodKey, PersonaIdentity,
-  PersonaProfile, PersonaSuggestion, PersonaVersion, PrivacySettings,
-  TTSVoice, TokenUsage, UserProfileRow, UserProfileView, ProviderDef,
-  QQConfig, SafetyResources, SessionItem, MessageItem, Stats,
+  MessageSearchResult, MoodCalendar, MoodKey, MonthlyReport,
+  PersonaIdentity, PersonaProfile, PersonaSuggestion, PersonaVersion,
+  PrivacySettings, TTSVoice, TokenUsage, UserProfileRow, UserProfileView,
+  ProviderDef, QQConfig, SafetyResources, SessionItem, MessageItem, Stats,
 } from "./types";
 
 const API_BASE = import.meta.env.DEV
@@ -363,6 +363,8 @@ export const api = {
   // 心情日历（v0.16.0）：用户本人打卡 + 本地活动标注
   getMoodCalendar: (month?: string) =>
     req<MoodCalendar>(`/mood/calendar${month ? `?month=${encodeURIComponent(month)}` : ""}`),
+  getMonthlyReport: (month?: string) =>
+    req<MonthlyReport>(`/companion/monthly${month ? `?month=${encodeURIComponent(month)}` : ""}`),
   setMood: (day: string, mood: MoodKey, note: string) =>
     req<{ entry: { day: string; mood: string; note: string } }>(
       `/mood/${encodeURIComponent(day)}`,

@@ -306,6 +306,17 @@ async def mood_calendar(request: Request, month: str = Query(default="")):
         raise HTTPException(400, str(e)) from e
 
 
+@router.get("/companion/monthly")
+async def companion_monthly(request: Request,
+                            month: str = Query(default="")):
+    """陪伴月报（v0.16.0）：某月本地聚合小结（纯本地统计，零模型消耗）。"""
+    svc = _svc(request)
+    try:
+        return companion_service.monthly_report(svc, month)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 @router.put("/mood/{day}")
 async def set_mood(day: str, req: MoodSetRequest, request: Request):
     """打卡/更新某天心情（同日重复提交覆盖）；未来日期拒绝。"""

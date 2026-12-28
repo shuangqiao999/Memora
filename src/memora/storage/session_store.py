@@ -319,6 +319,17 @@ class SessionStore:
                                 "late_night": int(r["late_night"] or 0)}
                 for r in rows}
 
+    def count_created_between(self, start: str, end: str) -> int:
+        """[start, end]（YYYY-MM-DD，含两端）内新建的会话数。
+
+        全局口径（所有会话与人格）；供陪伴月报使用（v0.16.0）。
+        """
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS c FROM sessions"
+            " WHERE substr(created_at, 1, 10) BETWEEN ? AND ?",
+            (start, end)).fetchone()
+        return int(row["c"]) if row else 0
+
     def cleanup_older_than(self, days: int) -> int:
         """留存清理（设计书 §6.1：原始消息分级留存）。返回删除条数。"""
         if days <= 0:

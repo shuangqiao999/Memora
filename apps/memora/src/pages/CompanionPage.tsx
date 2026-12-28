@@ -4,7 +4,9 @@
 // 不评判——这里是你自己的记录本。
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
-import type { MoodCalendar, MoodDay, MoodKey } from "../types";
+import type {
+  MoodCalendar, MoodDay, MoodKey, MonthlyReport,
+} from "../types";
 import { SectionTitle } from "../components";
 
 const MOOD_ORDER: MoodKey[] = ["great", "good", "ok", "low", "hard"];
@@ -28,6 +30,18 @@ function monthLabel(month: string): string {
   return `${y}年${Number(m)}月`;
 }
 
+function StatTile({ label, value, sub }: {
+  label: string; value: string; sub?: string;
+}) {
+  return (
+    <div className="bg-slate-900/80 border border-slate-800 rounded-lg p-3">
+      <div className="text-[11px] text-slate-500">{label}</div>
+      <div className="text-lg font-bold text-slate-200 mt-0.5">{value}</div>
+      {sub && <div className="text-[11px] text-slate-500 mt-0.5">{sub}</div>}
+    </div>
+  );
+}
+
 // 周一起始的首日空位数（JS getDay：0=周日）
 function leadBlanks(month: string): number {
   const [y, m] = month.split("-").map(Number);
@@ -39,6 +53,7 @@ export default function CompanionPage({ showToast }: {
 }) {
   const [month, setMonth] = useState(curMonthKey);
   const [cal, setCal] = useState<MoodCalendar | null>(null);
+  const [monthly, setMonthly] = useState<MonthlyReport | null>(null);
   const [selected, setSelected] = useState("");
   const [moodDraft, setMoodDraft] = useState<MoodKey | "">("");
   const [noteDraft, setNoteDraft] = useState("");
@@ -55,8 +70,12 @@ export default function CompanionPage({ showToast }: {
 
   const load = useCallback(async (m: string) => {
     try {
-      const r = await api.getMoodCalendar(m);
+      const [r, rep] = await Promise.all([
+        api.getMoodCalendar(m),
+        api.getMonthlyReport(m),
+      ]);
       setCal(r);
+      setMonthly(rep);
       // 自动选中今天（仅当查看的月份包含今天）
       const today = r.days.find((d) => d.day === r.today);
       if (today) selectDay(today);
@@ -259,6 +278,67 @@ export default function CompanionPage({ showToast }: {
                   {selectedDay.late_night > 0
                     && `（深夜 ${selectedDay.late_night} 条）`}
                 </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ── 陪伴月报（v0.16.0）：本地聚合小结，与日历共用月份 ── */}
+        {monthly && (
+          <div className="card">
+            <SectionTitle
+              title={`${monthLabel(monthly.month)} 陪伴小结`}
+              desc="纯本地聚合统计，零模型消耗，不含聊天内容。"
+            />
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              <StatTile
+                label="聊天消息"
+                value={String(monthly.chats.messages)}
+                sub={monthly.chats.late_night > 0
+                  ? `其中深夜 ${monthly.chats.late_night}` : undefined}
+              />
+              <StatTile label="活跃天数"
+                value={`${monthly.chats.active_days} 天`} />
+              <StatTile label="新建会话"
+                value={String(monthly.chats.new_sessions)} />
+              <StatTile label="新增记忆"
+                value={String(monthly.memories.total)}
+                sub={`已确认 ${monthly.memories.confirmed}`} />
+            </div>
+            <div className="mt-3 space-y-1.5 text-sm text-slate-300">
+              <div>
+                📝 心情打卡 {monthly.mood.checked} 天
+                {monthly.mood.checked > 0 && (
+                  <span className="ml-2 text-slate-400">
+                    {MOOD_ORDER
+                      .filter((k) => (monthly.mood.distribution[k] || 0) > 0)
+                      .map((k) =>
+                        `${MOOD_META[k].emoji}×${monthly.mood.distribution[k]}`)
+                      .join(" ")}
+                  </span>
+                )}
+              </div>
+              <div>
+                💗 亲密度{" "}
+                {monthly.intimacy.evaluations > 0
+                  && monthly.intimacy.first_score !== null
+                  ? `${monthly.intimacy.first_score} → ${monthly.intimacy.last_score}（${(monthly.intimacy.delta ?? 0) >= 0 ? "+" : ""}${monthly.intimacy.delta ?? 0}）`
+                  : "本月无评估"}
+              </div>
+              {monthly.important_days.length > 0 && (
+                <div>
+                  🎂 重要日子{" "}
+                  {monthly.important_days.map((d) =>
+                    `${Number(d.day.slice(5, 7))}月${Number(d.day.slice(8, 10))}日 ${d.labels.join("、")}`,
+                  ).join(" · ")}
+                </div>
+              )}
+              {monthly.tokens.calls > 0 && (
+                <div className="text-[12px] text-slate-500">
+                  ⚡ 模型消耗 {monthly.tokens.calls} 次 ·{" "}
+                  {monthly.tokens.total_tokens.toLocaleString("zh-CN")}{" "}
+                  tokens（本地计量）
+                </div>
               )}
             </div>
           </div>

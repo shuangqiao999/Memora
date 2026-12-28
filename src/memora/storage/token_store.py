@@ -99,6 +99,20 @@ class TokenStore:
             "SELECT COUNT(*) AS c FROM token_usages").fetchone()
         return int(row["c"]) if row else 0
 
+    def totals_between(self, month: str) -> dict[str, int]:
+        """某月（YYYY-MM）的调用次数与总消耗（v0.16.0 陪伴月报）。
+
+        命中 idx_token_created 前缀（created_at 为 ISO 字符串，前缀
+        匹配可走索引）；无记录时全零。
+        """
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS calls,"
+            " COALESCE(SUM(total_tokens), 0) AS total_tokens"
+            " FROM token_usages WHERE substr(created_at, 1, 7) = ?",
+            (month,)).fetchone()
+        return {"calls": int(row["calls"] or 0) if row else 0,
+                "total_tokens": int(row["total_tokens"] or 0) if row else 0}
+
     def clear_all(self) -> None:
         """清空全部用量统计（隐私中心「删除全部数据」联动）。"""
         with self._conn as conn:
