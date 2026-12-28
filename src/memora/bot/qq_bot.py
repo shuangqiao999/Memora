@@ -371,13 +371,76 @@ class QQBotRunner:
 
     # ── 主动推送（v0.11.0：主动关心等无来消息场景）──
 
+    def _audit_push(self, session_id: str, kind: str, openid: str,
+                    ok: bool, reason: str = "", error_type: str = "",
+                    via: str = "") -> None:
+        """QQ 主动推送结果写入审计日志（v0.12.1 诊断增强）。
+
+        尽力而为：审计写入失败只记 debug，绝不影响推送返回值与主流程。
+        openid 仅记前 8 位（平台标识符，便于核对目标映射）；via 记录
+        实际发送通道（wakeup=官方召回通道 / normal=普通推送）；失败时
+        另记平台错误描述（reason）与异常类型（error_type）。
+        """
+        detail: dict = {"kind": kind or "?",
+                        "openid": (openid[:8] + "…") if openid else ""}
+        if via:
+            detail["via"] = via
+        if not ok:
+            detail["reason"] = reason
+            if error_type:
+                detail["error_type"] = error_type
+        try:
+            self._svc.audit.add(
+                "qq.push.sent" if ok else "qq.push.failed",
+                object_type="qq_session", object_id=session_id,
+                detail=detail, actor="system")
+        except Exception:
+            logger.debug("QQ 推送审计写入失败（不影响推送）")
+
+    def _send_chunk(self, client, loop, kind: str, openid: str,
+                    chunk: str, wakeup: bool) -> None:
+        """按指定通道发送一个文本分片（失败抛异常，由调用方统一处理）。
+
+        通道差异（botpy 1.2.1 实测）：
+        - group：普通群消息（群主动推送 2026-06 起平台全量开放，需群主
+          开启「机器人主动在群聊内发言」）。
+        - user + wakeup：官方「互动召回消息」（2026-01 新增 is_wakeup
+          字段；每周期一条：当天 / 1-3 天 / 3-7 天 / 7-30 天）。当前
+          botpy 未封装该字段，经裸 Route + BotHttp 透传——token 鉴权由
+          SDK 自动携带；is_wakeup 与 msg_id/event_id 互斥，本实现不带
+          这两项。
+        - user + normal：botpy 封装的 C2C 消息。注意发送方法挂在
+          Client.api（BotAPI）上而非 Client 本身——v0.12.0 及之前直接
+          调 Client.post_c2c_message 恒抛 AttributeError，主动推送实际
+          从未成功（v0.12.1 修复）。
+        """
+        if kind == "group":
+            coro = client.api.post_group_message(
+                group_openid=openid, content=chunk)
+        elif wakeup:
+            from botpy.http import Route
+
+            # 载荷字段镜像官方 post_c2c_message（locals()），另加 is_wakeup
+            payload = {"openid": openid, "msg_type": 0, "content": chunk,
+                       "embed": None, "ark": None, "message_reference": None,
+                       "media": None, "msg_id": None, "msg_seq": 1,
+                       "event_id": None, "markdown": None, "keyboard": None,
+                       "is_wakeup": True}
+            coro = client.http.request(
+                Route("POST", "/v2/users/{openid}/messages", openid=openid),
+                json=payload)
+        else:
+            coro = client.api.post_c2c_message(openid=openid, content=chunk)
+        asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=15)
+
     def push_message(self, session_id: str, text: str) -> bool:
         """向 QQ 会话主动推送文本（同步 API；调用方应放线程池）。
 
-        从本机存的目标映射查 openid，经 botpy 主动消息接口发送。受 QQ
-        开放平台主动消息能力与频控约束；机器人不在线 / 无目标 / 平台
-        拒绝一律返回 False 并记日志，绝不抛异常（消息已落库，桌面提醒
-        不受影响，不做重试）。
+        从本机存的目标映射查 openid，经 botpy 接口发送。C2C 私聊优先走
+        官方召回通道（is_wakeup），失败且未发出时降级普通推送；群聊走
+        普通推送。受 QQ 开放平台主动消息能力与频控约束；机器人不在线 /
+        无目标 / 平台拒绝一律返回 False 并记日志 + 落审计，绝不抛异常
+        （消息已落库，桌面提醒不受影响，不做重试）。
         """
         text = (text or "").strip()
         if not text:
@@ -386,31 +449,49 @@ class QQBotRunner:
         loop = getattr(client, "loop", None) if client is not None else None
         if client is None or loop is None or client.is_closed():
             logger.info("QQ 主动推送跳过：机器人不在线")
+            self._audit_push(session_id, "", "", False, reason="机器人不在线")
             return False
         tgt = load_push_targets(self._svc.data_dir).get(session_id)
         if not isinstance(tgt, dict) or not tgt.get("openid"):
             logger.info("QQ 主动推送跳过：会话 %s… 无推送目标",
                         session_id[:8])
+            self._audit_push(session_id, "", "", False, reason="无推送目标")
             return False
         kind, openid = str(tgt.get("kind", "")), str(tgt["openid"])
         if kind not in ("group", "user"):
+            self._audit_push(session_id, kind, openid, False,
+                             reason="推送目标类型无效")
             return False
-        try:
-            for chunk in split_chunks(text):
-                if kind == "group":
-                    coro = client.post_group_message(
-                        group_openid=openid, content=chunk)
-                else:
-                    coro = client.post_c2c_message(openid=openid,
-                                                   content=chunk)
-                asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=15)
-            logger.info("QQ 主动推送成功（%s %s…，%d 字）",
-                        "群" if kind == "group" else "用户", openid[:8],
-                        len(text))
-            return True
-        except Exception as e:
-            logger.info("QQ 主动推送失败（平台能力/频控/网络）：%s", str(e)[:150])
-            return False
+        # 通道次序：C2C 先召回后普通；群聊仅普通（is_wakeup 为 C2C 专属）
+        channels = ([("wakeup", True), ("normal", False)] if kind == "user"
+                    else [("normal", False)])
+        chunks = split_chunks(text)
+        last_err: Exception | None = None
+        last_via = channels[0][0]
+        for via, wakeup in channels:
+            last_via = via
+            sent = 0
+            try:
+                for chunk in chunks:
+                    self._send_chunk(client, loop, kind, openid, chunk, wakeup)
+                    sent += 1
+                logger.info("QQ 主动推送成功（%s %s…，%d 字，通道 %s）",
+                            "群" if kind == "group" else "用户", openid[:8],
+                            len(text), via)
+                self._audit_push(session_id, kind, openid, True, via=via)
+                return True
+            except Exception as e:
+                last_err = e
+                if sent > 0:
+                    # 已有分片发出：不再切换通道重发（避免重复），直接失败
+                    break
+                logger.info("QQ 主动推送通道 %s 失败：%s", via, str(e)[:150])
+        self._audit_push(
+            session_id, kind, openid, False,
+            reason=str(last_err)[:200] if last_err else "未知错误",
+            error_type=type(last_err).__name__ if last_err else "",
+            via=last_via)
+        return False
 
     # ── 生命周期 ──
 

@@ -36,6 +36,8 @@ EVENT_LABELS = {
     "settings.updated": "隐私设置已更新",
     "session.created": "会话已创建",
     "session.deleted": "会话已删除",
+    "qq.push.sent": "QQ 主动推送成功",
+    "qq.push.failed": "QQ 主动推送失败",
 }
 
 

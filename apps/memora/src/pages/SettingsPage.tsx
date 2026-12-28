@@ -734,9 +734,13 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
                       );
                     }}
                   >
-                    {[2, 4, 6, 12, 24, 48].map((h) => (
-                      <option key={h} value={h}>每 {h} 小时</option>
-                    ))}
+                    {/* 选项动态并入当前值：默认间隔 8 小时此前不在列表里，
+                        下拉框无法显示真实值（v0.12.1 修复显示不一致） */}
+                    {Array.from(new Set([2, 4, 6, 8, 12, 24, 48, proactiveHours]))
+                      .sort((a, b) => a - b)
+                      .map((h) => (
+                        <option key={h} value={h}>每 {h} 小时</option>
+                      ))}
                   </select>
                   <span className="text-[11px] text-slate-600">
                     距上次聊天超过该时长且没有待办时，才会主动问候

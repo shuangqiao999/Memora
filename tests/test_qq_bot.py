@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 
 from fastapi.testclient import TestClient
@@ -1031,21 +1032,50 @@ def test_push_targets_corrupt_file(tmp_path):
     assert qq_bot.load_push_targets(tmp_path) == {}
 
 
-class _PushFakeClient:
-    """push_message 用的机器人替身：记录发出的消息分片。"""
+class _PushFakeAPI:
+    """client.api 替身（botpy 的发送方法挂在 BotAPI 上，而非 Client）。"""
 
-    def __init__(self):
+    def __init__(self, owner: _PushFakeClient):
+        self._owner = owner
+
+    async def post_group_message(self, group_openid=None, content=None, **kw):
+        self._owner.sent.append(("group", content))
+
+    async def post_c2c_message(self, openid=None, content=None, **kw):
+        self._owner.sent.append(("user", content))
+
+
+class _PushFakeHTTP:
+    """client.http 替身：裸 Route 透传（is_wakeup 召回通道）。"""
+
+    def __init__(self, owner: _PushFakeClient):
+        self._owner = owner
+
+    async def request(self, route, json=None, **kw):
+        owner = self._owner
+        if owner.wakeup_fails:
+            raise RuntimeError("召回通道不可用（平台政策）")
+        owner.wakeup_payloads.append((route.url, json))
+        owner.sent.append(("user", (json or {}).get("content")))
+
+
+class _PushFakeClient:
+    """push_message 用的机器人替身：记录发出的消息分片。
+
+    结构与 botpy.Client 一致：发送方法挂 .api（BotAPI）、裸透传走
+    .http.request；wakeup_fails=True 模拟召回通道被平台拒绝。
+    """
+
+    def __init__(self, wakeup_fails: bool = False):
         self.loop = object()
         self.sent: list[tuple[str, str]] = []
+        self.wakeup_fails = wakeup_fails
+        self.wakeup_payloads: list[tuple[str, dict]] = []
+        self.api = _PushFakeAPI(self)
+        self.http = _PushFakeHTTP(self)
 
     def is_closed(self):
         return False
-
-    async def post_group_message(self, group_openid=None, content=None, **kw):
-        self.sent.append(("group", content))
-
-    async def post_c2c_message(self, openid=None, content=None, **kw):
-        self.sent.append(("user", content))
 
 
 def _patch_rtc(monkeypatch, client):
@@ -1131,12 +1161,12 @@ def test_push_message_platform_reject_returns_false(tmp_path, monkeypatch):
     s = _svc(tmp_path, "push5")
     try:
         r = qq_bot.QQBotRunner(s)
-        client = _PushFakeClient()
+        client = _PushFakeClient(wakeup_fails=True)
 
         async def _reject(**kw):
             raise RuntimeError("40005 无权限")
 
-        client.post_c2c_message = _reject  # type: ignore[method-assign]
+        client.api.post_c2c_message = _reject  # type: ignore[method-assign]
         r._client = client
         _patch_rtc(monkeypatch, client)
         assert r.push_message(sid, "在吗") is False
@@ -1149,5 +1179,192 @@ def test_push_message_empty_text_returns_false(tmp_path):
     try:
         r = qq_bot.QQBotRunner(s)
         assert r.push_message("qqc_x", "   ") is False
+    finally:
+        s.close()
+
+
+# ── v0.12.1：推送结果落审计（成功/失败 + 平台错误码）──
+
+def _push_events(svc: Services, event_type: str) -> list[dict]:
+    return svc.audit.list_events(limit=50, event_type=event_type)
+
+
+def test_push_success_writes_audit(tmp_path, monkeypatch):
+    """推送成功 → 审计 qq.push.sent，detail 含目标类型与脱敏 openid。"""
+    sid = qq_bot.session_id_for_user("USR8")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "OPENID88888888")
+    s = _svc(tmp_path, "audit1")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient()
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(sid, "在忙吗？") is True
+        evs = _push_events(s, "qq.push.sent")
+        assert len(evs) == 1
+        ev = evs[0]
+        assert ev["object_id"] == sid
+        assert ev["detail"]["kind"] == "user"
+        # openid 脱敏：只留前 8 位
+        assert ev["detail"]["openid"].startswith("OPENID88")
+        assert "OPENID88888888" not in json.dumps(ev, ensure_ascii=False)
+        assert ev["label"] == "QQ 主动推送成功"
+        assert ev["detail"].get("via") == "wakeup"
+    finally:
+        s.close()
+
+
+def test_push_platform_reject_writes_audit(tmp_path, monkeypatch):
+    """平台拒绝 → 审计 qq.push.failed，含错误描述与异常类型。"""
+    sid = qq_bot.session_id_for_user("USR7")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "OPENID77777777")
+    s = _svc(tmp_path, "audit2")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient(wakeup_fails=True)
+
+        async def _reject(**kw):
+            raise RuntimeError("40054013 用户未开启主动消息接收")
+
+        client.api.post_c2c_message = _reject  # type: ignore[method-assign]
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(sid, "在吗") is False
+        failed = _push_events(s, "qq.push.failed")
+        assert len(failed) == 1
+        detail = failed[0]["detail"]
+        assert "40054013" in detail["reason"]
+        assert detail["error_type"] == "RuntimeError"
+        assert detail["via"] == "normal"
+        assert _push_events(s, "qq.push.sent") == []
+    finally:
+        s.close()
+
+
+def test_push_offline_writes_audit(tmp_path):
+    """机器人不在线 → 审计 qq.push.failed，reason 说明原因。"""
+    s = _svc(tmp_path, "audit3")
+    try:
+        r = qq_bot.QQBotRunner(s)  # _client 为 None
+        assert r.push_message("qqc_any", "你好") is False
+        failed = _push_events(s, "qq.push.failed")
+        assert len(failed) == 1
+        assert failed[0]["detail"]["reason"] == "机器人不在线"
+    finally:
+        s.close()
+
+
+def test_push_no_target_writes_audit(tmp_path):
+    """无推送目标 → 审计 qq.push.failed，不抛异常。"""
+    s = _svc(tmp_path, "audit4")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        r._client = _PushFakeClient()
+        assert r.push_message("qqc_unknown", "你好") is False
+        failed = _push_events(s, "qq.push.failed")
+        assert len(failed) == 1
+        assert failed[0]["detail"]["reason"] == "无推送目标"
+    finally:
+        s.close()
+
+
+def test_push_empty_text_no_audit(tmp_path):
+    """空文本直接返回，不产生审计事件。"""
+    s = _svc(tmp_path, "audit5")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        assert r.push_message("qqc_x", "  ") is False
+        assert _push_events(s, "qq.push.sent") == []
+        assert _push_events(s, "qq.push.failed") == []
+    finally:
+        s.close()
+
+
+def test_push_c2c_wakeup_channel_payload(tmp_path, monkeypatch):
+    """C2C 推送默认走官方召回通道：载荷含 is_wakeup 且镜像官方接口字段。"""
+    sid = qq_bot.session_id_for_user("USR6")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "OPENID66666666")
+    s = _svc(tmp_path, "wakeup1")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient()
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(sid, "好久不见") is True
+        assert client.sent == [("user", "好久不见")]
+        assert len(client.wakeup_payloads) == 1
+        url, payload = client.wakeup_payloads[0]
+        assert url.endswith("/v2/users/OPENID66666666/messages")
+        assert payload["is_wakeup"] is True
+        assert payload["content"] == "好久不见"
+        assert payload["msg_type"] == 0
+        # is_wakeup 与 msg_id/event_id 互斥：绝不能带这两项的值
+        assert payload["msg_id"] is None
+        assert payload["event_id"] is None
+    finally:
+        s.close()
+
+
+def test_push_c2c_wakeup_failure_falls_back_to_normal(tmp_path, monkeypatch):
+    """召回通道被拒 → 降级普通推送（v0.12.1 通道策略）。"""
+    sid = qq_bot.session_id_for_user("USR5")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "OPENID55555555")
+    s = _svc(tmp_path, "wakeup2")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient(wakeup_fails=True)
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(sid, "在吗") is True
+        # 仅普通通道发出：召回通道实际未发出任何内容
+        assert client.sent == [("user", "在吗")]
+        assert client.wakeup_payloads == []
+        evs = _push_events(s, "qq.push.sent")
+        assert len(evs) == 1
+        assert evs[0]["detail"]["via"] == "normal"
+    finally:
+        s.close()
+
+
+def test_push_c2c_both_channels_fail(tmp_path, monkeypatch):
+    """召回与普通通道均被拒 → False，审计记最后通道错误。"""
+    sid = qq_bot.session_id_for_user("USR4")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "OPENID44444444")
+    s = _svc(tmp_path, "wakeup3")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient(wakeup_fails=True)
+
+        async def _reject(**kw):
+            raise RuntimeError("40054013 用户拒收")
+
+        client.api.post_c2c_message = _reject  # type: ignore[method-assign]
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(sid, "在吗") is False
+        assert client.sent == []
+        failed = _push_events(s, "qq.push.failed")
+        assert len(failed) == 1
+        assert "40054013" in failed[0]["detail"]["reason"]
+        assert failed[0]["detail"]["via"] == "normal"
+    finally:
+        s.close()
+
+
+def test_push_group_never_uses_wakeup(tmp_path, monkeypatch):
+    """群聊推送不走召回通道（is_wakeup 为 C2C 专属能力）。"""
+    gsid = qq_bot.session_id_for_group("GRP6")
+    qq_bot.remember_push_target(tmp_path, gsid, "group", "GRP6")
+    s = _svc(tmp_path, "wakeup4")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient()
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(gsid, "大家晚上好") is True
+        assert client.sent == [("group", "大家晚上好")]
+        assert client.wakeup_payloads == []
+        evs = _push_events(s, "qq.push.sent")
+        assert evs[0]["detail"]["via"] == "normal"
     finally:
         s.close()
