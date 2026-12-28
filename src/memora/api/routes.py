@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -19,7 +20,7 @@ from ..bot import qq_bot
 from ..core import crypto, providers
 from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient, LLMError, fetch_model_list
-from ..services import companion_service
+from ..services import backup_service, companion_service
 from ..storage.important_date_store import parse_date
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,9 @@ _SETTINGS_KEYS = {
     "tts_voice": str,                 # 语音朗读音色（空 = 系统默认）
     "vision_enabled": bool,           # 图片理解开关（v0.10.0：桌面/QQ 共用）
     "asr_enabled": bool,              # 本地语音识别开关（v0.11.0：桌面/QQ 共用）
+    "auto_backup_enabled": bool,      # 定时自动备份开关（v0.16.0）
+    "auto_backup_interval_hours": int,  # 定时备份间隔（小时）
+    "auto_backup_keep": int,          # 本机备份保留份数
 }
 
 
@@ -986,6 +990,61 @@ async def import_data(request: Request):
         data = await request.json()
     except Exception:
         raise HTTPException(400, "文件不是有效的 JSON（请选择 Memora 导出的备份文件）") from None
+    try:
+        report = svc.import_all(data, settings_keys=_SETTINGS_KEYS)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "report": report}
+
+
+@router.post("/data/backup")
+async def create_backup(request: Request):
+    """立即生成一份本机备份（v0.16.0；定时自动备份的手动触发）。
+
+    备份写入 data_dir/backups/（明文 JSON，与手动导出一致），
+    按保留份数策略自动清理旧份。
+    """
+    svc = _svc(request)
+    try:
+        info = backup_service.run_backup(svc)
+    except OSError as e:
+        raise HTTPException(500, f"备份失败：{e}") from e
+    return {"ok": True, **info}
+
+
+@router.get("/data/backups")
+async def list_backups(request: Request):
+    """本机备份清单（新→旧）：文件名/大小/生成时间。"""
+    svc = _svc(request)
+    return {"backups": backup_service.list_backups(svc)}
+
+
+@router.delete("/data/backups/{name}")
+async def delete_backup(name: str, request: Request):
+    """删除单个本机备份（v0.16.0）。"""
+    svc = _svc(request)
+    if not backup_service.is_backup_name(name):
+        raise HTTPException(400, "备份文件名不合法")
+    if not backup_service.delete_backup(svc, name):
+        raise HTTPException(404, "备份不存在")
+    svc.audit.add("data.backup.deleted", object_type="user",
+                  object_id="local", detail={"file": name})
+    return {"ok": True}
+
+
+@router.post("/data/backups/{name}/restore")
+async def restore_backup(name: str, request: Request):
+    """从本机备份恢复（v0.16.0；合并语义与 /data/import 相同）。"""
+    svc = _svc(request)
+    if not backup_service.is_backup_name(name):
+        raise HTTPException(400, "备份文件名不合法")
+    path = Path(svc.data_dir) / backup_service.BACKUP_DIR_NAME / name
+    if not path.is_file():
+        raise HTTPException(404, "备份不存在")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise HTTPException(400, "备份文件损坏，无法读取") from None
     try:
         report = svc.import_all(data, settings_keys=_SETTINGS_KEYS)
     except ValueError as e:

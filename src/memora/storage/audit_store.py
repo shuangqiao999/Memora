@@ -42,6 +42,8 @@ EVENT_LABELS = {
     "safety.minor_detected": "检测到可能未成年",
     "safety.dependency_flagged": "检测到依赖风险信号",
     "data.exported": "数据已导出",
+    "data.backup": "已生成数据备份",
+    "data.backup.deleted": "数据备份已删除",
     "data.deleted": "数据已删除",
     "settings.updated": "隐私设置已更新",
     "session.created": "会话已创建",

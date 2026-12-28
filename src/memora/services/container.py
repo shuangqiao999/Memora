@@ -30,6 +30,7 @@ from ..storage.session_store import SessionStore
 from ..storage.settings_store import SettingsStore
 from ..storage.token_store import TokenStore
 from ..storage.vector_store import VectorStore
+from . import backup_service
 from .graph_service import GraphService
 from .intimacy_service import IntimacyService
 from .memory_service import MemoryService
@@ -366,7 +367,8 @@ class Services:
 
     def wipe_user_data(self) -> dict:
         """删除全部聊天数据、记忆、人格文件、用户画像、亲密度历史、
-        重要日子、心情打卡与 Token 用量统计（保留审计与隐私设置）。"""
+        重要日子、心情打卡、自动备份文件与 Token 用量统计
+        （保留审计与隐私设置）。"""
         # v0.12.0：统计须显式全局视图（persona_id=None）——默认按激活
         # 人格过滤会让报告只算一个人格的数据，低估删除范围
         counts = {
@@ -387,6 +389,8 @@ class Services:
         self.tokens.clear_all()  # Token 用量统计随用户数据一并清空（v0.14.0）
         self.important_dates.wipe_all()  # 重要日子（v0.16.0 接线补齐）
         self.moods.wipe_all()  # 心情打卡随用户数据一并清空（v0.16.0）
+        # 自动备份含同一份用户数据，须一并清除（隐私一致性，v0.16.0）
+        counts["backups"] = backup_service.clear_backups(self)
         self.vectors.clear()  # 向量索引随用户数据一并清空（隐私一致性）
         self.relations.clear()  # 图谱关系边随记忆一并清空
         self.audit.add("data.deleted", object_type="user", object_id="local",

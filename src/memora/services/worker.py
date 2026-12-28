@@ -10,6 +10,9 @@
 - intimacy_eval：亲密度自动评估（LLM 按最近聊天内容打分 -100~+100）
 - profile_generate：用户画像聚合生成（v0.7.0，生成 pending 候选待确认）
 - proactive：主动关心消息生成（v0.9.0，按用户设定间隔触发）
+
+另有定期巡检（不走任务队列）：定时自动备份（v0.16.0，到期直接生成
+本机备份文件）。
 """
 from __future__ import annotations
 
@@ -19,13 +22,14 @@ import logging
 import time
 
 from ..config import config
-from . import proactive_service
+from . import backup_service, proactive_service
 
 logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL = 2.0  # 秒
 _PURGE_INTERVAL_S = 24 * 3600  # 已完成任务清理周期：一天一次（v0.8.0）
 _PROACTIVE_CHECK_INTERVAL_S = 300  # 主动关心巡检周期：5 分钟（v0.9.0）
+_BACKUP_CHECK_INTERVAL_S = 600  # 定时备份巡检周期：10 分钟（v0.16.0）
 
 
 async def worker_loop(svc, stop_event: asyncio.Event) -> None:
@@ -35,6 +39,8 @@ async def worker_loop(svc, stop_event: asyncio.Event) -> None:
     last_purge = time.monotonic() - _PURGE_INTERVAL_S
     # 主动关心巡检（v0.9.0）：同样首轮即查（开启且到期则立即发第一条）
     last_proactive = time.monotonic() - _PROACTIVE_CHECK_INTERVAL_S
+    # 定时自动备份巡检（v0.16.0）：同样首轮即查（开启且到期则启动后立即备份）
+    last_backup = time.monotonic() - _BACKUP_CHECK_INTERVAL_S
     while not stop_event.is_set():
         if time.monotonic() - last_purge >= _PURGE_INTERVAL_S:
             try:
@@ -51,6 +57,13 @@ async def worker_loop(svc, stop_event: asyncio.Event) -> None:
             except Exception:
                 logger.exception("主动关心巡检失败（不影响任务调度）")
             last_proactive = time.monotonic()
+        if time.monotonic() - last_backup >= _BACKUP_CHECK_INTERVAL_S:
+            try:
+                if backup_service.maybe_backup(svc):
+                    logger.info("定时自动备份已完成")
+            except Exception:
+                logger.exception("定时备份巡检失败（不影响任务调度）")
+            last_backup = time.monotonic()
         job = None
         try:
             job = svc.jobs.claim_next()

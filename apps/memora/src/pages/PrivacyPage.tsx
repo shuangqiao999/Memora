@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import type { AuditEvent, DeadJob, ImportReport, PrivacySettings } from "../types";
+import type { AuditEvent, BackupItem, DeadJob, ImportReport, PrivacySettings } from "../types";
 import { Badge, SectionTitle, Toggle, formatTime } from "../components";
 
 interface Props {
@@ -31,6 +31,18 @@ export default function PrivacyPage({
   const fileRef = useRef<HTMLInputElement>(null);
   const [deleteText, setDeleteText] = useState("");
   const [deleting, setDeleting] = useState(false);
+  // v0.16.0：定时自动备份（本机 backups 目录）——清单与手动触发
+  const [backups, setBackups] = useState<BackupItem[]>([]);
+  const [backingUp, setBackingUp] = useState(false);
+
+  const loadBackups = useCallback(async () => {
+    try {
+      const data = await api.listBackups();
+      setBackups(data.backups);
+    } catch {
+      /* ignore：备份清单为辅助信息，失败静默 */
+    }
+  }, []);
 
   useEffect(() => {
     if (settings) setForm({ ...settings });
@@ -60,7 +72,8 @@ export default function PrivacyPage({
   useEffect(() => {
     loadAudit();
     loadDead();
-  }, [loadAudit, loadDead]);
+    loadBackups();
+  }, [loadAudit, loadDead, loadBackups]);
 
   const retryDead = async (id: string) => {
     try {
@@ -165,6 +178,53 @@ export default function PrivacyPage({
     }
   };
 
+  // v0.16.0：手动触发本机备份（与定时自动备份同一实现）
+  const doBackupNow = async () => {
+    setBackingUp(true);
+    try {
+      const res = await api.createBackup();
+      showToast("ok", `已生成本机备份（${formatSize(res.size)}）`);
+      loadBackups();
+      loadAudit();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    } finally {
+      setBackingUp(false);
+    }
+  };
+
+  // v0.16.0：从本机备份恢复（合并语义，与「从备份导入」一致）
+  const doRestoreBackup = async (b: BackupItem) => {
+    if (!window.confirm(
+      `即将从备份「${formatTime(b.created_at)}」恢复数据（合并不覆盖）：`
+      + "本机已存在的会话/消息/记忆会跳过，人格将作为新的分人格导入。确定继续吗？",
+    )) {
+      return;
+    }
+    try {
+      const res = await api.restoreBackup(b.name);
+      setImportReport(res.report);
+      showToast("ok", "备份恢复完成，详见上方报告");
+      loadAudit();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
+  const doDeleteBackup = async (b: BackupItem) => {
+    if (!window.confirm(`确定删除备份「${formatTime(b.created_at)}」？此操作不可恢复。`)) {
+      return;
+    }
+    try {
+      await api.deleteBackup(b.name);
+      showToast("ok", "备份已删除");
+      loadBackups();
+      loadAudit();
+    } catch (e) {
+      showToast("err", (e as Error).message);
+    }
+  };
+
   const doDelete = async () => {
     setDeleting(true);
     try {
@@ -174,6 +234,7 @@ export default function PrivacyPage({
       setDeleteText("");
       onSettingsChange();
       loadAudit();
+      loadBackups();
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {
@@ -435,26 +496,114 @@ export default function PrivacyPage({
           )}
         </div>
 
-        {/* 备份引导（v0.8.0，成熟度审查 P1：数据无自动备份 → 主动引导） */}
+        {/* 定时自动备份（v0.16.0；由 v0.8.0 手动引导升级） */}
         <div className="card space-y-3">
           <SectionTitle
             title="数据备份"
-            desc="Memora 不做静默云备份——所有数据只在你手里。建议定期导出，防硬盘故障或误删。"
+            desc="Memora 不做静默云备份——所有数据只在你手里。可开启定时自动备份（存本机 backups 目录），或手动导出 JSON 异地保存。"
           />
+          <SettingRow
+            label="定时自动备份"
+            desc="按选定间隔把全部数据导出为 JSON，存入本机 backups 目录（明文，与手动导出一致）；超出保留份数自动清理最旧。"
+          >
+            <Toggle
+              checked={!!form?.auto_backup_enabled}
+              onChange={(v) => patch(
+                { auto_backup_enabled: v },
+                v ? "已开启定时自动备份" : "已关闭定时自动备份",
+              )}
+            />
+          </SettingRow>
+          {form?.auto_backup_enabled && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="label">备份间隔</label>
+                <select
+                  className="input"
+                  value={form.auto_backup_interval_hours}
+                  onChange={(e) => patch(
+                    { auto_backup_interval_hours: Number(e.target.value) },
+                    "备份间隔已更新",
+                  )}
+                >
+                  <option value={6}>每 6 小时</option>
+                  <option value={12}>每 12 小时</option>
+                  <option value={24}>每天</option>
+                  <option value={72}>每 3 天</option>
+                  <option value={168}>每周</option>
+                </select>
+              </div>
+              <div>
+                <label className="label">保留份数</label>
+                <select
+                  className="input"
+                  value={form.auto_backup_keep}
+                  onChange={(e) => patch(
+                    { auto_backup_keep: Number(e.target.value) },
+                    "保留份数已更新",
+                  )}
+                >
+                  <option value={3}>保留最近 3 份</option>
+                  <option value={7}>保留最近 7 份</option>
+                  <option value={14}>保留最近 14 份</option>
+                  <option value={30}>保留最近 30 份</option>
+                </select>
+              </div>
+            </div>
+          )}
+          <div className="flex gap-2 flex-wrap">
+            <button className="btn-ghost" disabled={backingUp} onClick={doBackupNow}>
+              {backingUp ? "备份中…" : "💾 立即备份"}
+            </button>
+            <button className="btn-ghost" onClick={loadBackups}>
+              刷新清单
+            </button>
+          </div>
+          {backups.length > 0 ? (
+            <div className="space-y-1">
+              <div className="text-[11px] text-slate-500">
+                本机备份（{backups.length} 份，新→旧）：
+              </div>
+              {backups.map((b) => (
+                <div
+                  key={b.name}
+                  className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-slate-950/60 text-xs"
+                >
+                  <span className="text-slate-400 flex-1">
+                    {formatTime(b.created_at)} · {formatSize(b.size)}
+                  </span>
+                  <button
+                    className="text-amber-400 hover:text-amber-300 cursor-pointer shrink-0"
+                    onClick={() => doRestoreBackup(b)}
+                    title="合并恢复（不覆盖本机新数据）"
+                  >
+                    恢复
+                  </button>
+                  <button
+                    className="text-rose-400 hover:text-rose-300 cursor-pointer shrink-0"
+                    onClick={() => doDeleteBackup(b)}
+                  >
+                    删除
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="text-[11px] text-slate-600">
+              暂无本机备份；点「立即备份」或开启定时自动备份。
+            </div>
+          )}
           <ul className="text-xs text-slate-400 space-y-1.5 leading-relaxed list-disc pl-4">
             <li>
               数据目录：<code className="text-slate-300">%LOCALAPPDATA%\Memora</code>
-              （数据库 + 加密密钥 + 配置）；卸载默认保留，勾选「删除应用数据」才会清除。
+              （数据库 + 加密密钥 + 配置 + 备份）；卸载默认保留，勾选「删除应用数据」才会清除。
             </li>
             <li>
-              备份方式：点下方按钮导出 JSON（含全部会话、记忆、人格与画像），
-              存到网盘或移动硬盘即可；换机或误删后用「从备份导入」合并恢复（不覆盖本机新数据）。
+              异地副本：自动备份只存本机；想防硬盘故障，请用上方「导出全部数据」
+              存到网盘或移动硬盘，换机或误删后用「从备份导入」合并恢复。
             </li>
-            <li>建议频率：每 1~2 周一次，或每次大版本升级前。</li>
+            <li>「删除全部数据」会同时清除本机备份文件（隐私一致性）。</li>
           </ul>
-          <button className="btn-ghost" onClick={doExport}>
-            💾 立即备份（导出 JSON）
-          </button>
         </div>
 
         {/* 审计日志 */}
@@ -553,7 +702,8 @@ export default function PrivacyPage({
                 删除全部数据？
               </h2>
               <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-                这将永久删除本机保存的所有会话、消息、记忆、人格文件和用户画像，
+                这将永久删除本机保存的所有会话、消息、记忆、人格文件、用户画像
+                与本机备份文件，
                 且<span className="text-rose-400 font-medium">不可恢复</span>。
                 模型供应商侧的数据不受本操作影响。
               </p>
@@ -615,4 +765,11 @@ function summarizeDetail(detail: Record<string, unknown>): string {
     else if (Array.isArray(v) && v.length) parts.push(`${k}: ${v.length} 项`);
   }
   return parts.join(" · ");
+}
+
+// 备份文件大小 humanize（v0.16.0）
+function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }

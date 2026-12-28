@@ -168,6 +168,17 @@ export interface PrivacySettings {
   vision_enabled: boolean;
   // v0.11.0：本地语音识别（sherpa-onnx 全离线；麦克风听写与 QQ 语音兜底）
   asr_enabled: boolean;
+  // v0.16.0：定时自动备份（定期整体导出 JSON 到本机 backups 目录；默认关）
+  auto_backup_enabled: boolean;
+  auto_backup_interval_hours: number;
+  auto_backup_keep: number;
+}
+
+// 本机备份文件（v0.16.0 定时自动备份）
+export interface BackupItem {
+  name: string;        // 备份文件名（memora-backup-YYYYMMDD-HHMMSS.json）
+  size: number;        // 字节
+  created_at: string;  // 生成时间（ISO）
 }
 
 // 依赖平衡提醒（v0.15.0）：近 7 天统计 + 温和提醒（纯本地规则，零模型消耗）

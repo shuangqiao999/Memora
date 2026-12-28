@@ -1,9 +1,9 @@
 // ── Memora API 客户端（开发走 Vite 代理，生产直连本地后端）──
 import type {
-  ActiveIdentity, AuditEvent, BalanceReport, ChatDoneEvent, ChatMemoryRef,
-  ChatMetaEvent, DeadJob, EmbeddingConfig, ImportReport, ImportantDate,
-  IntimacyState, LLMConfig, MemoryItem, MemoryGraph, MemoryStats,
-  MessageSearchResult, MoodCalendar, MoodKey, MonthlyReport,
+  ActiveIdentity, AuditEvent, BalanceReport, BackupItem, ChatDoneEvent,
+  ChatMemoryRef, ChatMetaEvent, DeadJob, EmbeddingConfig, ImportReport,
+  ImportantDate, IntimacyState, LLMConfig, MemoryItem, MemoryGraph,
+  MemoryStats, MessageSearchResult, MoodCalendar, MoodKey, MonthlyReport,
   PersonaIdentity, PersonaProfile, PersonaSuggestion, PersonaVersion,
   PrivacySettings, TTSVoice, TokenUsage, UserProfileRow, UserProfileView,
   ProviderDef, QQConfig, SafetyResources, SessionItem, MessageItem, Stats,
@@ -325,6 +325,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify(data),
     }),
+  // v0.16.0：定时自动备份（本机 backups 目录；手动触发/清单/删除/恢复）
+  createBackup: () =>
+    req<{ ok: boolean; file: string; size: number; removed: number }>(
+      "/data/backup", { method: "POST" }),
+  listBackups: () =>
+    req<{ backups: BackupItem[] }>("/data/backups"),
+  deleteBackup: (name: string) =>
+    req<{ ok: boolean }>(`/data/backups/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+  restoreBackup: (name: string) =>
+    req<{ ok: boolean; report: ImportReport }>(
+      `/data/backups/${encodeURIComponent(name)}/restore`, {
+        method: "POST",
+      }),
   listAudit: (limit = 50) =>
     req<{ events: AuditEvent[]; total: number }>(`/audit?limit=${limit}`),
 

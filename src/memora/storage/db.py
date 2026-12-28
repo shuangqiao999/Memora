@@ -267,6 +267,9 @@ DEFAULT_SETTINGS: dict = {
     "tts_voice": "",               # 语音朗读音色（v0.9.0：空 = 系统默认中文音色）
     "vision_enabled": True,        # 图片理解（v0.10.0：图片转文字描述后进入对话；桌面/QQ 共用，默认开）
     "asr_enabled": True,           # 本地语音识别（v0.11.0：sherpa-onnx 全离线；桌面麦克风输入与 QQ 语音兜底共用，默认开）
+    "auto_backup_enabled": False,  # 定时自动备份（v0.16.0：定期整体导出 JSON 到本机 backups 目录，默认关）
+    "auto_backup_interval_hours": 24,  # 定时备份间隔（小时）
+    "auto_backup_keep": 7,         # 本机备份保留份数（超出自动清理最旧）
 }
 
 
