@@ -70,6 +70,10 @@ Set-Location apps\memora; npm.cmd run tauri -- build; Set-Location ..\..
 - `Memora_X.Y.Z_x64-setup.exe`（NSIS 安装程序）
 - 便携版 zip 需自行压缩 `Memora.exe` + `memora_web/` + 后端
 
+> **v0.17.2 起产物归集惯例**：打包完成后将安装包**剪切（移动）**到仓库根
+> `installer-output\`，与便携版 zip 同目录（节省硬盘空间，避免 bundle 与
+> installer-output 双份留存）。便携 zip 亦直接生成于 `installer-output\`。
+
 ### 5. 发布
 
 ```powershell
