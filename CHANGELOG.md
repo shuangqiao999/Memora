@@ -5,7 +5,7 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.17.4] - 2026-12-29
 
 ### 新增
 - **聊天时间感知**：系统提示词每轮注入用户本机当前日期、星期与时刻
