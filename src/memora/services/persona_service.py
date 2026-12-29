@@ -29,6 +29,7 @@ from .intimacy_service import level_for
 logger = logging.getLogger(__name__)
 
 _TONE_MAP = {"warm": "温暖", "calm": "沉稳", "playful": "活泼", "concise": "简洁"}
+_WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _EMPATHY_MAP = {"validating": "先验证情绪再回应", "practical": "偏重实际建议",
                 "balanced": "情绪与实际建议平衡"}
 _LENGTH_MAP = {"short": "简短（2-4 句）", "medium": "适中（一段左右）",
@@ -142,6 +143,7 @@ class PersonaService:
         user_profile: str = "",
         intimacy_row: dict | None = None,
         recent_topics: list[dict] | None = None,
+        now: datetime | None = None,
     ) -> str:
         st = persona.get("stable_traits", {}) or {}
         up = persona.get("user_preferences", {}) or {}
@@ -161,6 +163,18 @@ class PersonaService:
             parts.append(self._safety.dependency_guard_prompt())
         if safety and safety.is_crisis and safety.level != "crisis_high" and self._safety:
             parts.append(self._safety.crisis_guard_prompt())
+
+        # 1b. 时间感知（v0.17.4）：LLM 自身没有时钟，不注入就会在白天问候时
+        #     幻觉出「这么晚还没睡」。每轮编译注入本机当前日期/星期/时刻
+        #     （compile 随请求调用，时间始终新鲜，无缓存）；回复中是否提及
+        #     日期时间视语境而定，由 TIME_USAGE_RULES 约束、不强制。
+        now = now or datetime.now()
+        parts.append("\n".join([
+            f"【当前时间】{now.year}年{now.month}月{now.day}日 "
+            f"{_WEEKDAY_CN[now.weekday()]} {now.hour:02d}:{now.minute:02d}"
+            "（来自用户本机时钟）",
+            prompts.TIME_USAGE_RULES,
+        ]))
 
         # 2. 用户当前情境（会话摘要 + 情绪基线）
         situ = ["【当前情境】"]
