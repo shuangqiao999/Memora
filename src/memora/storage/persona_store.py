@@ -182,10 +182,17 @@ class PersonaStore:
     def add_catalog_entry(self, persona_id: str, name: str) -> None:
         now = _now()
         with self._db.transaction() as conn:
+            # v0.17.6（B-L14）：INSERT OR REPLACE 对已存在 persona_id 重入
+            # 会「删旧行插新行」——is_active 被清 0（激活人格被重入调用
+            # 直接 deactivate）、created_at 重置。改 ON CONFLICT 只更新
+            # name/updated_at，保留 is_active/created_at。
             conn.execute(
-                "INSERT OR REPLACE INTO persona_catalog "
+                "INSERT INTO persona_catalog "
                 "(persona_id, name, is_active, created_at, updated_at) "
-                "VALUES (?, ?, 0, ?, ?)", (persona_id, name, now, now))
+                "VALUES (?, ?, 0, ?, ?) "
+                "ON CONFLICT(persona_id) DO UPDATE SET "
+                "name = excluded.name, updated_at = excluded.updated_at",
+                (persona_id, name, now, now))
 
     def rename_catalog_entry(self, persona_id: str, name: str) -> bool:
         with self._db.transaction() as conn:

@@ -119,7 +119,14 @@ class Orchestrator:
         # 描述在安全前置检查之前并入，安检/记忆/人格对图片内容照常生效；
         # 原图不落盘，只有描述像普通消息一样加密入库。软失败：任何环节
         # 出错都只发 notice/image 事件，不阻断文字部分的正常回复。
-        if image and not regenerate_message_id:
+        if image and regenerate_message_id:
+            # v0.17.6（A-L8）：前端 regenerate 模式无条件携带图片——此前
+            # 静默丢弃图片理解，用户以为图片会参与重跑。显式 notice 告知。
+            yield {"event": "notice",
+                   "data": {"code": "image_skipped_on_regenerate",
+                            "message": "重新生成时不处理图片："
+                                       "本次仅重跑文字回复。"}}
+        elif image:
             if not svc.settings.get("vision_enabled", True):
                 yield {"event": "notice",
                        "data": {"code": "vision_disabled",
@@ -266,9 +273,12 @@ class Orchestrator:
 
         # ── 4b. 用户画像注入（v0.7.0：仅 active 未失效；无痕会话与
         #     不记忆模式不读画像；危机高危已在上方模板快路短路，天然优先；
-        #     v0.12.0：画像按会话归属人格读取，不跨人格注入）──
+        #     v0.12.0：画像按会话归属人格读取，不跨人格注入；
+        #     v0.17.6 H-1c：QQ 群聊（qqg_ 前缀）是多人在读场景，画像属
+        #     所有者私人数据，一律不注入群聊）──
         profile_text = ""
-        if svc.settings.get("memory_enabled", True) and not memory_off:
+        if (svc.settings.get("memory_enabled", True) and not memory_off
+                and not session_id.startswith("qqg_")):
             try:
                 profile_text = svc.profile_service.injection_text(pid)
             except Exception:

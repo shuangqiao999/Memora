@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # v0.17.6（R-M3）：手动触发打包链路冒烟 job（packaging-smoke）。该 job
+  # 仅在 github.event_name == 'workflow_dispatch' 时运行——打包链路分钟级，
+  # 不进 push/PR 触发，不拖慢常规 CI。
+  workflow_dispatch:
 
 jobs:
   backend:
@@ -100,7 +104,7 @@ jobs:
   # #[cfg(not(debug_assertions))] 的守护/导航/宠物轮询代码。
   # generate_context! 需要前端 dist 产物，故先构建前端。
   rust:
-    name: Rust 壳（release 编译检查）
+    name: Rust 壳（release 编译检查 + clippy）
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -116,6 +120,14 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      # v0.17.6（R-L7）：Rust 依赖缓存——此前每次 CI 全量编译 tauri
+      # 依赖树（10 分钟级）。按 Cargo.lock 哈希失效，同时缓存 cargo
+      # registry 与 target 目录。
+      - name: Rust 缓存（target + registry，按 Cargo.lock 失效）
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/memora/src-tauri
 
       # v0.17.2：build.rs（tauri_build）校验 tauri.conf.json 声明的
       # resources 路径存在；真实后端由 PyInstaller 在发版机生成、该目录
@@ -137,6 +149,82 @@ jobs:
           cargo check --release 2>&1 | sed -E \
             -e 's|^error(\[E[0-9]+\])?: (.*)$|::error ::cargo \2|' \
             -e 's|^[[:space:]]*--> ([^:]+):([0-9]+):([0-9]+)[[:space:]]*$|::error file=\1,line=\2,col=\3::cargo check 位置|'
+
+      # v0.17.6（R-L7）：clippy 零告警门禁——此前只有 cargo check，
+      # clippy 的 lint 规则（可简化写法、潜在 bug 模式）完全未覆盖。
+      # -D warnings 把告警升为错误；本机已验证零告警。
+      - name: cargo clippy（release，-D warnings）
+        working-directory: apps/memora/src-tauri
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --release -- -D warnings 2>&1 | sed -E \
+            -e 's|^error(\[E[0-9]+\])?: (.*)$|::error ::cargo \2|' \
+            -e 's|^[[:space:]]*--> ([^:]+):([0-9]+):([0-9]+)[[:space:]]*$|::error file=\1,line=\2,col=\3::cargo clippy 位置|'
+
+  # ── 打包链路冒烟（v0.17.6 R-M3）：仅手动触发，不占常规 push CI ──
+  # 常规 smoke job 以源码模式拉起后端，不经过 frozen 分支（main.py 的
+  # _MEIPASS/app 直传）；Memora.spec 的 hiddenimports/datas/icon/excludes
+  # 也无任何验证。本 job 按 docs/RELEASE.md 流程真实构建 PyInstaller 包，
+  # 以隔离环境（随机空闲端口 + 临时数据目录 + MEMORA_DESKTOP=1）拉起
+  # frozen exe，复用 scripts/smoke_test.py 探测 health/版本/401/token
+  # 注入/豁免端点——打包链路本身断裂（icon 缺失、数据漏打、版本正则
+  # 失配、hiddenimports 漏列）在此全部变红。
+  packaging-smoke:
+    name: 打包链路冒烟（PyInstaller + frozen 探测，仅手动）
+    runs-on: windows-latest
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/memora/package-lock.json
+
+      - name: 安装 uv
+        shell: pwsh
+        run: |
+          irm https://astral.sh/uv/install.ps1 | iex
+          # 安装器写用户 PATH 但不影响当前会话——手动补进 GITHUB_PATH
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\.local\bin"
+
+      # Windows 的 uv 缓存目录与 Linux 的 ~/.cache/uv 不同（%LOCALAPPDATA%
+      # 下），路径写死易错且错了只是静默无缓存——用 `uv cache dir` 动态解析
+      - name: 解析 uv 缓存目录
+        id: uvcache
+        shell: pwsh
+        run: echo "dir=$(uv cache dir)" >> $env:GITHUB_OUTPUT
+
+      - name: 缓存 uv 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.uvcache.outputs.dir }}
+          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-
+
+      # 不带 voice extra：打包冒烟不验证 ASR（模型 ~78MB + sherpa-onnx
+      # ~200MB 下载），spec 缺 sherpa-onnx 时自动打印警告、其余照常
+      - name: 按锁文件安装依赖
+        run: uv sync --extra dev --frozen
+
+      - name: 安装 PyInstaller（不入 dev extra——避免 CI 也安装它，见 RELEASE.md）
+        run: .\.venv\Scripts\python.exe -m pip install pyinstaller
+
+      - name: 前端构建（Memora.spec 把 apps/memora/dist 打进后端包）
+        working-directory: apps/memora
+        run: |
+          npm ci
+          npm run build
+
+      # icon 指向 packaging/memora.ico（v0.17.6 起已入 git）——缺失在此变红；
+      # pyproject 版本正则失配（R-L14）也在此构建期报错
+      - name: PyInstaller 打包（onedir，产物 dist-package\Memora\）
+        run: .\.venv\Scripts\python.exe -m PyInstaller packaging\Memora.spec --noconfirm --distpath dist-package
+
+      - name: frozen exe 冒烟（隔离端口 + 临时数据目录 + MEMORA_DESKTOP=1）
+        run: .\.venv\Scripts\python.exe scripts\smoke_test.py --frozen-exe dist-package\Memora\Memora.exe
 
   # ── 代码签名占位（v0.8.0 预留，默认跳过）──
   # 当前发布产物未签名（证书需付费，见 docs/RELEASE.md 第二节）。

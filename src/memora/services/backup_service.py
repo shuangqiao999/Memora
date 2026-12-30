@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -33,6 +34,9 @@ _DEFAULT_INTERVAL_H = 24
 _DEFAULT_KEEP = 7
 _MAX_INTERVAL_H = 24 * 30  # 间隔上限 30 天
 _MAX_KEEP = 50             # 保留份数上限
+# .tmp 半成品残留清理阈值（v0.17.6 A-L5）：mtime 超过 1 小时才清——
+# 保守避开并发写入中的半成品（run_backup 原子写，并发窗口极小）
+_TMP_MAX_AGE_S = 3600
 
 
 def is_backup_name(name: str) -> bool:
@@ -111,13 +115,48 @@ def delete_backup(svc, name: str) -> bool:
 
 
 def clear_backups(svc) -> int:
-    """删除全部备份文件（用户数据清空时调用）；返回删除数。"""
+    """删除全部备份文件（用户数据清空时调用）；返回删除数。
+
+    v0.17.6（A-L5）：.tmp 半成品同为明文用户数据，一并清除
+    （隐私一致性——wipe 后不得留有数据残留）。
+    """
     n = 0
-    for p in _backup_files(_backup_dir(svc)):
+    d = _backup_dir(svc)
+    for p in _backup_files(d):
+        with contextlib.suppress(OSError):
+            p.unlink()
+            n += 1
+    for p in d.glob("*.tmp"):
         with contextlib.suppress(OSError):
             p.unlink()
             n += 1
     return n
+
+
+def _cleanup_stale_tmp(d: Path) -> int:
+    """清理备份目录中异常退出遗留的 .tmp 半成品（v0.17.6 A-L5）。
+
+    run_backup 原子写（write .tmp → os.replace）在两步之间被杀会永久残留
+    name+".tmp"：无界累积、占用磁盘，且内容为明文用户数据。仅清理 mtime
+    超过 _TMP_MAX_AGE_S 的残留，防误清并发写入中的半成品。返回清理数。
+    """
+    now = time.time()
+    removed = 0
+    try:
+        entries = list(d.glob("*.tmp"))
+    except OSError:
+        return 0
+    for p in entries:
+        try:
+            if now - p.stat().st_mtime <= _TMP_MAX_AGE_S:
+                continue  # 近期文件：可能是并发中的半成品，保守不清
+            p.unlink()
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        logger.info("清理过期备份 .tmp 残留 %d 个", removed)
+    return removed
 
 
 def _apply_retention(svc, d: Path) -> int:
@@ -137,10 +176,17 @@ def run_backup(svc) -> dict:
 
     成功后刷新 auto_backup_last_at 并写审计；保留策略同步清理旧份。
     失败（磁盘满/权限等）向上抛 OSError，由调用方（worker/路由）兜底。
+
+    v0.17.6（H-1b）：export_all 的完整性校验失败（存在无法解密的历史
+    密文）向上抛 ExportIntegrityError——此时不产出任何文件、保留策略
+    不运行，防止空内容备份经保留策略逐步淘汰完好旧份。
     """
     data = svc.export_all()
     d = _backup_dir(svc)
     d.mkdir(parents=True, exist_ok=True)
+    # v0.17.6（A-L5）：顺手清理历史异常退出遗留的 .tmp 半成品
+    # （write_text 与 os.replace 之间被杀进程的残留，无界累积）
+    _cleanup_stale_tmp(d)
     name = _new_name(d)
     path = d / name
     payload = json.dumps(data, ensure_ascii=False, indent=2)

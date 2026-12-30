@@ -8,7 +8,6 @@
 
 ```powershell
 python scripts/bump_version.py 0.8.0
-python scripts/check_version_sync.py   # 验证 6 处一致
 ```
 
 `bump_version.py` 会同步修改：`pyproject.toml`、`src/memora/__init__.py`、
@@ -21,11 +20,22 @@ python scripts/check_version_sync.py   # 验证 6 处一致
 历史版本摘要可从 GitHub Releases API 拉取参考：
 `GET https://api.github.com/repos/shuangqiao999/Memora/releases`。
 
-### 3. 全量验证
+### 3. 版本号一致性检查
+
+```powershell
+python scripts/check_version_sync.py   # 验证 6 处一致 + CHANGELOG 小节
+```
+
+> **v0.17.6 顺序修正**：本步必须在「更新 CHANGELOG」之后执行——
+> check_version_sync 自 v0.17.5 起同时校验 CHANGELOG 含当前版本小节，
+> 而旧文档顺序是「步骤 1 bump 后立即 check、步骤 2 才更新 CHANGELOG」，
+> 按旧顺序执行 check 必然 FAIL（门禁与文档自相矛盾）。
+
+### 4. 全量验证
 
 ```powershell
 # 后端：锁文件环境 + 测试 + lint + 类型检查
-python -m uv sync --extra dev --frozen
+uv sync --extra dev --frozen
 .\.venv\Scripts\python.exe -m pytest tests -q
 .\.venv\Scripts\python.exe -m ruff check src tests scripts packaging
 .\.venv\Scripts\python.exe -m mypy
@@ -34,19 +44,24 @@ python -m uv sync --extra dev --frozen
 Set-Location apps\memora; npm.cmd run build; Set-Location ..\..
 ```
 
-### 4. 打包（Windows）
+### 5. 打包（Windows）
 
 > **v0.17.2 起打包统一使用项目 `.venv`**：此前文档让打包走全局 python，
 > 与测试/类型检查所用环境（`.venv`）可能不是同一个——版本漂移时会出现
 > 「测试全过、打出的包起不来」。以下命令全部显式用 `.venv` 解释器。
 
 ```powershell
-# 0) 项目环境（含语音 extra 依赖）+ 打包工具 + 语音模型
-python -m uv sync --extra dev --extra voice --frozen
+# 0) 项目环境（含语音 extra 依赖）+ 打包工具 + 图标 + 语音模型
+uv sync --extra dev --extra voice --frozen
 #    （PyInstaller 不入 dev extra——避免 CI 也安装它；装进 .venv 即可）
 .\.venv\Scripts\python.exe -m pip install pyinstaller
+.\.venv\Scripts\python.exe -m pip install pillow   # 仅图标生成需要（见下）
+.\.venv\Scripts\python.exe packaging\make_icon.py  # 生成 packaging\memora.ico（幂等）
 .\.venv\Scripts\python.exe packaging\fetch_asr_model.py   # ~78MB，幂等，含 SHA-256 校验
 #    缺 sherpa-onnx 或模型时打出的包无语音功能但其余照常，spec 会打印警告
+#    v0.17.6：memora.ico 已入库（此前被 gitignore，全新 clone 无此文件而
+#    spec 的 icon 指向它 → 打包必败）。仅当需要重新生成图标时才跑
+#    make_icon.py；其依赖 Pillow 不在任何依赖组，需单独安装（上一行）。
 
 # 1) 前端构建（产物 apps/memora/dist 由 Memora.spec 自动打进后端包）
 Set-Location apps\memora; npm.cmd run build; Set-Location ..\..
@@ -74,7 +89,7 @@ Set-Location apps\memora; npm.cmd run tauri -- build; Set-Location ..\..
 > `installer-output\`，与便携版 zip 同目录（节省硬盘空间，避免 bundle 与
 > installer-output 双份留存）。便携 zip 亦直接生成于 `installer-output\`。
 
-### 5. 发布
+### 6. 发布
 
 ```powershell
 # v0.17.5：-u 只暂存已跟踪文件的改动——此前 git add -A 会把本地未
@@ -83,6 +98,12 @@ git add -u; git commit -m "chore: 发布 v0.8.0"
 git tag v0.8.0
 git push origin main --tags
 ```
+
+> **⚠️ tag 纪律（v0.17.6 R-L9）**：CI 只在 main 分支 push 时触发，推
+> tag 本身不触发 CI。打 tag 前必须确认 tag 指向的 main 提交已通过 CI
+> （对应 commit 全绿）——否则发布产物对应的是未经验证的代码。不把
+> tags 加进 CI 触发：tag 复验会重复跑全套（含 10 分钟级 Rust 编译），
+> 成本高而收益低，文档纪律即可。
 
 然后在 GitHub Releases 创建 `v0.8.0`，上传两个产物，
 Release 摘要从 CHANGELOG 对应小节复制。

@@ -70,23 +70,26 @@ class TokenStore:
         # 按天聚合在 SQL 端按窗口过滤（命中 idx_token_created；总计仍覆盖全史）
         cutoff = ((datetime.now() - timedelta(days=max(1, days) - 1))
                   .date().isoformat() + "T00:00:00")
-        with self._db.transaction() as conn:
-            row = conn.execute(f"SELECT {agg} FROM token_usages").fetchone()
-            totals = dict(row) if row else {
-                "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
-                "total_tokens": 0, "reasoning_tokens": 0}
-            scenes = [dict(r) for r in conn.execute(
-                f"SELECT scene, {agg} FROM token_usages"
-                " GROUP BY scene ORDER BY total_tokens DESC")]
-            daily = [dict(r) for r in conn.execute(
-                f"SELECT substr(created_at, 1, 10) AS date, {agg}"
-                " FROM token_usages WHERE created_at >= ?"
-                " GROUP BY date ORDER BY date", (cutoff,))]
-            recent = [dict(r) for r in conn.execute(
-                "SELECT id, scene, model, prompt_tokens, completion_tokens,"
-                " total_tokens, reasoning_tokens, created_at"
-                " FROM token_usages ORDER BY id DESC LIMIT ?",
-                (recent_limit,))]
+        # v0.17.6（B-L5）：纯读聚合直接走 self._conn（对照同文件 count/
+        # totals_between 的读范式）——此前用写事务包裹 4 条 SELECT，持
+        # _tx_lock 阻塞并发写；WAL 下读无需事务锁。
+        conn = self._conn
+        row = conn.execute(f"SELECT {agg} FROM token_usages").fetchone()
+        totals = dict(row) if row else {
+            "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+            "total_tokens": 0, "reasoning_tokens": 0}
+        scenes = [dict(r) for r in conn.execute(
+            f"SELECT scene, {agg} FROM token_usages"
+            " GROUP BY scene ORDER BY total_tokens DESC")]
+        daily = [dict(r) for r in conn.execute(
+            f"SELECT substr(created_at, 1, 10) AS date, {agg}"
+            " FROM token_usages WHERE created_at >= ?"
+            " GROUP BY date ORDER BY date", (cutoff,))]
+        recent = [dict(r) for r in conn.execute(
+            "SELECT id, scene, model, prompt_tokens, completion_tokens,"
+            " total_tokens, reasoning_tokens, created_at"
+            " FROM token_usages ORDER BY id DESC LIMIT ?",
+            (recent_limit,))]
         return {
             "totals": totals,
             "scenes": scenes,

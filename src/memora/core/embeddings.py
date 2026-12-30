@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -16,6 +17,17 @@ import httpx
 from ..config import config
 
 logger = logging.getLogger(__name__)
+
+# v0.17.6（B-M4）：embed 候选循环的总时间预算 = embed_timeout×2 + 该常数。
+# 最坏情况 4 端点 × 2 轮 × embed_timeout（默认 10s）≈ 80s：embedding 服务
+# 「接受连接但黑洞」时，聊天主流程被同步挂起 80 秒。预算封顶后超支抛
+# EmbeddingError 走既有降级（字面检索/回填失败记录）；「连接被拒快速失败」
+# 不受影响——网络层异常立即返回，预算只约束黑洞等待场景。
+_BUDGET_SLACK = 5.0
+# float32 最大值：json.loads 默认接受 NaN/Infinity 字面量，超范围数值
+# float() 后溢出为 Inf——NaN/Inf 向量入库后 KNN 距离为 NaN，会穿过距离
+# 过滤污染检索（v0.17.6 B-M3）。解析层据此拒绝非有限/超 float32 分量。
+_F32_MAX = 3.4028234663852886e38
 
 
 def _extract_usage(raw: Any) -> tuple[int, int]:
@@ -44,6 +56,34 @@ def _extract_usage(raw: Any) -> tuple[int, int]:
 
 class EmbeddingError(Exception):
     """Embedding 调用失败（网络、HTTP 错误或响应结构异常）。"""
+
+
+def _vec_components(vec: list[Any], label: str) -> list[float]:
+    """把单个向量的各分量转 float 并校验有限性（v0.17.6 B-M3/B-L6）。
+
+    三类脏数据必须在此拒绝，不能放行入库：
+    - json.loads 默认接受 NaN/Infinity 字面量；
+    - 超出 float32 范围的数值序列化时溢出为 Inf（_F32_MAX）；
+    - float("abc") 抛裸 ValueError，破坏「失败抛 EmbeddingError」契约
+      （B-L6：调用方只认 EmbeddingError）。
+    NaN/Inf 向量入库后 KNN 距离为 NaN，会穿过距离过滤污染检索结果。
+    """
+    out: list[float] = []
+    for i, x in enumerate(vec):
+        try:
+            f = float(x)
+        except (TypeError, ValueError, OverflowError):
+            raise EmbeddingError(
+                f"Embedding 响应分量不是数字：{label}[{i}]={x!r}") from None
+        if not math.isfinite(f):
+            raise EmbeddingError(
+                f"Embedding 响应分量非有限数（NaN/Inf）：{label}[{i}]={x!r}")
+        if abs(f) > _F32_MAX:
+            raise EmbeddingError(
+                f"Embedding 响应分量超出 float32 范围（序列化将溢出为 Inf）："
+                f"{label}[{i}]={x!r}")
+        out.append(f)
+    return out
 
 
 class EmbeddingClient:
@@ -89,6 +129,10 @@ class EmbeddingClient:
         端点顺序：OpenAI 兼容 /embeddings → Ollama 原生 /api/embed
         （单条文本时再试旧版 /api/embeddings）；响应结构宽松解析，
         见 _parse。全部端点失败时错误信息附各端点响应片段。
+
+        v0.17.6（B-M4）：整个候选循环套总时间预算（embed_timeout×2 +
+        _BUDGET_SLACK，见常量说明）——超预算抛 EmbeddingError 走既有降级，
+        避免服务「接受连接但黑洞」时聊天主流程被同步挂起约 80 秒。
         """
         if not self.base_url or not self.model:
             raise EmbeddingError("未配置 Embedding 服务")
@@ -108,6 +152,24 @@ class EmbeddingClient:
                 (f"{root}/api/embeddings",
                  {"model": self.model, "prompt": texts[0]}))
 
+        budget = self.timeout * 2 + _BUDGET_SLACK
+        try:
+            return await asyncio.wait_for(
+                self._try_candidates(candidates, texts, scene),
+                timeout=budget)
+        except TimeoutError:  # 3.11 起 asyncio.TimeoutError 即内建 TimeoutError
+            raise EmbeddingError(
+                f"Embedding 调用超时：{budget:.0f}s 总预算内无候选端点响应"
+                f"（服务可能黑洞挂起）") from None
+
+    async def _try_candidates(self, candidates: list[tuple[str, dict]],
+                              texts: list[str], scene: str
+                              ) -> list[list[float]]:
+        """逐候选端点尝试（最多 2 轮）；成功返回向量，全部失败抛 EmbeddingError。
+
+        由 embed 包裹总时间预算（v0.17.6 B-M4），本方法自身不处理超时；
+        网络层异常（连接被拒等）立即记录并继续下一候选，快速失败不受预算影响。
+        """
         failures: list[str] = []
         last_err: Exception | None = None
         for attempt in range(2):
@@ -166,23 +228,25 @@ class EmbeddingClient:
                 items = sorted(items, key=lambda x: x.get("index", 0)
                                if isinstance(x, dict) else 0)
                 vecs = []
-                for it in items[:expect]:
+                for i, it in enumerate(items[:expect]):
                     vec = it.get("embedding") if isinstance(it, dict) else None
                     if not isinstance(vec, list) or not vec:
                         raise EmbeddingError("Embedding 响应条目缺少 embedding 向量")
-                    vecs.append([float(x) for x in vec])
+                    vecs.append(_vec_components(vec, f"data[{i}].embedding"))
             elif isinstance(data.get("embeddings"), list):
-                vecs = [[float(x) for x in v]
-                        for v in data["embeddings"][:expect]]
+                vecs = [_vec_components(v, f"embeddings[{i}]")
+                        for i, v in enumerate(data["embeddings"][:expect])]
             elif isinstance(data.get("embedding"), list):
-                vecs = [[float(x) for x in data["embedding"]]]
+                vecs = [_vec_components(data["embedding"], "embedding")]
         elif isinstance(data, list):
             if data and all(isinstance(v, list) for v in data):
-                vecs = [[float(x) for x in v] for v in data[:expect]]
+                vecs = [_vec_components(v, f"data[{i}]")
+                        for i, v in enumerate(data[:expect])]
             elif data and all(isinstance(it, dict)
                               and isinstance(it.get("embedding"), list)
                               for it in data):
-                vecs = [[float(x) for x in it["embedding"]] for it in data[:expect]]
+                vecs = [_vec_components(it["embedding"], f"data[{i}].embedding")
+                        for i, it in enumerate(data[:expect])]
         if vecs is None:
             raise EmbeddingError(f"Embedding 响应结构无法识别：{str(data)[:160]}")
         if len(vecs) != expect:

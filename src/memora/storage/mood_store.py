@@ -135,7 +135,10 @@ class MoodStore:
                     "INSERT INTO mood_entries (day, mood, note_enc,"
                     " created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                     (day_iso, mood,
-                     crypto.encrypt(str(r.get("note") or "")),
+                     # v0.17.6（B-L10）：导入侧与写入路径（set_entry）同口径
+                     # 截断——rows 来自备份文件（不可信输入），超长备注不得
+                     # 注入落库。
+                     crypto.encrypt(str(r.get("note") or "")[:_NOTE_MAX]),
                      created, str(r.get("updated_at") or created)))
             n += 1
         return n

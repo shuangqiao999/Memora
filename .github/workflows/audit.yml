@@ -1,0 +1,43 @@
+# 依赖漏洞审计（v0.17.6 R-L8，轻量方案）：每周定时跑 pip-audit，
+# 仅报告不阻断——审计结果需人工研判（修复版本是否可用、是否影响本项目
+# 实际用法），不适合做成发版门禁。cargo audit / npm audit 同理可后续
+# 追加（当前依赖面以 Python 为主，先覆盖它）。
+#
+# 注：schedule 触发仅对默认分支生效；仓库若为私有且计划不允许定时任务，
+# 本 workflow 不会自动跑——保留 workflow_dispatch 手动入口兜底。
+name: 依赖审计（每周）
+
+on:
+  schedule:
+    - cron: "37 3 * * 1"   # 每周一 03:37 UTC（错峰整点）
+  workflow_dispatch:
+
+jobs:
+  pip-audit:
+    name: pip-audit（仅报告）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: 缓存 uv 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-
+
+      - name: 按锁文件安装依赖（与发版 CI 同一环境）
+        run: uv sync --extra dev --frozen
+
+      # continue-on-error：发现漏洞不让 job 变红（每周报告性质）；
+      # 结果在 job 日志中人工查看，高危项走紧急修复流程。
+      # pip-audit 无参数时审计当前环境已安装的发行包（--with 的临时层
+      # 也一并审计，无害）。
+      - name: pip-audit（报告已知漏洞，不阻断）
+        continue-on-error: true
+        run: uv run --with pip-audit pip-audit --desc

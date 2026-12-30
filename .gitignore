@@ -17,7 +17,6 @@ apps/memora/src-tauri/resources/
 apps/memora/src-tauri/gen/
 dist-package/
 installer-output/
-packaging/memora.ico
 packaging/models/
 .env
 .coverage

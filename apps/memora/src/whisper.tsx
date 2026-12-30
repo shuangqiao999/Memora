@@ -42,12 +42,40 @@ function Whisper() {
       if (phaseRef.current !== "done") return;
       setReply("");
       setNotice("");
-      setText("");
       setPhase("input");
+      // v0.17.6（F-L1）：不再无条件清空输入框——正常流程发送成功时 text
+      // 已清空，此处无影响；若 text 非空，说明用户在「已发送」态期间输入
+      // 了新草稿（或壳隐藏失败、窗口一直可见），清掉会丢用户输入。保留
+      // 草稿，与顶部「草稿与错误信息保留」的既定语义一致
       taRef.current?.focus();
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
+  }, []);
+
+  // v0.17.6（F-L10）：流式增量 rAF 合帧——token 级高频 onDelta 此前每帧
+  // 直达 state，每个增量触发一次重渲染 + 回复区自动滚动。先入缓冲区，
+  // 每个动画帧合并提交一次（与 ChatPage 的增量缓冲同一范式）
+  const replyBufRef = useRef("");
+  const replyRafRef = useRef<number | null>(null);
+  const flushReply = () => {
+    replyRafRef.current = null;
+    if (!replyBufRef.current) return;
+    const chunk = replyBufRef.current;
+    replyBufRef.current = "";
+    setReply((r) => r + chunk);
+  };
+  const pushDelta = (t: string) => {
+    replyBufRef.current += t;
+    if (replyRafRef.current === null) {
+      replyRafRef.current = window.requestAnimationFrame(flushReply);
+    }
+  };
+  // 卸载兜底：取消未冲刷的合帧回调（小窗通常不卸载，防御性登记）
+  useEffect(() => () => {
+    if (replyRafRef.current !== null) {
+      window.cancelAnimationFrame(replyRafRef.current);
+    }
   }, []);
 
   const send = async () => {
@@ -78,13 +106,17 @@ function Whisper() {
       await streamChat(
         { session_id: sessionId, message: msg },
         {
-          onDelta: (t) => setReply((r) => r + t),
+          onDelta: (t) => pushDelta(t),
           onNotice: (e) => setNotice(e.message || ""),
           onDone: (e) => {
+            flushReply(); // v0.17.6（F-L10）：结束前冲刷缓冲里未提交的增量
             finished = true;
             if (e.failed) failedMsg = failedMsg || "模型调用失败，请重试";
           },
-          onError: (e) => { failedMsg = e.message || "发送失败"; },
+          onError: (e) => {
+            flushReply(); // v0.17.6（F-L10）：同上，错误路径也冲刷
+            failedMsg = e.message || "发送失败";
+          },
         },
       );
       if (failedMsg) throw new Error(failedMsg);

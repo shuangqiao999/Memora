@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 # 节点标签截断长度（图谱悬浮提示用）
 _LABEL_LIMIT = 28
 
+# 单次关系抽取任务的安全上限（v0.17.6 A-M2）：超出部分不在本任务处理，
+# 调用方须分批入队（/graph/rebuild-relations 已按此分批；memory_service
+# 增量路径封顶 20 条并入 pending 任务）。截断发生时记 warning，不再静默。
+EXTRACT_BATCH_LIMIT = 64
+
 
 class GraphService:
 
@@ -197,7 +202,15 @@ class GraphService:
         if client is None:
             result["skipped"] = "no_llm"
             return result
-        ids = [i for i in (memory_ids or []) if i][:64]  # 单次任务安全上限
+        raw_ids = [i for i in (memory_ids or []) if i]
+        ids = raw_ids[:EXTRACT_BATCH_LIMIT]  # 单次任务安全上限
+        # v0.17.6（A-M2）：截断不再静默——此前超出部分被悄悄丢弃，剩余
+        # 记忆永远没有图谱边且调用方无从感知（响应虚报受理数）。
+        if len(raw_ids) > len(ids):
+            logger.warning(
+                "图谱关系抽取：本批 %d 条超出单次上限 %d，仅处理前 %d 条，"
+                "剩余应由调用方分批入队",
+                len(raw_ids), EXTRACT_BATCH_LIMIT, len(ids))
         if not ids:
             result["skipped"] = "empty"
             return result

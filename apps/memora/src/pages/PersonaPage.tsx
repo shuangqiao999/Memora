@@ -31,8 +31,15 @@ function splitTopics(text: string): string[] {
 }
 
 export default function PersonaPage({ profile, onChange, showToast }: Props) {
+  // v0.17.6（F-L4）代码质量备注：form 用 Record<string, any>——四个节的
+  // 形状各异且读写点散布在各 SectionCard 的 onChange 里，改型需同步改
+  // buildPatch 与全部写入点，影响面大，本批不动
   const [form, setForm] = useState<Record<string, any> | null>(null);
   const [locks, setLocks] = useState<string[]>([]);
+  // v0.17.6（F-L4）：locks 的 ref 镜像——乐观切换与失败回滚都基于最新
+  // 状态计算（闭包旧值在快速连点不同节时会互相抹掉对方的变更）
+  const locksRef = useRef<string[]>(locks);
+  locksRef.current = locks;
   const [versions, setVersions] = useState<PersonaVersion[]>([]);
   const [showVersions, setShowVersions] = useState(false);
   const [expanded, setExpanded] = useState<string>("");
@@ -166,6 +173,9 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
     } catch {
       return false;
     }
+    // buildPatch 为每次渲染重建的函数，只读取 form 与 persona（均在依赖
+    // 里）及模块级常量——不列入 buildPatch 也不改变触发时机，故有意省略
+    // （v0.17.6 F-L4 ③ 备注：form 的 Record<string, any> 改型影响面大，本批不动）
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form, persona]);
 
@@ -200,20 +210,38 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
   };
 
   const toggleLock = async (section: string) => {
-    const next = locks.includes(section)
-      ? locks.filter((s) => s !== section)
-      : [...locks, section];
+    // v0.17.6（F-L4）：以 ref 读最新值并把乐观更新同步前移——同一帧内
+    // 连点不同节也基于最新状态计算
+    const cur = locksRef.current;
+    const next = cur.includes(section)
+      ? cur.filter((s) => s !== section)
+      : [...cur, section];
+    locksRef.current = next;
     setLocks(next);
     try {
       await api.setPersonaLocks(next);
       onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
-      setLocks(locks.includes(section) ? [...locks, section] : locks.filter((s) => s !== section));
+      // v0.17.6（F-L4）：函数式回滚——基于最新状态撤销本次切换，不抹掉
+      // 期间其它节已成功/乐观的变更（闭包旧值回滚会互相覆盖）
+      setLocks((prev) => {
+        const restored = prev.includes(section)
+          ? prev.filter((s) => s !== section)
+          : [...prev, section];
+        locksRef.current = restored;
+        return restored;
+      });
     }
   };
 
+  // v0.17.6（F-L4）：AI 提议采纳/忽略防重入——双击会并发两次请求（第二次
+  // 对已处理的提议会 404「提议不存在」，弹出误导错误）
+  const [sugBusy, setSugBusy] = useState(false);
+
   const approveSug = async (id: string) => {
+    if (sugBusy) return;
+    setSugBusy(true);
     try {
       await api.approveSuggestion(id);
       showToast("ok", "已采纳该提议");
@@ -221,10 +249,14 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
+    } finally {
+      setSugBusy(false);
     }
   };
 
   const rejectSug = async (id: string) => {
+    if (sugBusy) return;
+    setSugBusy(true);
     try {
       await api.rejectSuggestion(id);
       showToast("ok", "已忽略该提议");
@@ -232,6 +264,8 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
+    } finally {
+      setSugBusy(false);
     }
   };
 
@@ -593,10 +627,10 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
                     {IMPACT_LABEL[s.impact] || s.impact}
                   </Badge>
                   <div className="flex gap-1.5 shrink-0">
-                    <button className="btn-primary !py-1 text-xs" onClick={() => approveSug(s.id)}>
+                    <button className="btn-primary !py-1 text-xs" disabled={sugBusy} onClick={() => approveSug(s.id)}>
                       采纳
                     </button>
-                    <button className="btn-ghost !py-1 text-xs" onClick={() => rejectSug(s.id)}>
+                    <button className="btn-ghost !py-1 text-xs" disabled={sugBusy} onClick={() => rejectSug(s.id)}>
                       忽略
                     </button>
                   </div>

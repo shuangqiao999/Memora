@@ -11,6 +11,8 @@ import contextlib
 import logging
 import os
 import threading
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -21,15 +23,22 @@ _PREFIX = "enc:v1:"
 _key: bytes | None = None
 _key_path: Path | None = None
 _warned = False
-# 本次进程内密钥是否「新生成」（此前密钥文件不存在）——v0.17.5（M-1）：
-# 容器启动时据此探测库内是否已有历史密文，有则说明密钥文件丢失，
-# 旧密文将永久不可解，必须大声告警而非静默显示「加密正常」。
+# 本次进程内密钥是否「新生成」（此前密钥文件不存在，或存在但损坏被
+# 隔离重建——v0.17.6 B-M1）——v0.17.5（M-1）：容器启动时据此探测库内
+# 是否已有历史密文，有则说明旧密钥已不可用，旧密文将永久不可解，
+# 必须大声告警而非静默显示「加密正常」。
 _key_generated = False
 # 写路径降级原因（v0.8.0）：密钥在场但 AESGCM 失败时置位，
 # 经 get_status() 暴露给前端——此前只写日志，用户无感知
 _degraded = ""
 # 首次取键互斥锁（v0.17.1）：见 _get_key 内说明
 _key_lock = threading.Lock()
+# 解密失败计数（v0.17.6 H-1b）：decrypt 失败时静默返回空串，与真实空
+# 内容不可区分。导出/备份路径据此计数器做完整性校验——计数 >0 说明
+# 存在解不开的历史密文，必须中止导出，而不是产出「看似完好、实为
+# 空内容」的备份（再经保留策略淘汰完好旧份 → 不可逆数据丢失）。
+_decrypt_failures = 0
+_failures_lock = threading.Lock()
 
 
 def init(data_dir: str | Path) -> None:
@@ -46,6 +55,87 @@ def init(data_dir: str | Path) -> None:
         _degraded = ""
         _key_generated = False
     _key_path = new_path
+    # v0.17.6（B-M1）：即时探测并隔离损坏密钥——容器密钥审计
+    # （_audit_encryption_key）在首次取键之前检查「secret.key 是否存在」，
+    # 损坏文件若还在原处审计会直接返回，M-1 审计链（探测历史密文 →
+    # UI 横幅）被绕过。隔离后审计看到「文件不存在」→ 生成新密钥
+    # （_key_generated=True）→ 探测历史密文 → 警示，全链自动生效。
+    _probe_corrupt_key()
+
+
+def _probe_corrupt_key() -> None:
+    """init() 时的即时损坏探测：仅在「文件存在且读得出内容但解析失败」
+    时隔离（v0.17.6 B-M1，调用时机见 init 内说明）。
+
+    IO 级失败（目录/权限不足）不隔离：无法判断内容，保持「降级明文」
+    的旧契约（test_crypto_status_degraded_when_key_unreadable）。
+    探测在 _key_lock 内进行（与 _get_key 的首次加载互斥）；init 调用
+    频率极低，锁开销可忽略，不设锁外快速路径（mypy 会按函数入口收窄
+    全局变量，双重检查会被误判 unreachable——同 _load_key_locked 的
+    既有注释）。
+    """
+    with _key_lock:
+        if _key is not None:  # 密钥已缓存在内存，文件状态与本进程无关
+            return
+        if _key_path is None or not _key_path.exists():
+            return
+        key = b""
+        try:
+            key = bytes.fromhex(_key_path.read_text(encoding="ascii").strip())
+        except OSError:
+            return  # IO 级失败：不隔离，留给 _load_key_locked 走降级契约
+        except ValueError:
+            pass  # 非 hex / 非法编码（UnicodeDecodeError 是其子类）→ 损坏
+        if len(key) == 32:
+            return  # 文件完好
+        _quarantine_corrupt_key()
+
+
+def _quarantine_corrupt_key() -> None:
+    """把损坏的密钥文件改名保留取证（v0.17.6 B-M1）。
+
+    改名为 secret.key.corrupt-<时间戳>-<随机后缀>：原文件留给用户取证
+    （排查损坏原因 / 尝试找回密钥片段），同时让主路径看到「文件不存在」
+    → 生成新密钥并置 _key_generated=True → 容器 M-1 审计链自动警示
+    「历史密文不可恢复」。改名失败不阻断：调用方仍会生成新密钥。
+    """
+    if _key_path is None or not _key_path.exists():
+        return
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = _key_path.with_name(
+        f"{_key_path.name}.corrupt-{stamp}-{uuid.uuid4().hex[:6]}")
+    try:
+        os.replace(_key_path, target)
+        logger.critical("加密密钥文件已损坏，隔离为 %s 并准备生成新密钥；"
+                        "历史加密内容将无法恢复", target)
+    except OSError:
+        logger.critical("加密密钥文件 %s 已损坏且无法隔离（权限不足？），"
+                        "将直接生成新密钥；历史加密内容将无法恢复", _key_path)
+
+
+def _write_key_atomic(key: bytes) -> None:
+    """原子落盘密钥（v0.17.6 B-M1）。
+
+    此前 write_text 非原子：写入中途崩溃恰好造成「文件存在但截断」的
+    危险态（即 B-M1 要处理的损坏场景之一）。改为：同目录 tmp 文件写入
+    → flush + fsync → os.replace 原子改名 → chmod 0o600。
+    """
+    if _key_path is None:
+        return
+    tmp = _key_path.with_name(f"{_key_path.name}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write(key.hex())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, _key_path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    # 仅 POSIX 生效；Windows 上 chmod 近似空操作（只清只读位），
+    # 文件保护依赖用户目录 ACL——保持调用以兼容 POSIX 部署。
+    with contextlib.suppress(OSError):
+        os.chmod(_key_path, 0o600)
 
 
 def _get_key() -> bytes | None:
@@ -63,27 +153,43 @@ def _load_key_locked() -> None:
 
     独立成函数而非内联双重检查：mypy 会按上方快速路径把全局 _key 收窄为
     None，将跨线程的双重检查误判为 unreachable。
+
+    v0.17.6（B-M1）：区分「文件不存在」（首次生成，现状保留）与「文件
+    存在但内容损坏」——后者不再静默吞异常降级明文（历史密文已不可恢复，
+    用户却看不到「历史密文不可恢复」警示，因为审计链依赖
+    _key_generated 置位）：隔离损坏文件保留取证 → 生成新密钥 → 置
+    _key_generated，让 M-1 审计链（探测历史密文 → UI 横幅）自动生效。
+    读取的 IO 级失败（目录/权限）仍按旧契约降级明文。
     """
     global _key, _warned, _key_generated
     if _key is not None:  # 双重检查：等锁期间可能已被其他线程生成
         return
     if _key_path is None:
         return
+    if _key_path.exists():
+        key = b""
+        try:
+            key = bytes.fromhex(_key_path.read_text(encoding="ascii").strip())
+        except OSError:
+            # IO 级失败无法判断内容（密钥路径是目录/权限不足等）：
+            # 保持旧降级契约——本次运行明文存储并告警
+            logger.exception("加密密钥文件读取失败，本次运行降级为明文存储")
+            _warned = True
+            return
+        except ValueError:
+            pass  # 非 hex / 非法编码（UnicodeDecodeError 是其子类）→ 损坏
+        if len(key) == 32:
+            _key = key
+            return
+        # 内容损坏（非 hex / 非法编码 / 长度异常）：隔离取证后走下方
+        # 生成新密钥路径（_key_generated 置位 → 审计链探测历史密文）
+        _quarantine_corrupt_key()
     try:
-        if _key_path.exists():
-            _key = bytes.fromhex(
-                _key_path.read_text(encoding="ascii").strip())
-        else:
-            _key = AESGCM.generate_key(bit_length=256)
-            _key_generated = True  # v0.17.5（M-1）：供启动审计探测历史密文
-            _key_path.parent.mkdir(parents=True, exist_ok=True)
-            _key_path.write_text(_key.hex(), encoding="ascii")
-            # 仅 POSIX 生效；Windows 上 chmod 近似空操作（只清只读位），
-            # 文件保护依赖用户目录 ACL——保持调用以兼容 POSIX 部署。
-            with contextlib.suppress(OSError):
-                os.chmod(_key_path, 0o600)
-        if len(_key) != 32:
-            raise ValueError("密钥长度异常")
+        # 首次生成，或损坏密钥隔离后的重新生成
+        _key = AESGCM.generate_key(bit_length=256)
+        _key_generated = True  # v0.17.5（M-1）：供启动审计探测历史密文
+        _key_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_key_atomic(_key)
     except Exception:
         logger.exception("加密密钥加载/生成失败，本次运行降级为明文存储")
         _warned = True
@@ -112,6 +218,26 @@ def encrypt(plaintext: str) -> str:
         return plaintext
 
 
+def _count_decrypt_failure() -> None:
+    """记录一次解密失败（v0.17.6 H-1b，供导出/备份完整性校验）。"""
+    global _decrypt_failures
+    with _failures_lock:
+        _decrypt_failures += 1
+
+
+def take_decrypt_failures() -> int:
+    """读取并清零解密失败计数（v0.17.6 H-1b）。
+
+    导出/备份路径在构建数据前调用一次（清掉历史残留），构建完成后再
+    调用一次：非零即存在解不开的历史密文，应中止导出而非产出空内容备份。
+    """
+    global _decrypt_failures
+    with _failures_lock:
+        n = _decrypt_failures
+        _decrypt_failures = 0
+    return n
+
+
 def decrypt(value: str) -> str:
     """解密；无 enc:v1: 前缀的值原样返回（明文兼容）。"""
     if not value:
@@ -120,12 +246,14 @@ def decrypt(value: str) -> str:
         return value
     key = _get_key()
     if key is None:
+        _count_decrypt_failure()  # v0.17.6 H-1b：密文在但密钥不可用
         return ""
     try:
         raw = base64.b64decode(value[len(_PREFIX):])
         return AESGCM(key).decrypt(raw[:12], raw[12:], None).decode("utf-8")
     except Exception:
         logger.warning("解密失败（密钥不匹配或数据损坏），按空内容处理")
+        _count_decrypt_failure()  # v0.17.6 H-1b：密钥不匹配/数据损坏
         return ""
 
 
@@ -142,7 +270,7 @@ def ensure_key() -> None:
 
 
 def was_key_newly_generated() -> bool:
-    """当前密钥是否为本次进程新生成（此前 secret.key 不存在）。"""
+    """当前密钥是否为本次进程新生成（此前 secret.key 不存在或损坏被隔离）。"""
     return _key_generated
 
 

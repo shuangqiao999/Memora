@@ -173,6 +173,10 @@ export default function UserProfileCard({
   };
 
   const saveEdit = async () => {
+    // v0.17.6（F-L7）：保存编辑防重入——双击会重复提交 patchProfile
+    // （同卡其余操作均有 busy 守卫，唯编辑保存遗漏）
+    if (busy) return;
+    setBusy(true);
     const item_edits = Object.entries(draftItems)
       .filter(([, text]) => (text || "").trim())
       .map(([id, text]) => ({ id, text: text.trim() }));
@@ -187,6 +191,8 @@ export default function UserProfileCard({
       await load();
     } catch (e) {
       showToast("err", (e as Error).message);
+    } finally {
+      setBusy(false);
     }
   };
 

@@ -30,34 +30,62 @@ def _get_data_dir() -> Path:
     return _get_root() / "data"
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_int(name: str, default: int,
+             lo: int | None = None, hi: int | None = None) -> int:
     """环境变量整数解析：值非法回退默认并告警（v0.17.5）。
 
     此前裸 int(os.getenv(...))：环境变量手误（如 MEMORA_PORT=abc）
     会让整个应用在 import 阶段崩溃，用户无从知晓原因。
+
+    v0.17.6（B-L16）：lo/hi 提供范围钳制——越界值钳到边界并告警：
+    格式防线只防手误不防语义非法（MEMORA_MEMORY_TOPK=-1 会让 SQL
+    LIMIT 无限制、MEMORA_PORT=99999 会让启动崩溃），有界参数须同时
+    防「合法但非法语义」的值。
     """
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
         logger.warning("环境变量 %s=%r 不是合法整数，回退默认值 %d",
                        name, raw, default)
         return default
+    if lo is not None and value < lo:
+        logger.warning("环境变量 %s=%r 低于下限 %d，钳制为 %d",
+                       name, raw, lo, lo)
+        return lo
+    if hi is not None and value > hi:
+        logger.warning("环境变量 %s=%r 高于上限 %d，钳制为 %d",
+                       name, raw, hi, hi)
+        return hi
+    return value
 
 
-def _env_float(name: str, default: float) -> float:
-    """环境变量浮点解析：值非法回退默认并告警（同 _env_int 理由）。"""
+def _env_float(name: str, default: float,
+               lo: float | None = None, hi: float | None = None) -> float:
+    """环境变量浮点解析：值非法回退默认并告警（同 _env_int 理由）。
+
+    lo/hi 范围钳制语义同 _env_int（v0.17.6 B-L16）。
+    """
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
     try:
-        return float(raw)
+        value = float(raw)
     except ValueError:
         logger.warning("环境变量 %s=%r 不是合法数值，回退默认值 %s",
                        name, raw, default)
         return default
+    if lo is not None and value < lo:
+        logger.warning("环境变量 %s=%r 低于下限 %s，钳制为 %s",
+                       name, raw, lo, lo)
+        return lo
+    if hi is not None and value > hi:
+        logger.warning("环境变量 %s=%r 高于上限 %s，钳制为 %s",
+                       name, raw, hi, hi)
+        return hi
+    return value
 
 
 class MemoraConfig:
@@ -68,21 +96,30 @@ class MemoraConfig:
         self.data_dir = _get_data_dir()
         self.db_path = Path(os.getenv("MEMORA_DB", str(self.data_dir / "memora.db")))
         self.host = os.getenv("MEMORA_HOST", "127.0.0.1")
-        self.port = _env_int("MEMORA_PORT", 8700)
+        # 端口越界（如 99999）会让 uvicorn 启动崩溃——钳到合法区间（B-L16）
+        self.port = _env_int("MEMORA_PORT", 8700, lo=1, hi=65535)
 
         # ── 记忆检索与注入（设计书 §8.2：默认最多注入 5-8 条）──
-        self.memory_top_k = _env_int("MEMORA_MEMORY_TOPK", 6)
-        self.memory_min_confidence = _env_float("MEMORA_MEMORY_MIN_CONF", 0.5)
+        # top_k 进 SQL LIMIT：-1 = 无限制全量注入、0 = 恒空——钳 1..100
+        self.memory_top_k = _env_int("MEMORA_MEMORY_TOPK", 6, lo=1, hi=100)
+        # 置信度语义域 0..1：越界值会让过滤恒真/恒假（B-L16）
+        self.memory_min_confidence = _env_float(
+            "MEMORA_MEMORY_MIN_CONF", 0.5, lo=0.0, hi=1.0)
         # 记忆注入的最低相关性打分（0-1），低于此值不注入，避免上下文污染
-        self.memory_min_score = _env_float("MEMORA_MEMORY_MIN_SCORE", 0.08)
+        self.memory_min_score = _env_float(
+            "MEMORA_MEMORY_MIN_SCORE", 0.08, lo=0.0, hi=1.0)
 
         # ── 语义检索（混合检索：sqlite-vec 向量索引 + RRF 融合）──
-        # 向量 KNN 取回的候选数（再经有效性与距离阈值过滤后参与融合）
-        self.vector_top_k = _env_int("MEMORA_VECTOR_TOPK", 24)
-        # 余弦距离阈值（0-2）：超过视为语义不相关，直接排除
-        self.vector_max_distance = _env_float("MEMORA_VECTOR_MAX_DISTANCE", 0.62)
-        # RRF（Reciprocal Rank Fusion）融合常数，学术标准值 60
-        self.rrf_k = _env_int("MEMORA_RRF_K", 60)
+        # 向量 KNN 取回的候选数（再经有效性与距离阈值过滤后参与融合）；
+        # 负值/0 会让 KNN 恒空、检索退化（B-L16）
+        self.vector_top_k = _env_int("MEMORA_VECTOR_TOPK", 24, lo=1, hi=1000)
+        # 余弦距离阈值（0-2）：超过视为语义不相关，直接排除；-1 之类
+        # 越界值会让检索恒空（B-L16）
+        self.vector_max_distance = _env_float(
+            "MEMORA_VECTOR_MAX_DISTANCE", 0.62, lo=0.0, hi=2.0)
+        # RRF（Reciprocal Rank Fusion）融合常数，学术标准值 60；负值参与
+        # 1/(k+rank+1) 融合公式有除零/负分风险（B-L16）
+        self.rrf_k = _env_int("MEMORA_RRF_K", 60, lo=0)
         # Embedding 调用超时（秒）与回填批大小
         self.embed_timeout = _env_float("MEMORA_EMBED_TIMEOUT", 10.0)
         self.embed_batch_size = _env_int("MEMORA_EMBED_BATCH", 16)
@@ -91,8 +128,9 @@ class MemoraConfig:
         # 图谱节点上限（按时间取最近的已确认记忆，防止大规模渲染卡顿）
         self.graph_max_nodes = _env_int("MEMORA_GRAPH_MAX_NODES", 160)
         # 相似度边阈值（余弦距离 0-2）：小于等于此值连边；0.5 ≈ 相似度 0.5
+        # （越界钳制同 vector_max_distance，B-L16）
         self.graph_edge_max_distance = _env_float(
-            "MEMORA_GRAPH_EDGE_DISTANCE", 0.5)
+            "MEMORA_GRAPH_EDGE_DISTANCE", 0.5, lo=0.0, hi=2.0)
         # 每个节点最多保留的最近邻边数（控制图密度，避免毛线球）
         self.graph_max_edges_per_node = _env_int(
             "MEMORA_GRAPH_EDGES_PER_NODE", 4)

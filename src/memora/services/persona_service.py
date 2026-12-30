@@ -28,6 +28,107 @@ from .intimacy_service import level_for
 
 logger = logging.getLogger(__name__)
 
+# ── 人格补丁叶字段校验（v0.17.6 A-M1：从 routes 下沉到服务层，单一维护点）──
+# 设计书 §7.1 schema 的 API 边界校验。这些字段被提示词编译与各后台流程消费
+# ——脏值（如 humor_level="high"）一旦落库会污染后续每一轮聊天且跨重启持久。
+# 所有写路径（PATCH /persona、AI 提议采纳）统一经 validate_persona_patch，
+# 绝不让非法数据进入存储。兼容两种补丁格式：点号叶键与节级嵌套字典。
+_PERSONA_LEAF_TYPES: dict[str, tuple] = {
+    "stable_traits.ai_name": (str,),
+    "stable_traits.address_style": (str,),
+    "stable_traits.tone": (str,),
+    "stable_traits.humor_level": (int,),
+    "stable_traits.directness": (int,),
+    "stable_traits.empathy_style": (str,),
+    "user_preferences.preferred_name": (str,),
+    "user_preferences.disliked_topics": (list,),
+    "user_preferences.preferred_response_length": (str,),
+    "user_preferences.advice_preference": (str,),
+    "memory_summary.key_facts": (list,),
+    "memory_summary.recent_events": (list,),
+    "memory_summary.active_concerns": (list,),
+    "boundaries.forbidden_topics": (list,),
+    "boundaries.no_memory_topics": (list,),
+    "boundaries.crisis_policy": (str,),
+    "safety.minor_flag": (bool,),
+    "safety.vulnerability_flag": (bool,),
+    "safety.dependency_risk": (str,),
+    "style_rules.do": (list,),
+    "style_rules.dont": (list,),
+    "style_rules.fallback_phrases": (list,),
+    "source_refs.memory_ids": (list,),
+    "source_refs.message_ids": (list,),
+}
+# apply_patch 忽略的系统字段（校验同样放行，保持行为一致）
+_PERSONA_SYSTEM_KEYS = frozenset(
+    ("version", "persona_id", "user_id", "updated_at"))
+
+# no_memory_topics 元素限制（v0.17.6 A-M3）：元素必须为非空 str 且单项限长。
+# 元素为 int/dict 时消费点会抛 TypeError——人格编译的「、".join(no_mem)」与
+# 记忆抽取的话题过滤「t in content」——全站聊天瘫痪。三个写入口
+# （PATCH /settings、PATCH /persona、备份导入）统一用本校验。
+TOPIC_MAX_LEN = 50
+
+
+def is_valid_topic_list(value: Any) -> bool:
+    """话题列表是否合法：list 且全元素为非空 str、单项 ≤ TOPIC_MAX_LEN。"""
+    return isinstance(value, list) and all(
+        isinstance(t, str) and bool(t.strip()) and len(t) <= TOPIC_MAX_LEN
+        for t in value)
+
+
+def _check_topic_list(path: str, value: Any) -> None:
+    if not is_valid_topic_list(value):
+        raise ValueError(
+            f"人格字段 {path} 的元素须为非空字符串"
+            f"（单项 ≤ {TOPIC_MAX_LEN} 字）")
+
+
+def _check_persona_leaf(path: str, value: Any, expected: tuple) -> None:
+    if expected == (int,):
+        # bool 是 int 的子类，显式拒绝（True 不是合法的幽默等级）
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"人格字段 {path} 应为整数")
+        return
+    if expected == (list,):
+        if not isinstance(value, list):
+            raise ValueError(f"人格字段 {path} 应为列表")
+        return
+    if not isinstance(value, expected):
+        raise ValueError(
+            f"人格字段 {path} 类型不符：应为 {expected[0].__name__}")
+
+
+def validate_persona_patch(patch: dict[str, Any]) -> None:
+    """校验人格补丁的键与值类型；非法抛 ValueError（路由层转 400）。
+
+    v0.17.6（A-M1）：从 routes 下沉——提议采纳路径同样必须过此校验，
+    否则绕过 API 边界的脏值可经 apply_patch 任意点号路径落库。
+    v0.17.6（A-M3）：boundaries.no_memory_topics 追加元素级校验。
+    """
+    for key, value in patch.items():
+        if key in _PERSONA_SYSTEM_KEYS:
+            continue
+        if "." in key:
+            expected = _PERSONA_LEAF_TYPES.get(key)
+            if expected is None:
+                raise ValueError(f"未知的人格字段：{key}")
+            _check_persona_leaf(key, value, expected)
+            if key == "boundaries.no_memory_topics":
+                _check_topic_list(key, value)
+        elif isinstance(value, dict):
+            for leaf, v in value.items():
+                path = f"{key}.{leaf}"
+                expected = _PERSONA_LEAF_TYPES.get(path)
+                if expected is None:
+                    raise ValueError(f"未知的人格字段：{path}")
+                _check_persona_leaf(path, v, expected)
+                if path == "boundaries.no_memory_topics":
+                    _check_topic_list(path, v)
+        else:
+            raise ValueError(f"非法的人格补丁：{key} 应为对象或点号字段")
+
+
 _TONE_MAP = {"warm": "温暖", "calm": "沉稳", "playful": "活泼", "concise": "简洁"}
 _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 _EMPATHY_MAP = {"validating": "先验证情绪再回应", "practical": "偏重实际建议",
@@ -247,11 +348,15 @@ class PersonaService:
         parts.append(self._intimacy_line(intimacy_row))
 
         # 7. 禁止事项与边界
+        # v0.17.6（A-M3）：防御性过滤非 str 元素——历史脏数据（写入口校验
+        # 落地前落库的 int/dict 元素）不得让提示词编译抛 TypeError 瘫掉聊天
         boundary_lines = ["【边界】"]
-        forbidden = bd.get("forbidden_topics") or []
+        forbidden = [t for t in (bd.get("forbidden_topics") or [])
+                     if isinstance(t, str)]
         if forbidden:
             boundary_lines.append("绝不主动提及或深挖这些话题：" + "、".join(forbidden))
-        no_mem = bd.get("no_memory_topics") or []
+        no_mem = [t for t in (bd.get("no_memory_topics") or [])
+                  if isinstance(t, str)]
         if no_mem:
             boundary_lines.append("这些话题不要记入长期记忆：" + "、".join(no_mem))
         if bd.get("crisis_policy") == "strict":
@@ -508,6 +613,13 @@ class PersonaService:
             top = field_path.split(".")[0]
             if top not in PERSONA_SECTIONS:
                 continue
+            # v0.17.6（A-M1）：生成侧按叶字段白名单 + 值类型过滤——脏提议
+            # （未知字段/类型不符/no_memory_topics 非法元素）在生成源头拦截，
+            # 不等采纳时才暴露（采纳侧另有校验兜底，双保险）
+            try:
+                validate_persona_patch({field_path: value})
+            except ValueError:
+                continue
             if top in locked_sections:
                 continue
             if get_by_path(persona, field_path) == value:
@@ -542,6 +654,26 @@ class PersonaService:
         sug = next((s for s in pending if s.get("id") == suggestion_id), None)
         if not sug:
             return None
+        # v0.17.6（A-M1）：采纳前校验——提议由 LLM 生成，历史脏提议（或经
+        # 生成侧过滤前落库的残留）若 field/value 非法，会经 apply_patch 的
+        # 任意点号路径写入存储，消费点（如 compile 的「、".join(no_memory_topics)」）
+        # 随即每轮聊天必崩。非法即拒绝采纳：提议移出待确认、审计记录拒绝
+        # 原因，并抛 ValueError 由路由层转 400（用户可见、可重试/忽略）。
+        try:
+            validate_persona_patch(
+                {str(sug.get("field", "")): sug.get("value")})
+        except ValueError as e:
+            new_pending = [s for s in pending
+                           if s.get("id") != suggestion_id]
+            self._store.save_profile(profile["persona"], user_id=user_id,
+                                     locked_fields=profile.get("locked_fields"),
+                                     pending=new_pending)
+            self._audit.add("persona.suggestion_invalid",
+                            object_type="persona", object_id=suggestion_id,
+                            detail={"field": sug.get("field"),
+                                    "reason": str(e)[:200]})
+            logger.warning("拒绝采纳非法人格提议 %s：%s", suggestion_id, e)
+            raise ValueError(f"提议数据非法，已拒绝采纳：{e}") from e
         patch = {sug["field"]: sug["value"]}
         result = self.update_by_user(
             patch, user_id=user_id,

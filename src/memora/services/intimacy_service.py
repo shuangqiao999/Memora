@@ -54,6 +54,7 @@ class IntimacyService:
         sessions,
         llm_factory: Callable[[], LLMClient | None],
         settings=None,
+        persona_provider: Callable[[], str] | None = None,
     ) -> None:
         self._store = store
         self._sessions = sessions
@@ -61,6 +62,11 @@ class IntimacyService:
         # v0.17.2（M2）：全局设置存储（evaluate 执行期复查 memory_enabled
         # 用）；可选——不传时仅复查会话级 memory_disabled。
         self._settings = settings
+        # v0.17.6（A-L6）：激活人格提供器——会话 persona_id 缺失时的回退
+        # 与编排器/worker/主动关心对齐（一律回退激活人格；此前硬编码
+        # "local"，与其余路径「激活人格」口径不一致）。可选——不传时
+        # 保持旧行为回退 "local"。
+        self._persona_provider = persona_provider
 
     async def evaluate(self, session_id: str) -> dict | None:
         """评估某会话最近聊天窗口并追加结果；无法评估时返回 None。
@@ -80,7 +86,11 @@ class IntimacyService:
         if self._settings is not None and \
                 not self._settings.get("memory_enabled", True):
             return None
-        pid = str(session.get("persona_id") or "local")
+        # v0.17.6（A-L6）：人格回退口径对齐——会话 persona_id 缺失/为空时
+        # 回退激活人格（与编排器/worker 一致），而非硬编码 "local"
+        pid = str(session.get("persona_id") or "") \
+            or (self._persona_provider() if self._persona_provider
+                else "local")
         messages = self._sessions.get_messages(session_id,
                                                limit=_WINDOW_MESSAGES)
         lines: list[str] = []

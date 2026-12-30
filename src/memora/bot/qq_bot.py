@@ -43,10 +43,25 @@ _SEEN_LIMIT = 256
 # 回复生成全局并发上限（v0.17.5 M-6）：按会话分锁后不同会话可并发生成，
 # 信号量兜底防止齐发请求压垮本地模型 / 网关（QQ 场景并发天然低，3 足够）
 _GEN_CONCURRENCY = 3
-# 会话锁表容量上限：防止长期运行无限增长；淘汰时只动空闲锁
+# 会话锁表容量上限：防止长期运行无限增长；淘汰判据见 _session_lock
+# （v0.17.6 Q-M1：不依赖 locked()，还须不在活跃集合——有 waiter 的锁
+# 在「A 释放→B 恢复」窗口内 locked() 为 False，仅凭它会误删）
 _SESSION_LOCK_LIMIT = 64
 # 单条消息最多理解的图片数（防止一次多图耗尽 token；超出部分明示告知）
 _MAX_IMAGES_PER_MSG = 3
+# 主动推送单分片等待上限（秒；v0.17.6 Q-M4）：SDK 默认 HTTP 超时 5s，
+# 15s ≈ 3 倍预算，覆盖一次慢往返；推送跑在调用方线程池，再长只是白占
+# 线程额度。超时按「结果未知」处理（请求可能已到达平台并被投递），
+# 绝不降级重发（见 push_message 的 outcome="unknown" 审计）。
+_SEND_TIMEOUT = 15.0
+# 消息处理失败时的兜底回复（v0.17.6 Q-M3）：让用户感知失败而非静默丢失；
+# 文案不含任何消息内容，可安全发送
+_FALLBACK_REPLY = ("我这条消息处理时出了点小状况，没能正常回复~"
+                   "麻烦稍后再给我发一次好吗？")
+
+
+class _GenerationChangedError(Exception):
+    """推送途中机器人重启（代际变化）：旧实例放弃剩余分片（v0.17.6 Q-L2）。"""
 
 # QQ 系统表情标记（平台直接放在正文里）：
 #   <faceType=1,faceId="311",ext="eyJ0ZXh0Ijoi...In0=">
@@ -185,10 +200,20 @@ class QQBotSettings:
     @classmethod
     def from_dict(cls, data: object) -> QQBotSettings:
         data = data if isinstance(data, dict) else {}
+        # 严格布尔解析（v0.17.6 Q-L8）：bool("false") 为 True，旧实现
+        # bool(...) 会把字符串 "false" 误判为启用；仅认真正的 bool，
+        # 其他值按禁用处理并告警（配置由程序写入，非 bool 属低概率边角）。
+        enabled_raw = data.get("enabled", False)
+        if isinstance(enabled_raw, bool):
+            enabled = enabled_raw
+        else:
+            logger.warning("qq_bot.enabled 不是布尔值（%r），按禁用处理",
+                           enabled_raw)
+            enabled = False
         return cls(
             app_id=str(data.get("app_id", "")),
             app_secret=str(data.get("app_secret", "")),
-            enabled=bool(data.get("enabled", False)),
+            enabled=enabled,
         )
 
 
@@ -210,6 +235,10 @@ def save_qq_settings(data_dir: str | Path, s: QQBotSettings) -> None:
 # 会话 ID 只是 openid 的 sha1（不可逆），故单独存明文映射——仅为平台
 # 标识符、非聊天内容，随 memora_config.json 只存本机。
 _TARGETS_KEY = "qq_push_targets"
+# 映射容量上限（v0.17.6 Q-M5）：targets 只增不减会让配置文件持续膨胀；
+# 超限时按「最近最少使用」淘汰（JSON 保留写入顺序，更新即挪到队尾）。
+# 256 远高于真实活跃会话规模；被淘汰的会话再次来消息时自动重新记录。
+_PUSH_TARGETS_LIMIT = 256
 
 
 def load_push_targets(data_dir: str | Path) -> dict:
@@ -220,7 +249,13 @@ def load_push_targets(data_dir: str | Path) -> dict:
 
 def remember_push_target(data_dir: str | Path, session_id: str,
                          kind: str, openid: str) -> None:
-    """记录/更新会话的推送目标；无变化不写盘。失败不阻断消息处理。"""
+    """记录/更新会话的推送目标；无变化不写盘。失败不阻断消息处理。
+
+    v0.17.6（Q-M5）：本函数是「整份 JSON 读 + 共用读-改-写锁 + 整份写」
+    的阻塞 I/O——主线程持锁写盘期间 bot 事件循环停摆（botpy 心跳/重连
+    同循环，极端情况诱发断连）。调用方（bot 事件循环）必须经
+    ``asyncio.to_thread`` 调度，不得在循环上直接调用。
+    """
     try:
         # 整体持读-改-写锁（v0.17.2）：与主循环保存模型配置并发时不以旧快照
         # 覆盖对方的更新（丢配置方向不可自愈，必须串行化整个读-改-写）。
@@ -233,7 +268,13 @@ def remember_push_target(data_dir: str | Path, session_id: str,
             if (isinstance(cur, dict) and cur.get("kind") == kind
                     and cur.get("openid") == openid):
                 return
+            # v0.17.6（Q-M5）：先删再插 = 挪到表尾（最近使用）；超限时
+            # 从队首淘汰最久未用者，配置文件不再无限膨胀（JSON 读出的
+            # 普通 dict 保留写入顺序，popitem 无 last 参数可用）。
+            targets.pop(session_id, None)
             targets[session_id] = {"kind": kind, "openid": openid}
+            while len(targets) > _PUSH_TARGETS_LIMIT:
+                del targets[next(iter(targets))]
             raw[_TARGETS_KEY] = targets
             _save_raw(data_dir, raw)
     except Exception:
@@ -348,6 +389,15 @@ def _make_client(runner: QQBotRunner) -> Any:
         async def on_c2c_message_create(self, message: Any) -> None:
             await runner.handle_c2c_message(message)
 
+        async def on_error(self, event_method: str, *args: Any,
+                           **kwargs: Any) -> None:
+            # v0.17.6（Q-M3）：fork 默认实现只有 traceback.print_exc()——
+            # 不走 logging（logmask 脱敏不生效）、冻结模式无文件输出，
+            # 事件处理异常可能零痕迹。接入 logger 至少留下脱敏后的痕迹；
+            # 只记事件名不记参数（参数可能携带消息正文）。消息处理管道
+            # 自身另有顶层兜底（见 _handle_message），此处是最后防线。
+            logger.exception("QQ 事件处理异常：%s", event_method)
+
     return MemoraBot()
 
 
@@ -380,7 +430,10 @@ class QQBotRunner:
     回复不再拖累其他会话的消息）；全局信号量（``_GEN_CONCURRENCY``）
     限制同时在生成的请求数，避免多会话齐发压垮本地模型 / 网关。此前为
     全局一把锁串行所有回复：任一用户的长回复（上限 180s）会让其他所有
-    用户排队干等。
+    用户排队干等。v0.17.6（Q-M2）：锁的范围从「生成+发送」扩大为
+    「媒体处理+生成+发送」整体——否则慢媒体处理（图片下载+理解，最坏
+    分钟级）在锁外跑，同会话后到的纯文本消息会插队先回复（顺序颠倒、
+    上下文时序倒挂）。
     """
 
     def __init__(self, services: Any) -> None:
@@ -401,6 +454,15 @@ class QQBotRunner:
         # 还会用旧凭据身份补发一条迟到的回复）。
         self._generation = 0
         self._seen: OrderedDict[str, None] = OrderedDict()
+        # v0.17.6（Q-M1）：显式活跃会话标记（session_id → 正在处理/排队
+        # 的消息数，引用计数）。asyncio.Lock.locked() 只看 _locked 不看
+        # waiter——A 释放锁唤醒 B 的窗口内 locked() 为 False 而 B 仍是
+        # waiter，锁表淘汰仅凭 locked() 会误删「有 waiter 的锁」→ B 持
+        # 孤儿锁执行、同会话新消息另建锁 → 同会话并发（消息交错/上下文
+        # 互串/分片穿插）。取锁前置位、退出后清除（引用计数：同会话可
+        # 有多条消息同时排队在同一把锁上，任一条退出不得清掉其他等待者
+        # 的标记）；随锁表在重启时一同重置。
+        self._active_sessions: dict[str, int] = {}
         self.last_error = ""
         self.started_at = ""
 
@@ -418,7 +480,8 @@ class QQBotRunner:
 
     def _audit_push(self, session_id: str, kind: str, openid: str,
                     ok: bool, reason: str = "", error_type: str = "",
-                    via: str = "", sent_chunks: int = 0) -> None:
+                    via: str = "", sent_chunks: int = 0,
+                    outcome: str = "") -> None:
         """QQ 主动推送结果写入审计日志（v0.12.1 诊断增强）。
 
         尽力而为：审计写入失败只记 debug，绝不影响推送返回值与主流程。
@@ -427,6 +490,8 @@ class QQBotRunner:
         另记平台错误描述（reason）与异常类型（error_type）。
         sent_chunks（v0.17.5 M-6）：部分成功后失败时已发出的分片数——
         用户侧看到「半截消息」而审计只记失败原因无从对账，必须记录。
+        outcome（v0.17.6 Q-M4）："unknown"=结果未知（超时，请求可能已
+        到达平台）——与「确定未发出」区分，解释为何不降级重发。
         """
         detail: dict = {"kind": kind or "?",
                         "openid": (openid[:8] + "…") if openid else ""}
@@ -438,6 +503,8 @@ class QQBotRunner:
                 detail["error_type"] = error_type
             if sent_chunks > 0:
                 detail["sent_chunks"] = sent_chunks
+            if outcome:
+                detail["outcome"] = outcome
         try:
             self._svc.audit.add(
                 "qq.push.sent" if ok else "qq.push.failed",
@@ -445,6 +512,54 @@ class QQBotRunner:
                 detail=detail, actor="system")
         except Exception:
             logger.debug("QQ 推送审计写入失败（不影响推送）")
+
+    def _audit_message_failed(self, object_id: str, kind: str, openid: str,
+                              error: Exception) -> None:
+        """消息处理失败落审计（v0.17.6 Q-M3）：与推送审计对称，杜绝零痕迹。
+
+        detail 只记错误类型/摘要与脱敏 openid，绝不落消息正文。尽力而为：
+        写入失败只记 debug，不影响兜底回复。
+        """
+        try:
+            self._svc.audit.add(
+                "qq.message.failed",
+                object_type="qq_session", object_id=object_id,
+                detail={"kind": kind or "?",
+                        "openid": (openid[:8] + "…") if openid else "",
+                        "error_type": type(error).__name__,
+                        "reason": str(error)[:200]},
+                actor="system")
+        except Exception:
+            logger.debug("QQ 消息处理失败审计写入失败（不影响主流程）")
+
+    def _audit_reply_failed(self, session_id: str, sent_chunks: int,
+                            error: Exception) -> None:
+        """被动回复发送失败落审计（v0.17.6 Q-L4）：与推送路径对称。
+
+        detail 记已发分片数与错误类型/摘要，绝不落消息正文（logmask 只
+        覆盖日志输出，审计入库文本须自律脱敏）。
+        """
+        try:
+            self._svc.audit.add(
+                "qq.reply.failed",
+                object_type="qq_session", object_id=session_id,
+                detail={"sent_chunks": sent_chunks,
+                        "error_type": type(error).__name__,
+                        "reason": str(error)[:200]},
+                actor="system")
+        except Exception:
+            logger.debug("QQ 回复失败审计写入失败（不影响主流程）")
+
+    async def _fallback_reply(self, message: Any) -> None:
+        """处理异常时的尽力兜底回复（v0.17.6 Q-M3）。
+
+        让用户感知「这条消息没被处理好」而非静默丢失；兜底发送本身再
+        失败则只记日志（不再升级处理，避免异常风暴）。
+        """
+        try:
+            await message.reply(content=_FALLBACK_REPLY)
+        except Exception:  # noqa: BLE001
+            logger.exception("QQ 兜底回复发送失败（仅记日志）")
 
     def _send_chunk(self, client: Any, loop: Any, kind: str, openid: str,
                     chunk: str, wakeup: bool) -> None:
@@ -473,9 +588,19 @@ class QQBotRunner:
         # v0.17.5（M-6）：失败/超时取消 future——此前协程悬在（可能已关闭
         # 的）循环里无人认领，解释器退出时报 "coroutine was never
         # awaited"；取消后若协程尚未开始执行则由循环干净回收。
-        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        # v0.17.6（Q-L1）：run_coroutine_threadsafe 自身也会失败（loop 已
+        # 关闭 → RuntimeError）——此时协程从未被调度，显式 close() 防
+        # "never awaited" 泄漏；整段包 try，失败原样上抛。
         try:
-            fut.result(timeout=15)
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        except BaseException:
+            coro.close()
+            raise
+        # 超时预算（v0.17.6 Q-M4③）：_SEND_TIMEOUT=15s ≈ SDK 默认 HTTP
+        # 超时（5s）的 3 倍，覆盖一次慢往返；超时抛 TimeoutError，由
+        # push_message 按「结果未知」处理（绝不降级重发）。
+        try:
+            fut.result(timeout=_SEND_TIMEOUT)
         except BaseException:
             fut.cancel()
             raise
@@ -488,6 +613,12 @@ class QQBotRunner:
         普通推送。受 QQ 开放平台主动消息能力与频控约束；机器人不在线 /
         无目标 / 平台拒绝一律返回 False 并记日志 + 落审计，绝不抛异常
         （消息已落库，桌面提醒不受影响，不做重试）。
+
+        v0.17.6（Q-M4）：区分「确定未发出」（连接级错误/平台拒绝，可
+        降级换通道）与「结果未知」（超时——请求可能已到达平台并被投递）；
+        结果未知时绝不降级重发（否则用户收到重复消息），直接失败并审计
+        outcome="unknown"。分片循环带 _CHUNK_INTERVAL 节奏（防频控）+
+        每分片复查重启代际（Q-L2）。
         """
         text = (text or "").strip()
         if not text:
@@ -513,14 +644,26 @@ class QQBotRunner:
         channels = ([("wakeup", True), ("normal", False)] if kind == "user"
                     else [("normal", False)])
         chunks = split_chunks(text)
+        gen = self._generation  # v0.17.6 Q-L2：发送途中复查代际
         last_err: Exception | None = None
         last_via = channels[0][0]
         sent = 0  # 最后一次通道尝试已发出的分片数（失败审计用，v0.17.5）
+        outcome_unknown = False  # v0.17.6 Q-M4：结果未知（超时），不重发
         for via, wakeup in channels:
             last_via = via
             sent = 0
             try:
-                for chunk in chunks:
+                for idx, chunk in enumerate(chunks):
+                    # v0.17.6（Q-L2）：每分片前复查代际——推送途中机器人
+                    # 被重启时旧实例立即停手，不再用旧身份发完剩余分片
+                    #（_stop_locked 置空 _client 的兜底只覆盖「尚未开
+                    # 始发送」的窗口）。
+                    if self._generation != gen:
+                        raise _GenerationChangedError("推送途中机器人重启")
+                    if idx:
+                        # v0.17.6（Q-M4①）：分片间节奏（被动回复路径一直
+                        # 有，推送路径此前缺失——多分片连发易触平台频控）
+                        time.sleep(_CHUNK_INTERVAL)
                     self._send_chunk(client, loop, kind, openid, chunk, wakeup)
                     sent += 1
                 logger.info("QQ 主动推送成功（%s %s…，%d 字，通道 %s）",
@@ -528,8 +671,23 @@ class QQBotRunner:
                             len(text), via)
                 self._audit_push(session_id, kind, openid, True, via=via)
                 return True
+            except _GenerationChangedError as e:
+                last_err = e
+                logger.info("QQ 主动推送放弃（机器人已重启，会话 %s…）",
+                            session_id[:8])
+                break
             except Exception as e:
                 last_err = e
+                if isinstance(e, TimeoutError):
+                    # v0.17.6（Q-M4②③）：超时 = 结果未知——请求可能已到达
+                    # 平台并被投递（「结果未知」≠「失败」，fork 侧
+                    # replay_ambiguous_proactive=False 防的就是这个）。
+                    # 降级切通道重发会让用户收到重复消息：直接失败并审计。
+                    outcome_unknown = True
+                    logger.warning("QQ 主动推送结果未知（超时），放弃重发"
+                                   "（会话 %s…，已发 %d 片）",
+                                   session_id[:8], sent)
+                    break
                 if sent > 0:
                     # 已有分片发出：不再切换通道重发（避免重复），直接失败
                     break
@@ -538,7 +696,8 @@ class QQBotRunner:
             session_id, kind, openid, False,
             reason=str(last_err)[:200] if last_err else "未知错误",
             error_type=type(last_err).__name__ if last_err else "",
-            via=last_via, sent_chunks=sent)
+            via=last_via, sent_chunks=sent,
+            outcome="unknown" if outcome_unknown else "")
         return False
 
     # ── 生命周期 ──
@@ -584,6 +743,9 @@ class QQBotRunner:
         self._session_locks_loop = None
         self._gen_sem = None
         self._gen_sem_loop = None
+        # 活跃标记随锁表一同废弃（v0.17.6 Q-M1）：旧循环上的在途处理
+        # 随线程结束清理，新循环从零重建。
+        self._active_sessions = {}
         client = self._client
         # client 尚未就绪（线程刚起步）：最多等 2 秒等它出现
         if client is None and thread is not None and thread.is_alive():
@@ -668,64 +830,104 @@ class QQBotRunner:
             self._seen.popitem(last=False)
         return True
 
+    async def _handle_message(self, message: Any, *, kind: str) -> None:
+        """群聊/私聊消息的统一处理管道（v0.17.6 重构）。
+
+        顺序与理由：
+        1. 去重 _dedup 最前（重复事件不浪费后续任何处理）；
+        2. remember_push_target 经 asyncio.to_thread 调度（Q-M5：整份
+           JSON 读-改-写是阻塞 I/O，不得停摆 bot 事件循环）；
+        3. 会话锁覆盖「媒体处理+生成+发送」整体（Q-M2：否则慢媒体处理
+           ——图片下载+理解，最坏分钟级——在锁外跑，同会话后到的纯文本
+           消息会插队先落库先回复：回复顺序颠倒、历史时序倒挂、后到的
+           上下文看不到先到的图片提问）。权衡：锁持有变长（分钟级）只
+           阻塞同会话后续消息——这是到达顺序正确性的必要代价；
+        4. 顶层兜底（Q-M3）：任何未捕获异常 → 日志 + 审计 + 回滚去重
+           标记（给平台重发留通路）+ 尽力兜底回复，绝不静默丢消息。
+        """
+        mid = str(getattr(message, "id", "") or "")
+        session_id = ""
+        openid = ""
+        try:
+            content = render_face_markers(
+                (getattr(message, "content", "") or "").strip())
+            if kind == "group":
+                openid = str(getattr(message, "group_openid", "") or "")
+            else:
+                author = getattr(message, "author", None)
+                openid = str(getattr(author, "user_openid", "") or "")
+            attachments = extract_attachments(message)
+            if not content and not attachments:
+                return
+            if not openid:
+                return
+            if not self._dedup(mid):
+                return
+            session_id = (session_id_for_group(openid) if kind == "group"
+                          else session_id_for_user(openid))
+            # 记录推送目标（主动关心等无来消息场景需要 openid 发消息）。
+            # v0.17.6（Q-M5）：线程池调度，bot 事件循环不阻塞在磁盘 I/O。
+            await asyncio.to_thread(remember_push_target,
+                                    self._svc.data_dir, session_id,
+                                    kind, openid)
+            # v0.17.6（Q-M1）：取锁前置位活跃标记（引用计数），finally
+            # 清除；锁表淘汰只动「不活跃且未 locked」的锁。
+            self._mark_session_active(session_id)
+            try:
+                async with self._session_lock(session_id):
+                    notes = await self._media_notes(attachments)
+                    parts = ([content] if content else []) + notes
+                    combined = "\n".join(p for p in parts if p)
+                    if not combined:
+                        return
+                    # 日志不写消息正文（v0.5.0 脱敏）：只留标识、长度与附件数
+                    if kind == "group":
+                        logger.info(
+                            "QQ 群消息到达（群 %s…，%d 字，%d 个附件，"
+                            "正文不落日志）",
+                            openid[:8], len(content), len(attachments))
+                    else:
+                        logger.info(
+                            "QQ 私聊消息到达（用户 %s…，%d 字，%d 个附件，"
+                            "正文不落日志）",
+                            openid[:8], len(content), len(attachments))
+                    await self._respond(
+                        message, content=combined,
+                        session_id=session_id,
+                        title=(content or _note_title(notes))[:24])
+            finally:
+                self._unmark_session_active(session_id)
+        except Exception as e:  # noqa: BLE001
+            # v0.17.6（Q-M3）：回滚去重标记——消息未处理完整（大概率未
+            # 落库），给平台重发留通路；否则重发被 _seen 丢弃 → 消息
+            # 永久丢失零痕迹（_media_notes 的「绝不抛异常」承诺此前无
+            # 结构性保证：asr.available()/to_thread 调度等路径未被覆盖）。
+            self._seen.pop(mid, None)
+            logger.exception("QQ %s消息处理异常（已回滚去重标记，可重发）",
+                             "群聊" if kind == "group" else "私聊")
+            self._audit_message_failed(session_id or mid, kind, openid, e)
+            await self._fallback_reply(message)
+
     async def handle_group_message(self, message: Any) -> None:
         """群聊 @ 消息：文本 + 图片/语音附件 → 群专属会话。"""
-        content = render_face_markers(
-            (getattr(message, "content", "") or "").strip())
-        group_openid = getattr(message, "group_openid", "") or ""
-        attachments = extract_attachments(message)
-        if not content and not attachments:
-            return
-        if not group_openid:
-            return
-        if not self._dedup(str(getattr(message, "id", "") or "")):
-            return
-        # 记录推送目标（主动关心等无来消息场景需要 openid 发消息）
-        remember_push_target(self._svc.data_dir,
-                             session_id_for_group(group_openid),
-                             "group", group_openid)
-        notes = await self._media_notes(attachments)
-        parts = ([content] if content else []) + notes
-        combined = "\n".join(p for p in parts if p)
-        if not combined:
-            return
-        # 日志不写消息正文（v0.5.0 脱敏）：只留群标识、长度与附件数
-        logger.info("QQ 群消息到达（群 %s…，%d 字，%d 个附件，正文不落日志）",
-                    group_openid[:8], len(content), len(attachments))
-        await self._respond(
-            message, content=combined,
-            session_id=session_id_for_group(group_openid),
-            title=(content or _note_title(notes))[:24])
+        await self._handle_message(message, kind="group")
 
     async def handle_c2c_message(self, message: Any) -> None:
         """私聊（C2C）消息：用户 openid → 用户专属会话（支持图片/语音附件）。"""
-        content = render_face_markers(
-            (getattr(message, "content", "") or "").strip())
-        author = getattr(message, "author", None)
-        user_openid = getattr(author, "user_openid", "") or ""
-        attachments = extract_attachments(message)
-        if not content and not attachments:
-            return
-        if not user_openid:
-            return
-        if not self._dedup(str(getattr(message, "id", "") or "")):
-            return
-        # 记录推送目标（主动关心等无来消息场景需要 openid 发消息）
-        remember_push_target(self._svc.data_dir,
-                             session_id_for_user(user_openid),
-                             "user", user_openid)
-        notes = await self._media_notes(attachments)
-        parts = ([content] if content else []) + notes
-        combined = "\n".join(p for p in parts if p)
-        if not combined:
-            return
-        # 日志不写消息正文（v0.5.0 脱敏）：只留用户标识、长度与附件数
-        logger.info("QQ 私聊消息到达（用户 %s…，%d 字，%d 个附件，正文不落日志）",
-                    user_openid[:8], len(content), len(attachments))
-        await self._respond(
-            message, content=combined,
-            session_id=session_id_for_user(user_openid),
-            title=(content or _note_title(notes))[:24])
+        await self._handle_message(message, kind="user")
+
+    def _mark_session_active(self, session_id: str) -> None:
+        """进入会话串行段前置位活跃标记（引用计数，见 _active_sessions 注释）。"""
+        self._active_sessions[session_id] = (
+            self._active_sessions.get(session_id, 0) + 1)
+
+    def _unmark_session_active(self, session_id: str) -> None:
+        """退出会话串行段后清除活跃标记；计数归零才删键。"""
+        left = self._active_sessions.get(session_id, 0) - 1
+        if left > 0:
+            self._active_sessions[session_id] = left
+        else:
+            self._active_sessions.pop(session_id, None)
 
     async def _media_notes(self, attachments: list[dict]) -> list[str]:
         """把图片/语音附件转成注入聊天的文字注记（软失败：绝不抛异常）。
@@ -742,6 +944,9 @@ class QQBotRunner:
         client = self._svc.get_llm() if vision_on else None
         notes: list[str] = []
         images = 0
+        # v0.17.6（Q-L6）：超限图片计数后合并为一条注记（含总数）——此前
+        # 每张超限图追加一条相同注记（10 张图 7 条重复），白耗 token。
+        extra_images = 0
         for att in attachments:
             ct = att.get("content_type", "")
             if _is_image(ct):
@@ -752,8 +957,7 @@ class QQBotRunner:
                                  "理解。")
                     continue
                 if images >= _MAX_IMAGES_PER_MSG:
-                    notes.append(f"[还有更多图片未处理，本条只理解前 "
-                                 f"{_MAX_IMAGES_PER_MSG} 张]")
+                    extra_images += 1
                     continue
                 images += 1
                 notes.append(await self._image_note(att, client))
@@ -768,6 +972,9 @@ class QQBotRunner:
                 notes.append("[系统提示] 用户发来一个文件附件，你目前不支持"
                              "处理文件。请告诉用户暂不支持处理文件，请用文字"
                              "交流。")
+        if extra_images:
+            notes.append(f"[系统提示] 还有更多图片未处理（共 {extra_images} 张），"
+                         f"本条只理解了前 {images} 张。请告知用户你还有图片没看到。")
         return notes
 
     async def _voice_note(self, att: dict) -> str:
@@ -826,8 +1033,13 @@ class QQBotRunner:
 
         锁表绑定 bot 事件循环惰性创建，循环变化（机器人重启换新线程
         新循环）即整表重建——沿用旧循环上的锁跨循环使用会抛
-        RuntimeError。表容量有上限，淘汰时只动空闲锁（正在使用的锁
-        被两个 _respond 共享着，淘汰会破坏串行语义）。
+        RuntimeError。表容量有上限，淘汰时只动空闲锁——但判据不能只看
+        locked()（v0.17.6 Q-M1）：A 释放锁唤醒 waiter B 的窗口内（B 还在
+        _waiters、_locked 未恢复），locked() 为 False；此时淘汰会误删
+        「有 waiter 的锁」→ B 持孤儿锁执行、同会话新消息另建锁 → 两把
+        锁对同一会话并发（消息交错/上下文互串/分片穿插）。故判据为
+        「不在活跃集合（_active_sessions，取锁前置位/退出清除）且未
+        locked」；locked() 保留为第二道保险。
         """
         loop = asyncio.get_running_loop()
         locks = self._session_locks
@@ -839,6 +1051,8 @@ class QQBotRunner:
         if lock is None:
             if len(locks) >= _SESSION_LOCK_LIMIT:
                 for sid in list(locks):
+                    if sid in self._active_sessions:
+                        continue  # 有消息在处理/排队：绝不淘汰（Q-M1）
                     if not locks[sid].locked():
                         del locks[sid]
                         break
@@ -860,42 +1074,64 @@ class QQBotRunner:
                        title: str) -> None:
         """生成回复并分片发送；生成失败/超时回复兜底文案。
 
-        并发模型见类 docstring（v0.17.5 M-6）：会话锁内串行生成 + 发送，
-        全局信号量限制同时在生成的请求数。
+        并发模型见类 docstring：调用方已持有会话锁（v0.17.6 Q-M2 起锁
+        覆盖「媒体处理+生成+发送」整体，保证同会话到达顺序）；全局信号
+        量只包生成段限制同时在生成的请求数——媒体处理不占生成并发额度。
         """
         # 重启代际守卫：生成期间机器人被重启（保存配置触发，新线程新
         # 循环）时，旧实例不再补发——否则用户会收到一条用旧身份、迟到
         # 且可能重复的回复。
         gen = self._generation
-        async with self._session_lock(session_id):
-            async with self._gen_sem_for_loop():
-                try:
-                    reply = await asyncio.wait_for(
-                        self._generate_reply(session_id, content, title),
-                        timeout=_REPLY_TIMEOUT)
-                except TimeoutError:
-                    logger.warning("QQ 机器人回复生成超时（会话 %s）", session_id)
-                    reply = "这条回复想太久了，先撤了——再给我一次机会试试？"
-                except Exception:  # noqa: BLE001
-                    logger.exception("QQ 机器人回复生成失败")
-                    reply = "我这边出了点小状况，稍后再试试好不好？"
+        async with self._gen_sem_for_loop():
+            try:
+                reply = await asyncio.wait_for(
+                    self._generate_reply(session_id, content, title),
+                    timeout=_REPLY_TIMEOUT)
+            except TimeoutError:
+                logger.warning("QQ 机器人回复生成超时（会话 %s）", session_id)
+                reply = "这条回复想太久了，先撤了——再给我一次机会试试？"
+            except Exception:  # noqa: BLE001
+                logger.exception("QQ 机器人回复生成失败")
+                reply = "我这边出了点小状况，稍后再试试好不好？"
+        if self._generation != gen:
+            logger.info("QQ 机器人已重启，丢弃旧实例生成的回复（会话 %s…）",
+                        session_id[:8])
+            return
+        chunks = split_chunks(reply)
+        if not chunks:
+            # v0.17.6（Q-L3）：空回复近乎不可达（编排器常规路径有
+            # notice/error 兜底文案）；若发生须留痕可查，绝不静默。
+            logger.warning("QQ 机器人回复为空（会话 %s…），未发送",
+                           session_id[:8])
+            return
+        # 分片发送保持在会话锁内：同一会话的两条消息若并发发送，
+        # 分片会互相穿插（用户读到拼接错乱的半截话）。
+        # 已发分片数恒等于当前下标 idx（失败/弃发都在自增前返回）。
+        total = len(chunks)
+        for idx, chunk in enumerate(chunks):
+            # v0.17.6（Q-L2）：每分片前复查代际——重启途中旧实例立即
+            # 停手，不再用旧身份发完剩余分片（此前只在发送前查一次）。
             if self._generation != gen:
-                logger.info("QQ 机器人已重启，丢弃旧实例生成的回复（会话 %s…）",
-                            session_id[:8])
+                logger.info("QQ 机器人已重启，丢弃旧实例回复的剩余分片"
+                            "（会话 %s…，已发 %d/%d 片）",
+                            session_id[:8], idx, total)
                 return
-            # 分片发送保持在会话锁内：同一会话的两条消息若并发发送，
-            # 分片会互相穿插（用户读到拼接错乱的半截话）。
-            for chunk in split_chunks(reply):
-                try:
-                    await message.reply(content=chunk)
-                except Exception:  # noqa: BLE001
-                    # 保守权衡（v0.17.5 审查核实项）：发送失败不自动重试、
-                    # 不降级补发短文案——QQ 被动回复有时间窗与长度限制，
-                    # 失败原因未知（频控 / 时间窗过期 / 内容审核），盲目
-                    # 重试易造成重复发送，降级重发则丢失已生成内容。仅记
-                    # 日志并放弃剩余分片（消息已落库，桌面端可见全文）。
-                    logger.exception("QQ 机器人消息发送失败")
-                    break
+            try:
+                await message.reply(content=chunk)
+            except Exception as e:  # noqa: BLE001
+                # 保守权衡（v0.17.5 审查核实项）：发送失败不自动重试、
+                # 不降级补发短文案——QQ 被动回复有时间窗与长度限制，
+                # 失败原因未知（频控 / 时间窗过期 / 内容审核），盲目
+                # 重试易造成重复发送，降级重发则丢失已生成内容。仅记
+                # 日志 + 落审计（v0.17.6 Q-L4，与推送路径对称；detail
+                # 不含消息正文），并放弃剩余分片（消息已落库，桌面端
+                # 可见全文）。
+                logger.exception("QQ 机器人消息发送失败")
+                self._audit_reply_failed(session_id, idx, e)
+                return
+            if idx < total - 1:
+                # v0.17.6（Q-L5）：仅分片间节奏等待——此前末片后仍空耗
+                # _CHUNK_INTERVAL 且继续持有会话锁。
                 await asyncio.sleep(_CHUNK_INTERVAL)
 
     async def _generate_reply(self, session_id: str, content: str,

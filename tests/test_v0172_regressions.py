@@ -206,8 +206,11 @@ async def test_suggest_updates_preserves_concurrent_edit(svc):
             # 模拟 LLM await 窗口内用户经 PATCH /persona 编辑人格
             svc.persona_service.update_by_user(
                 {"stable_traits": base_traits + ["手动添加的特质"]}, "local")
+            # v0.17.6（A-M1）：提议生成侧按叶字段白名单过滤——这里用 schema
+            # 内的合法叶字段（原 "user_preferences.food" 为臆造字段，现被
+            # 生成侧拦截，与本测试「并发编辑不回滚」的意图无关）
             return {"suggestions": [
-                {"field": "user_preferences.food", "value": "喜欢辣食",
+                {"field": "user_preferences.preferred_name", "value": "小辣",
                  "reason": "用户提到", "impact": "low"}]}
 
     svc.persona_service._llm = lambda: _EditingLLM()  # type: ignore[method-assign]
@@ -218,7 +221,7 @@ async def test_suggest_updates_preserves_concurrent_edit(svc):
     # 并发编辑未被回滚（v0.17.2：LLM 返回后重读最新档案再落盘）
     assert "手动添加的特质" in (fresh["persona"].get("stable_traits") or [])
     # 新提议追加在最新 pending 之上
-    assert any(s.get("field") == "user_preferences.food"
+    assert any(s.get("field") == "user_preferences.preferred_name"
                for s in (fresh.get("pending") or []))
 
 

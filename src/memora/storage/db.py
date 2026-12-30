@@ -310,6 +310,12 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA temp_store=MEMORY")
+            # v0.17.6（B-L9）说明：SCHEMA 零 FOREIGN KEY 声明，此 pragma
+            # 当前是 no-op——按「防御性保留」处理：若后续表结构补充 FK
+            # 约束即自动生效。现有引用完整性由应用层级联清理代码保证
+            # （memory_store.purge_persona / session 删除级联 / vectors.
+            # delete 等），不依赖数据库 FK 级联；补 FK 需迁移全部存量库，
+            # 改动过大故维持现状（审查结论：注释清楚即可，不移除）。
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.row_factory = sqlite3.Row
         return self._conn

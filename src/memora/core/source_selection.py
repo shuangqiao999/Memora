@@ -121,8 +121,11 @@ def select_representatives(pool: list[dict], vectors: dict[str, list[float]],
     """
     if len(pool) <= limit:
         return ranked[:limit]
-    if not vectors or len(vectors) < len(pool):
-        return ranked[:limit]  # 降级：embedding 不可用 → 质量排序
+    # v0.17.6（B-L7）：覆盖检查须按 id 集合判断——此前只比数量，
+    # 「数量相等但集合不等」（部分 id 缺失 + 恰好等量多余 id）时
+    # nvec[best["id"]] 抛 KeyError，违反本模块「脏数据绝不抛异常」承诺。
+    if not vectors or not all(m["id"] in vectors for m in pool):
+        return ranked[:limit]  # 降级：embedding 不可用/覆盖不全 → 质量排序
 
     quals = {m["id"]: quality_score(m) for m in pool}
     nvec = {mid: _normalize(v) for mid, v in vectors.items()}

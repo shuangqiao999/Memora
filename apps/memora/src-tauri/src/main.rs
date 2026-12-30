@@ -99,6 +99,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 struct HealthInfo {
     app: String,
     version: String,
+    /// v0.17.6（H-1a）：后端所在 Windows 终端会话 ID；旧版后端无此字段
+    /// 为 None（视为未知，向后兼容放行复用）
+    session_id: Option<u32>,
 }
 
 fn probe_backend_health() -> Option<HealthInfo> {
@@ -150,14 +153,56 @@ fn probe_backend_health() -> Option<HealthInfo> {
         let end = rest.find('"')?;
         Some(rest[..end].to_string())
     };
+    // v0.17.6（H-1a）：数值字段提取（session_id 为整数或 null）
+    let get_num = |key: &str| -> Option<u32> {
+        let pat = format!("\"{}\":", key);
+        let idx = body.find(&pat)?;
+        let rest = body[idx + pat.len()..].trim_start();
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        rest[..end].parse().ok()
+    };
     Some(HealthInfo {
         app: get_str("app").unwrap_or_default(),
         version: get_str("version").unwrap_or_default(),
+        session_id: get_num("session_id"),
     })
 }
 
-/// 版本不符时清理旧后端进程（仅按映像名，dev 手动起的 python.exe 不受影响）。
+/// v0.17.6（R-L11）：版本不符时清理旧后端进程——按 PID 精确清理。
+///
+/// 旧实现 `taskkill /F /IM 映像名` 一把全杀：会把其他会话/其他安装位置
+/// 的后端（便携版副本、其他 Windows 会话里手动启动的）一并杀掉。H-1a
+/// 会话校验已挡跨会话复用，但版本不符清理路径仍会误杀他会话后端。
+/// 现改为 netstat 定位 8700 监听 PID 逐个杀；找不到 PID（netstat 不可用/
+/// 无监听，理论上探测成功后不应发生）回退按映像名杀（维持旧行为兜底）。
 fn kill_stale_backend() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let pids = listeners_on_backend_port();
+        if !pids.is_empty() {
+            let mut all_ok = true;
+            for pid in pids {
+                let mut cmd = Command::new("taskkill");
+                cmd.args(["/PID", &pid.to_string(), "/F"]);
+                apply_no_window(&mut cmd);
+                match cmd.output() {
+                    Ok(out) if out.status.success() => {}
+                    _ => {
+                        all_ok = false;
+                        launcher_log(&format!(
+                            "警告: 结束 8700 监听进程 (PID {}) 失败（权限不足?）", pid));
+                    }
+                }
+            }
+            return all_ok;
+        }
+        launcher_log("警告: netstat 未找到 8700 监听进程，回退按映像名清理");
+    }
     let mut cmd = Command::new("taskkill");
     cmd.args(["/IM", BACKEND_IMAGE, "/F"]);
     apply_no_window(&mut cmd);
@@ -165,6 +210,40 @@ fn kill_stale_backend() -> bool {
         Ok(out) => out.status.success(),
         Err(_) => false,
     }
+}
+
+/// v0.17.6（R-L11）：定位监听 8700 端口的进程 PID（netstat -ano）。
+///
+/// 可能多行（IPv4/IPv6 双栈、SO_REUSE），去重后全部返回。CREATE_NO_WINDOW
+/// 防闪黑色控制台；netstat 输出可能是系统 ANSI 代码页（中文 Windows 为
+/// GBK），但 PID 列为纯 ASCII，lossy 解码不影响提取。
+#[cfg(target_os = "windows")]
+fn listeners_on_backend_port() -> Vec<u32> {
+    let mut cmd = Command::new("netstat");
+    cmd.args(["-ano", "-p", "TCP"]);
+    apply_no_window(&mut cmd);
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut pids: Vec<u32> = Vec::new();
+    for line in text.lines() {
+        // 列结构：Proto LocalAddr ForeignAddr State PID。只看 TCP LISTENING
+        // 行，且本地地址列以 :8700 结尾（冒号锚定，避免误配 :18700 等）
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 || cols[0] != "TCP" || cols[3] != "LISTENING" {
+            continue;
+        }
+        if !cols[1].ends_with(":8700") {
+            continue;
+        }
+        if let Ok(pid) = cols[4].parse::<u32>() {
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
 }
 
 #[cfg(target_os = "windows")]
@@ -176,6 +255,34 @@ fn apply_no_window(cmd: &mut Command) {
 
 #[cfg(not(target_os = "windows"))]
 fn apply_no_window(_cmd: &mut Command) {}
+
+/// v0.17.6（H-1a）：当前进程的 Windows 终端会话 ID。
+/// 快速用户切换/RDP 多登录时，回环端口 8700 是机器级共享的，而单实例
+/// 插件的互斥体（Local\ 命名空间）与 FindWindow 都只在本会话内可见——
+/// 各会话都自认「唯一实例」。若 B 会话的壳复用 A 会话的健康后端，
+/// A 的后端会把 A 的 token 注入给 B 的前端，B 即获得 A 全部数据的
+/// 读写能力（跨用户隐私串扰）。launch_backend 据此拒绝跨会话复用。
+#[cfg(target_os = "windows")]
+fn current_session_id() -> Option<u32> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+        fn GetCurrentProcessId() -> u32;
+    }
+    unsafe {
+        let mut sid: u32 = 0;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) != 0 {
+            Some(sid)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn current_session_id() -> Option<u32> {
+    None
+}
 
 // ── Windows Job Object FFI（零外部依赖）：KILL_ON_JOB_CLOSE ──
 // 句柄常驻 static；壳进程以任何方式退出时句柄关闭，OS 自动回收
@@ -322,6 +429,24 @@ fn launch_backend(app: &tauri::AppHandle) {
     // 8700 已有健康后端 → 同版本复用；旧版本残留尽力清理后重启
     if let Some(h) = probe_backend_health() {
         if h.app == "Memora" {
+            // v0.17.6（H-1a）：跨会话拒绝复用——端口是机器级共享的，
+            // 复用别会话的后端等于把对方的数据（含 token 注入）交给本会话。
+            // 任一侧会话 ID 未知（旧版后端/非 Windows）时放行，向后兼容。
+            if let (Some(theirs), Some(mine)) = (h.session_id, current_session_id()) {
+                if theirs != mine {
+                    launcher_log(&format!(
+                        "端口 8700 的健康后端属于另一 Windows 会话（会话 {} ≠ 本会话 {}），拒绝复用",
+                        theirs, mine
+                    ));
+                    notify_user(app, &format!(
+                        "Memora 正在另一个 Windows 会话中运行（会话 {}）。快速用户切换/远程桌面\
+                         场景下各会话数据相互隔离，本会话无法启动；请切回原会话使用，\
+                         或注销/结束另一会话中的 Memora 后重试。",
+                        theirs
+                    ));
+                    std::process::exit(0);
+                }
+            }
             let expected = env!("CARGO_PKG_VERSION");
             if h.version == expected {
                 launcher_log(&format!(
@@ -402,19 +527,23 @@ fn launch_backend(app: &tauri::AppHandle) {
             launcher_log(&format!("  - {}", path.display()));
         }
     }
-    if let Ok(mut guard) = BACKEND_CHILD.lock() {
-        *guard = child_opt;
-    }
+    // v0.17.6（R-L13）：锁毒化处理与 attach_child_to_job / restart_backend
+    // 统一——毒化也继续写回子进程句柄。此前 `if let Ok` 毒化时静默丢弃
+    // child：退出时 kill_backend 杀不到它，只能靠 Job Object 兜底回收。
+    let mut guard = BACKEND_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = child_opt;
 }
 
 fn kill_backend() {
-    if let Ok(mut guard) = BACKEND_CHILD.lock() {
-        if let Some(ref mut child) = *guard {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        *guard = None;
+    // v0.17.6（R-L13）：同上统一——互斥锁只保护本进程自有状态，毒化不
+    // 代表数据损坏，继续操作；此前 `if let Ok` 毒化时 kill_backend 静默
+    // 变成 no-op，后端只能等 Job Object 兜底。
+    let mut guard = BACKEND_CHILD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref mut child) = *guard {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    *guard = None;
 }
 
 /// v0.8.1：后端就绪后把主窗口导航到后端承载的页面（携带 token 注入）。
@@ -506,6 +635,26 @@ fn navigate_to_backend(handle: &tauri::AppHandle) -> bool {
             launcher_log(&format!("警告: 后端 URL 解析失败: {}", e));
             false
         }
+    }
+}
+
+/// 把耳语窗口重新导航到后端承载的 /whisper 页（携带新 token 注入）。
+///
+/// v0.17.6（R-M2）：后端每次启动生成新 token，守护重启后若不重导航耳语
+/// 窗口，旧页面保留旧 token——聊天流与 /whisper/done 全 401 且无自愈路径
+/// （× 按钮只隐藏、Ctrl+Alt+M 只切换显隐，全代码无 destroy 分支）。
+/// 窗口不存在（用户从未打开过耳语）则跳过，不代为创建。
+#[cfg(not(debug_assertions))]
+fn navigate_whisper_to_backend(handle: &tauri::AppHandle) {
+    let Some(window) = handle.get_webview_window("whisper") else {
+        return;
+    };
+    match format!("http://{}/whisper", BACKEND_ADDR).parse::<tauri::Url>() {
+        Ok(url) => match window.navigate(url) {
+            Ok(()) => launcher_log("耳语: 窗口已重新导航到后端页面（新 token）"),
+            Err(e) => launcher_log(&format!("警告: 耳语窗口重新导航失败: {}", e)),
+        },
+        Err(e) => launcher_log(&format!("警告: 耳语 URL 解析失败: {}", e)),
     }
 }
 
@@ -772,6 +921,7 @@ fn extract_json_f64(body: &str, key: &str) -> Option<f64> {
 /// 耳语状态轮询：每 1 秒读 /whisper/state（鉴权豁免、sent_at 读后即清）。
 /// - enabled 变化 → 注册/注销快捷键（注销时顺带隐藏已开窗口）；
 /// - sent_at > 0 → 耳语刚发送成功 → 隐藏窗口。
+///
 /// 注意：unregister 会连同回调一起移除条目，重新开启必须再走
 /// on_shortcut 重绑回调（不能只 register）。
 #[cfg(not(debug_assertions))]
@@ -846,13 +996,16 @@ fn restart_backend(handle: &tauri::AppHandle) {
     // 2) 重新启动（launch_backend 自带路径解析 / 复用判断 / Job 绑定）
     launch_backend(handle);
 
-    // 3) 等待健康恢复（最多 60s），成功则重新导航主窗口
+    // 3) 等待健康恢复（最多 60s），成功则重新导航主窗口与耳语窗口
     for _ in 0..120u32 {
         std::thread::sleep(Duration::from_millis(500));
         if let Some(h) = probe_backend_health() {
             if h.app == "Memora" {
                 launcher_log("守护: 后端已恢复健康，重新导航主窗口");
                 navigate_to_backend(handle);
+                // v0.17.6（R-M2）：耳语窗口若存在也需重导航拿新 token
+                // （隐藏状态同样导航——再显示时即为新会话页面）
+                navigate_whisper_to_backend(handle);
                 return;
             }
         }
@@ -896,9 +1049,11 @@ fn spawn_backend_watchdog(handle: tauri::AppHandle) {
             }
             fails = 0;
             if restarts >= WATCHDOG_MAX_RESTARTS {
-                launcher_log("守护: 后端反复崩溃，已暂停自动重启（请手动重启应用排查）");
                 if !storm_notified {
                     storm_notified = true;
+                    // v0.17.6（R-L10）：日志与通知共用同一守卫——此前日志
+                    // 写在守卫外，暂停后每 15s 重复刷同一条，淹没 launcher.log
+                    launcher_log("守护: 后端反复崩溃，已暂停自动重启（请手动重启应用排查）");
                     // v0.17.2（L6）：自动修复已暂停时弹一次托盘通知——
                     // 此前完全静默，用户面对全 401 的界面无从知晓原因。
                     use tauri_plugin_notification::NotificationExt;

@@ -88,16 +88,16 @@ export function EmptyState({
 
 export function formatTime(iso: string): string {
   if (!iso) return "";
-  try {
-    const d = new Date(iso);
-    const now = new Date();
-    const sameDay = d.toDateString() === now.toDateString();
-    const time = `${String(d.getHours()).padStart(2, "0")}:${String(
-      d.getMinutes(),
-    ).padStart(2, "0")}`;
-    if (sameDay) return time;
-    return `${d.getMonth() + 1}/${d.getDate()} ${time}`;
-  } catch {
-    return iso;
-  }
+  const d = new Date(iso);
+  // v0.17.6（F-L8）：非法时间串不会让 new Date() 抛异常，而是返回 Invalid
+  // Date——getHours() 等为 NaN，此前界面会显示「NaN:NaN」（try/catch 拦不住
+  // 这种不抛错的失败）。显式检测，非法时原样返回原文兜底
+  if (Number.isNaN(d.getTime())) return iso;
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const time = `${String(d.getHours()).padStart(2, "0")}:${String(
+    d.getMinutes(),
+  ).padStart(2, "0")}`;
+  if (sameDay) return time;
+  return `${d.getMonth() + 1}/${d.getDate()} ${time}`;
 }

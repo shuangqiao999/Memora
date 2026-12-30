@@ -53,9 +53,11 @@ class JobStore:
                 "UPDATE jobs SET status = 'pending', updated_at = ? "
                 "WHERE status = 'running' AND updated_at < ?",
                 (now, _minutes_ago(10)))
+            # v0.17.6（B-L1）：按 rowid（插入序）先进先出——id 是随机 uuid
+            # 前缀，ORDER BY id 并非 FIFO，与「最早」语义不符。
             row = conn.execute(
                 "SELECT * FROM jobs WHERE status = 'pending' "
-                "ORDER BY id ASC LIMIT 1").fetchone()
+                "ORDER BY rowid ASC LIMIT 1").fetchone()
             if not row:
                 return None
             conn.execute(
@@ -144,9 +146,10 @@ class JobStore:
 
     def pending_payload(self, kind: str) -> dict | None:
         """同类型最早排队任务的 payload（合并入队用，如 graph_extract）。"""
+        # rowid = 插入序（v0.17.6 B-L1：id 为随机 uuid 前缀，非 FIFO）
         row = self._conn.execute(
             "SELECT payload_json FROM jobs WHERE kind = ? AND status = 'pending' "
-            "ORDER BY id ASC LIMIT 1", (kind,)).fetchone()
+            "ORDER BY rowid ASC LIMIT 1", (kind,)).fetchone()
         if not row:
             return None
         try:
@@ -160,9 +163,10 @@ class JobStore:
         仅 pending：running 任务的 payload 已被 worker 领取固化，无法原地
         合并——调用方此时应另起新任务（worker 串行执行，安全）。
         """
+        # rowid = 插入序（v0.17.6 B-L1：id 为随机 uuid 前缀，非 FIFO）
         row = self._conn.execute(
             "SELECT id FROM jobs WHERE kind = ? AND status = 'pending' "
-            "ORDER BY id ASC LIMIT 1", (kind,)).fetchone()
+            "ORDER BY rowid ASC LIMIT 1", (kind,)).fetchone()
         return str(row["id"]) if row else None
 
     def update_payload(self, job_id: str, payload: dict) -> bool:

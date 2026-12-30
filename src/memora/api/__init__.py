@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import re
@@ -71,7 +72,12 @@ class _AuthMiddleware:
                 headers = {k.lower(): v
                            for k, v in (scope.get("headers") or [])}
                 sent = headers.get(b"x-memora-token", b"").decode("latin-1")
-                if sent != self.token:
+                # v0.17.6（A-L9）：常时比较（纵深防御——本地回环时序攻击
+                # 实际不可行，但消除短路比较）；两侧编码为字节比较，
+                # 非 ASCII 请求头不会引发 TypeError（compare_digest 的
+                # str 形态仅接受 ASCII）。
+                if not hmac.compare_digest(sent.encode("utf-8"),
+                                           self.token.encode("utf-8")):
                     body = ('{"detail":"未授权的本地请求"}').encode()
                     await send({
                         "type": "http.response.start",

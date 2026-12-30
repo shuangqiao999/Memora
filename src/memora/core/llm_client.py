@@ -432,24 +432,31 @@ class LLMClient:
         }
         holder: dict[str, Any] = {}
         streamed = False
-        for with_usage in (True, False):
-            payload = dict(base)
-            if with_usage:
-                payload["stream_options"] = {"include_usage": True}
-            try:
-                async for piece in self._stream_impl(payload, holder):
-                    streamed = True
-                    yield piece
-                break
-            except LLMError as e:
-                # 流开始前的拒绝可能是服务器不识别 stream_options：
-                # 降级去掉该字段重试一次；已开始输出后不可重试（会重复）
-                if with_usage and not streamed and e.status in (400, 422):
-                    logger.info("流式请求被拒（HTTP %d），"
-                                "去掉 stream_options 重试", e.status)
-                    continue
-                raise
-        self._record(scene, holder.get("usage"))
+        try:
+            for with_usage in (True, False):
+                payload = dict(base)
+                if with_usage:
+                    payload["stream_options"] = {"include_usage": True}
+                try:
+                    async for piece in self._stream_impl(payload, holder):
+                        streamed = True
+                        yield piece
+                    break
+                except LLMError as e:
+                    # 流开始前的拒绝可能是服务器不识别 stream_options：
+                    # 降级去掉该字段重试一次；已开始输出后不可重试（会重复）
+                    if with_usage and not streamed and e.status in (400, 422):
+                        logger.info("流式请求被拒（HTTP %d），"
+                                    "去掉 stream_options 重试", e.status)
+                        continue
+                    raise
+        finally:
+            # v0.17.6（B-L13）：用量记账放 finally——此前 _record 只在循环
+            # 正常走完时执行，流中断（传输异常）或客户端断开（GeneratorExit）
+            # 时已消耗的 token 不记账。_record 对缺失 usage 是 no-op；
+            # finally 在生成器生命周期（正常走完或 aclose）恰好执行一次，
+            # 正常路径记过后异常路径不会重复。
+            self._record(scene, holder.get("usage"))
 
     async def _stream_impl(
         self, payload: dict[str, Any], holder: dict[str, Any],

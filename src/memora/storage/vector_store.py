@@ -14,6 +14,8 @@ import logging
 import sqlite3
 from typing import TYPE_CHECKING
 
+from ..core.logmask import mask
+
 if TYPE_CHECKING:
     from .db import Database
 
@@ -77,7 +79,10 @@ class VectorStore:
         if not self.available:
             return
         with contextlib.suppress(Exception):
-            self._meta_set("error", str(msg)[:200])
+            # v0.17.6（B-L4）：错误文本可能内嵌服务端响应片段（或许回显
+            # 用户查询原文），落库前经 logmask 脱敏（对照 job_store.fail
+            # 的 mask 范式——vec_meta 与任务错误表同级隐私口径）。
+            self._meta_set("error", mask(str(msg)[:200]))
 
     def clear_error(self) -> None:
         self.set_error("")

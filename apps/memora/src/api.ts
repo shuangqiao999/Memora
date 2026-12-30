@@ -38,6 +38,13 @@ async function req<T>(
 ): Promise<T> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  // v0.17.6（F-L9）：调用方传入已中止的 signal 时，addEventListener 永远不会
+  // 触发（abort 事件已派发过）——请求会白白发出去一趟才被 fetch 拒掉。
+  // 对齐 fetch 语义：已中止则立即抛 AbortError，不发请求
+  if (options?.signal?.aborted) {
+    window.clearTimeout(timer);
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
   // 调用方自带 signal 时联动：调用方中止 → 本请求一并中止
   const onOuterAbort = () => controller.abort();
   options?.signal?.addEventListener("abort", onOuterAbort, { once: true });

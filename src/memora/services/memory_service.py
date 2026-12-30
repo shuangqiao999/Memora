@@ -141,6 +141,11 @@ class MemoryService:
             candidates += await self._llm_extract(text)
 
         no_memory_topics = self._settings.get("no_memory_topics", []) or []
+        # v0.17.6（A-M3）：防御性过滤非 str 元素——脏设置（写入口校验落地前
+        # 落库的 int/dict 元素）会让下方 `t in content` 抛 TypeError，
+        # 整个抽取任务崩溃；写入口已统一校验，此处兜底历史数据。
+        no_memory_topics = [t for t in no_memory_topics
+                            if isinstance(t, str) and t]
         inserted: list[dict] = []
         seen: set[str] = set()
 
@@ -220,6 +225,11 @@ class MemoryService:
                 # 检索/注入/冲突裁决，级联删除随人格物理清除
                 "user_id": pid,
                 "session_id": session_id,
+                # v0.17.6（H-1c）：群聊（qqg_ 前缀）抽取的记忆绑定本群
+                # （scope=session），不升为全局——群成员的话不会污染所有者的
+                # 私聊/桌面陪伴体验；群聊注入侧也只读本群记忆（_visible_in）。
+                "scope": ("session" if session_id.startswith("qqg_")
+                          else "global"),
                 "type": mtype,
                 "content": content[:200],
                 "detail": c.get("quote", "") or c.get("pattern", ""),
@@ -483,11 +493,19 @@ class MemoryService:
 
         persona_id（v0.12.0）：KNN 全局索引的后过滤——向量索引保持
         全局（不按人格分表），召回时按归属人格剔除，杜绝跨人格串数据。
+
+        v0.17.6（H-1c）渠道隔离：QQ 群聊（qqg_ 前缀）是多人在读场景，
+        只注入绑定本群的记忆（scope=session 且 session_id=本群）；
+        全局记忆（可能抽取自私聊/桌面）对群聊一律不可见，防私人内容
+        经记忆注入泄给群成员。私聊/桌面会话维持原口径不变。
         """
         if not cls._injectable(m):
             return False
         if persona_id and (m or {}).get("user_id") != persona_id:
             return False
+        if session_id.startswith("qqg_"):
+            return (m.get("scope") == "session"
+                    and m.get("session_id") == session_id)
         return not (m and m.get("scope") == "session" and m.get("session_id") != session_id)
 
     @staticmethod

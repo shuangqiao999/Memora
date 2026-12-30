@@ -7,6 +7,7 @@ content/detail 字段级 AES-256-GCM 加密存储（审查意见 #6：敏感记�
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import uuid
 from collections.abc import Callable
@@ -17,6 +18,8 @@ from ..core import crypto
 
 if TYPE_CHECKING:
     from .db import Database
+
+logger = logging.getLogger(__name__)
 
 MEMORY_TYPES = ("fact", "preference", "event", "emotion", "relationship", "boundary")
 MEMORY_STATUS = ("candidate", "confirmed", "disabled", "deleted", "expired")
@@ -302,7 +305,12 @@ class MemoryStore:
         for r in rows:
             d = self._row_to_dict(r)
             c = d.get("content", "")
-            if content in c or c in content or _bigram_overlap(content, c) > 0.5:
+            # v0.17.6（B-L8）：包含判断加最小长度防护——空串/极短历史内容
+            # （如「好」）是任何内容的子串，`c in content` 恒真会让去重
+            # 全库误命中。len(c) >= 4 才做双向包含判断；bigram 重叠对短
+            # 串自身返回 0（_bigrams 为空集），不受影响、照常兜底。
+            contained = len(c) >= 4 and (content in c or c in content)
+            if contained or _bigram_overlap(content, c) > 0.5:
                 out.append(d)
             if len(out) >= limit:
                 break
@@ -378,6 +386,13 @@ class MemoryStore:
 
         导出文件中的 content/detail 为明文，insert 会用本机密钥重新
         加密落库；不覆盖本地已有同 ID 记忆（保护本地较新的编辑）。
+
+        v0.17.6（B-M2）：rows 来自备份文件（不可信输入）——confidence/
+        requires_confirmation/locked 等字段为非法值（"abc"/"yes"）时
+        insert 抛 ValueError 穿透，已成功行已提交 → 半完成态 + 重试死锁。
+        现按行捕获 (ValueError, TypeError) 跳过并计数（对照
+        session_store._as_int 的「坏行跳过 + 计数」范式），幂等语义不变
+        （按 id INSERT OR REPLACE，已存在仍跳过）。
         """
         imported = skipped = 0
         for r in rows:
@@ -389,8 +404,17 @@ class MemoryStore:
                     or self.get(mid):
                 skipped += 1
                 continue
-            self.insert(r)
+            try:
+                self.insert(r)
+            except (ValueError, TypeError) as e:
+                # 坏行（数值字段非法等）：跳过并计数，不中断其余行导入
+                logger.warning("记忆导入跳过坏行 id=%s：%s", mid, e)
+                skipped += 1
+                continue
             imported += 1
+        if skipped:
+            logger.info("记忆导入完成：导入 %d 行，跳过 %d 行（坏行/已存在）",
+                        imported, skipped)
         return imported, skipped
 
     def wipe_all(self) -> None:

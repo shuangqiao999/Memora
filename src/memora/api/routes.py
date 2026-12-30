@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,13 @@ from ..core import crypto, providers
 from ..core.embeddings import EmbeddingClient
 from ..core.llm_client import LLMClient, LLMError, fetch_model_list
 from ..services import backup_service, companion_service
+from ..services.container import ExportIntegrityError
+from ..services.graph_service import EXTRACT_BATCH_LIMIT
+from ..services.persona_service import (
+    TOPIC_MAX_LEN,
+    is_valid_topic_list,
+    validate_persona_patch,
+)
 from ..storage.important_date_store import parse_date
 
 logger = logging.getLogger(__name__)
@@ -94,75 +102,9 @@ class PersonaPatchRequest(BaseModel):
     patch: dict[str, Any]
 
 
-# v0.17.5：人格补丁叶字段类型表（设计书 §7.1 schema 的 API 边界校验）。
-# 这些字段被提示词编译与各后台流程消费——脏值（如 humor_level="high"）
-# 一旦落库会污染后续每一轮聊天且跨重启持久。按 schema 校验、400 拒绝，
-# 绝不让非法数据进入存储。兼容两种补丁格式：点号叶键与节级嵌套字典。
-_PERSONA_LEAF_TYPES: dict[str, tuple] = {
-    "stable_traits.ai_name": (str,),
-    "stable_traits.address_style": (str,),
-    "stable_traits.tone": (str,),
-    "stable_traits.humor_level": (int,),
-    "stable_traits.directness": (int,),
-    "stable_traits.empathy_style": (str,),
-    "user_preferences.preferred_name": (str,),
-    "user_preferences.disliked_topics": (list,),
-    "user_preferences.preferred_response_length": (str,),
-    "user_preferences.advice_preference": (str,),
-    "memory_summary.key_facts": (list,),
-    "memory_summary.recent_events": (list,),
-    "memory_summary.active_concerns": (list,),
-    "boundaries.forbidden_topics": (list,),
-    "boundaries.no_memory_topics": (list,),
-    "boundaries.crisis_policy": (str,),
-    "safety.minor_flag": (bool,),
-    "safety.vulnerability_flag": (bool,),
-    "safety.dependency_risk": (str,),
-    "style_rules.do": (list,),
-    "style_rules.dont": (list,),
-    "style_rules.fallback_phrases": (list,),
-    "source_refs.memory_ids": (list,),
-    "source_refs.message_ids": (list,),
-}
-# apply_patch 忽略的系统字段（校验同样放行，保持行为一致）
-_PERSONA_SYSTEM_KEYS = frozenset(
-    ("version", "persona_id", "user_id", "updated_at"))
-
-
-def _check_persona_leaf(path: str, value: Any, expected: tuple) -> None:
-    if expected == (int,):
-        # bool 是 int 的子类，显式拒绝（True 不是合法的幽默等级）
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError(f"人格字段 {path} 应为整数")
-        return
-    if expected == (list,):
-        if not isinstance(value, list):
-            raise ValueError(f"人格字段 {path} 应为列表")
-        return
-    if not isinstance(value, expected):
-        raise ValueError(
-            f"人格字段 {path} 类型不符：应为 {expected[0].__name__}")
-
-
-def _validate_persona_patch(patch: dict[str, Any]) -> None:
-    """校验人格补丁的键与值类型；非法抛 ValueError（路由层转 400）。"""
-    for key, value in patch.items():
-        if key in _PERSONA_SYSTEM_KEYS:
-            continue
-        if "." in key:
-            expected = _PERSONA_LEAF_TYPES.get(key)
-            if expected is None:
-                raise ValueError(f"未知的人格字段：{key}")
-            _check_persona_leaf(key, value, expected)
-        elif isinstance(value, dict):
-            for leaf, v in value.items():
-                path = f"{key}.{leaf}"
-                expected = _PERSONA_LEAF_TYPES.get(path)
-                if expected is None:
-                    raise ValueError(f"未知的人格字段：{path}")
-                _check_persona_leaf(path, v, expected)
-        else:
-            raise ValueError(f"非法的人格补丁：{key} 应为对象或点号字段")
+# v0.17.5：人格补丁叶字段校验下沉到服务层（v0.17.6 A-M1）——routes 与
+# persona_service.approve_suggestion 共用同一份白名单/类型表，避免双份维护；
+# 脏值一律 400 拒绝，绝不让非法数据进入存储（见 persona_service.validate_persona_patch）。
 
 
 class LocksRequest(BaseModel):
@@ -267,7 +209,11 @@ class IdentityPatchRequest(BaseModel):
 
 class TTSSpeakRequest(BaseModel):
     """语音朗读（v0.9.0：Windows 本地 System.Speech，离线）。"""
-    text: str = ""
+    # v0.17.6（B-L2）：长度上限——超长文本 base64 后拼进 PowerShell
+    # -Command 会超 Windows 32767 字符命令行上限 → OSError → 误导文案
+    # 「语音合成组件不可用」。Pydantic 校验直接 422 拒绝（2000 字约当
+    # 单条 AI 回复上限，覆盖前端逐条朗读的实际用量）。
+    text: str = Field(default="", max_length=2000)
     voice: str = ""  # 空 = 系统默认；仅接受已安装音色白名单
 
 
@@ -295,18 +241,50 @@ class MoodSetRequest(BaseModel):
 
 # ── 健康与统计 ──
 
+_session_id_cache: tuple[bool, int | None] = (False, None)
+
+
+def _windows_session_id() -> int | None:
+    """当前进程的 Windows 终端会话 ID（v0.17.6 H-1a）。
+
+    快速用户切换/RDP 多登录时，回环端口 8700 是机器级共享的：会话 B
+    的壳可能探测到会话 A 的健康后端并「复用」，从而把 A 的 token 注入
+    给 B 的前端——B 即获得 A 全部数据的读写能力（跨用户隐私串扰）。
+    壳侧据此字段比对自身会话 ID，不一致即拒绝复用。非 Windows 或
+    查询失败返回 None（壳侧视为「未知」，向后兼容旧后端）。进程生命周期
+    内会话 ID 不变，故做一次性缓存。
+    """
+    global _session_id_cache
+    resolved, sid = _session_id_cache
+    if not resolved:
+        sid = None
+        try:
+            import ctypes
+            value = ctypes.c_uint32()
+            ok = ctypes.windll.kernel32.ProcessIdToSessionId(  # type: ignore[attr-defined]
+                ctypes.windll.kernel32.GetCurrentProcessId(),  # type: ignore[attr-defined]
+                ctypes.byref(value))
+            sid = int(value.value) if ok else None
+        except Exception:
+            sid = None
+        _session_id_cache = (True, sid)
+    return sid
+
+
 @router.get("/health")
 async def health(request: Request):
     # v0.8.0：附带存储加密状态（前端据此警示明文降级；Rust 壳只读
     # app/version，新增字段向后兼容）
     # v0.17.1（L8）：附带安全数据文件状态——false 表示危机关键词/资源
     # 处于空壳降级（聊天不受影响），无需翻日志即可发现
+    # v0.17.6（H-1a）：附带终端会话 ID——Rust 壳拒绝跨会话复用后端
     enc = crypto.get_status()
     return {"status": "ok", "app": "Memora", "version": __version__,
             "time": datetime.now().isoformat(timespec="seconds"),
             "encrypted": enc["encrypted"],
             "encryption_note": enc["reason"],
-            "safety_resources_ok": _svc(request).safety.data_ok}
+            "safety_resources_ok": _svc(request).safety.data_ok,
+            "session_id": _windows_session_id()}
 
 
 @router.get("/stats")
@@ -603,9 +581,20 @@ async def chat_stream(req: ChatRequest, request: Request):
                 data = json.dumps(ev["data"], ensure_ascii=False)
                 yield f"event: {ev['event']}\ndata: {data}\n\n"
         except Exception as e:  # noqa: BLE001
-            logger.exception("聊天流异常")
-            payload = json.dumps({"message": f"服务内部错误：{e}"},
-                                 ensure_ascii=False)
+            # v0.17.6（A-L3）：异常分级外发——LLMError 全文下发有设计依据
+            # （多为模型服务侧可读错误/用户可自配置的地址与模型名）；其他
+            # 异常（DB 错误/代码缺陷）原文外发会泄漏内部实现细节，改为
+            # 泛化消息 + 错误编号，完整堆栈经 logger.exception 留日志。
+            if isinstance(e, LLMError):
+                logger.warning("聊天流模型错误：%s", e)
+                payload = json.dumps({"message": str(e)},
+                                     ensure_ascii=False)
+            else:
+                err_id = uuid.uuid4().hex[:12]
+                logger.exception("聊天流异常（错误编号 %s）", err_id)
+                payload = json.dumps(
+                    {"message": f"服务内部错误，请稍后重试（错误编号 {err_id}）",
+                     "trace_id": err_id}, ensure_ascii=False)
             yield f"event: error\ndata: {payload}\n\n"
             # v0.17.2（L3）：补发收尾 done(failed)，与编排器「error 必伴随
             # done」的契约对齐——前端以 done 判定「流已结束」，缺它时客户端
@@ -772,9 +761,10 @@ async def patch_persona(req: PersonaPatchRequest, request: Request):
     svc = _svc(request)
     if not req.patch:
         raise HTTPException(400, "patch 不能为空")
-    # v0.17.5：边界类型校验——脏值不得落库（见 _PERSONA_LEAF_TYPES）
+    # v0.17.5：边界类型校验——脏值不得落库（v0.17.6：校验表已下沉服务层，
+    # 与提议采纳路径共用，见 persona_service.validate_persona_patch）
     try:
-        _validate_persona_patch(req.patch)
+        validate_persona_patch(req.patch)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     result = svc.persona_service.update_by_user(req.patch)
@@ -823,7 +813,12 @@ async def get_intimacy_history(
 @router.post("/persona/suggestions/{suggestion_id}/approve")
 async def approve_suggestion(suggestion_id: str, request: Request):
     svc = _svc(request)
-    result = svc.persona_service.approve_suggestion(suggestion_id)
+    try:
+        result = svc.persona_service.approve_suggestion(suggestion_id)
+    except ValueError as e:
+        # v0.17.6（A-M1）：非法提议（LLM 脏输出/历史残留）拒绝采纳，
+        # 提议已移出待确认并记审计（persona.suggestion_invalid）
+        raise HTTPException(400, str(e)) from e
     if result is None:
         raise HTTPException(404, "提议不存在")
     return result
@@ -1024,6 +1019,14 @@ async def patch_settings(req: SettingsPatchRequest, request: Request):
         if not isinstance(value, expected) or (
                 expected is int and isinstance(value, bool)):
             raise HTTPException(400, f"设置项 {key} 类型不正确")
+        # v0.17.6（A-M3）：no_memory_topics 元素级校验——全元素须为非空
+        # str 且限长；脏元素（int/dict）会经「同步进人格边界」污染
+        # boundaries.no_memory_topics，消费点（提示词编译 join / 记忆抽取
+        # 话题过滤）随即抛 TypeError 全站聊天瘫痪
+        if key == "no_memory_topics" and not is_valid_topic_list(value):
+            raise HTTPException(
+                400, "不记忆话题须为非空字符串列表"
+                     f"（单项 ≤ {TOPIC_MAX_LEN} 字）")
         svc.settings.set(key, value)
         changed.append(key)
     if "memory_enabled" in changed and \
@@ -1061,7 +1064,14 @@ async def patch_settings(req: SettingsPatchRequest, request: Request):
 @router.post("/data/export")
 async def export_data(request: Request):
     svc = _svc(request)
-    data = svc.export_all()
+    try:
+        data = svc.export_all()
+    except ExportIntegrityError as e:
+        # v0.17.6（H-1b）：解密失败即中止——宁可不产出，也不产出空内容备份
+        raise HTTPException(
+            409, f"导出已中止：{e.failures} 条数据无法解密（加密密钥缺失或"
+                 f"数据损坏）。这是为了防止生成内容被掏空的备份；请到「隐私」"
+                 f"页检查加密状态，如有 secret.key 备份请先恢复再导出。") from e
     svc.audit.add("data.exported", object_type="user", object_id="local",
                   detail={"sections": list(data.keys())})
     filename = f"memora-export-{datetime.now():%Y%m%d-%H%M%S}.json"
@@ -1101,6 +1111,13 @@ async def create_backup(request: Request):
     svc = _svc(request)
     try:
         info = backup_service.run_backup(svc)
+    except ExportIntegrityError as e:
+        # v0.17.6（H-1b）：与 /data/export 同口径——解密失败拒绝产出备份，
+        # 保留策略不运行（完好旧份不被空备份淘汰）
+        raise HTTPException(
+            409, f"备份已中止：{e.failures} 条数据无法解密（加密密钥缺失或"
+                 f"数据损坏）。这是为了防止生成内容被掏空的备份；请到「隐私」"
+                 f"页检查加密状态，如有 secret.key 备份请先恢复再备份。") from e
     except OSError as e:
         raise HTTPException(500, f"备份失败：{e}") from e
     return {"ok": True, **info}
@@ -1427,10 +1444,19 @@ async def rebuild_graph_relations(request: Request):
     active = [m["id"] for m in svc.memories.active_confirmed()]
     if not active:
         return {"ok": True, "job_id": "", "queued": 0}
-    jid = svc.jobs.enqueue("graph_extract", {"memory_ids": active})
+    # v0.17.6（A-M2）：分批入队——extract_relations 单批有 64 条安全上限，
+    # 此前单任务塞全部 id 会被静默截断：响应虚报受理数，剩余记忆永远没有
+    # 图谱边。现按 64 条一批拆分入队（worker 串行消费），queued 与实际
+    # 受理数一致；jobs 为批次数（1 批为常态，字段向后兼容）。
+    batch = EXTRACT_BATCH_LIMIT
+    job_ids = [svc.jobs.enqueue(
+        "graph_extract", {"memory_ids": active[i:i + batch]})
+        for i in range(0, len(active), batch)]
     svc.audit.add("graph.rebuild", object_type="graph", object_id="local",
-                  detail={"job_id": jid, "count": len(active)})
-    return {"ok": True, "job_id": jid, "queued": len(active)}
+                  detail={"job_id": job_ids[0], "count": len(active),
+                          "jobs": len(job_ids)})
+    return {"ok": True, "job_id": job_ids[0], "queued": len(active),
+            "jobs": len(job_ids)}
 
 
 # ── 模型列表拉取（设置页免手输模型名）──
@@ -1564,16 +1590,25 @@ async def asr_transcribe(request: Request):
                 "message": "本地语音识别已关闭，可在「隐私与设置」中开启"}
     # 流式读取 + 超限即断（v0.17.1）：此前 await request.body() 会把整个请求
     # 体先缓冲进内存、再由 asr 校验上限——超大请求体在被拒绝前即可造成内存
-    # 峰值。现边读边累计，超过上限立即返回，不进入识别。
+    # 峰值。现边读边累计，超过上限即停止缓冲，不进入识别。
+    # v0.17.6（A-L1）：超限后继续排空请求流再返回——此前立即 return，客户端
+    # 仍在上传，可能先收到网络错误而非「录音文件过大」的明确提示；排空保证
+    # 客户端发完整个请求体后完整收到响应。
     chunks: list[bytes] = []
     total = 0
+    overflow = False
     async for part in request.stream():
+        if overflow:
+            continue  # 已超限：仅排空丢弃，不再缓冲
         total += len(part)
         if total > asr.MAX_AUDIO_BYTES:
-            return {"ok": False,
-                    "message": "录音文件过大"
-                               f"（上限 {asr.MAX_AUDIO_BYTES // (1024 * 1024)}MB）"}
+            overflow = True
+            continue
         chunks.append(part)
+    if overflow:
+        return {"ok": False,
+                "message": "录音文件过大"
+                           f"（上限 {asr.MAX_AUDIO_BYTES // (1024 * 1024)}MB）"}
     body = b"".join(chunks)
     ok, text = await asyncio.to_thread(asr.transcribe_wav, body)
     if ok:

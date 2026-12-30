@@ -17,6 +17,17 @@ const JOB_LABEL: Record<string, string> = {
   profile_generate: "用户画像生成", proactive: "主动关心",
 };
 
+// 从对象中挑出指定键组成补丁（v0.17.6 F-L5 失败回滚用：只回滚本次改动
+// 涉及的键，不触碰其它字段——含用户正在编辑的未提交输入）
+function pickPartial<K extends keyof PrivacySettings>(
+  obj: PrivacySettings,
+  keys: K[],
+): Partial<PrivacySettings> {
+  const out: Partial<PrivacySettings> = {};
+  for (const k of keys) out[k] = obj[k];
+  return out;
+}
+
 export default function PrivacyPage({
   settings, onSettingsChange, showToast,
 }: Props) {
@@ -44,8 +55,24 @@ export default function PrivacyPage({
     }
   }, []);
 
+  // 服务端内容的基准快照（区分「心跳轮询送来引用变但内容未变的对象」
+  // 与「服务端真变了」；v0.17.6 F-L5）
+  const serverSnapRef = useRef("");
+
   useEffect(() => {
-    if (settings) setForm({ ...settings });
+    if (!settings) return;
+    const snap = JSON.stringify(settings);
+    // v0.17.6（F-L5）：App 有 15s 心跳轮询 refreshSettings，每次送来新的
+    // settings 对象；内容未变（仅引用变）时不重置 form——此前无条件重置
+    // 会把用户编辑中的未提交输入（如正在输入的留存天数）每 15s 抹掉一次。
+    // 内容真变了才跟随重置；且用户编辑中（form 与服务端基准不一致）时
+    // 即使内容变了也保留本地表单，等待其提交/还原（不打断输入）
+    if (snap === serverSnapRef.current) return;
+    const userEditing = form !== null && JSON.stringify(form) !== serverSnapRef.current;
+    serverSnapRef.current = snap; // 基准始终跟踪服务端内容
+    if (userEditing) return;
+    setForm({ ...settings });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings]);
 
   const loadAudit = useCallback(async () => {
@@ -97,6 +124,10 @@ export default function PrivacyPage({
 
   const patch = async (partial: Partial<PrivacySettings>, okMsg: string) => {
     if (!form) return;
+    // v0.17.6（F-L5）：记录调用时的表单快照，失败时只回滚本次 partial
+    // 涉及的键——闭包整体回滚（setForm(form)）在连续快速修改两个开关时，
+    // 首个失败的回滚会把第二个的乐观更新一并抹掉
+    const before = form;
     const next = { ...form, ...partial };
     setForm(next);
     try {
@@ -105,7 +136,10 @@ export default function PrivacyPage({
       showToast("ok", okMsg);
       loadAudit();
     } catch (e) {
-      setForm(form);
+      const rollback = pickPartial(
+        before, Object.keys(partial) as (keyof PrivacySettings)[],
+      );
+      setForm((cur) => (cur ? { ...cur, ...rollback } : cur));
       showToast("err", (e as Error).message);
     }
   };

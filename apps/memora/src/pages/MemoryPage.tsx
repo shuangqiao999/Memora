@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { MemoryItem, MemoryStats, MemoryType, PrivacySettings } from "../types";
 import { Badge, EmptyState, SectionTitle, Toggle, formatTime } from "../components";
@@ -99,7 +99,13 @@ export default function MemoryPage({
     return () => clearTimeout(t);
   }, [queryInput]);
 
+  // v0.17.6（F-M3）：列表加载请求序号——快速切换过滤条件时响应乱序到达，
+  // 迟到的旧响应会覆盖新结果（与 ChatPage loadSession 同一守卫范式；搜索
+  // 有 300ms 防抖略收窄窗口，过滤标签/类型下拉无防抖）
+  const loadSeqRef = useRef(0);
+
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const params: { status?: string; type?: string; q?: string } = {};
@@ -107,12 +113,14 @@ export default function MemoryPage({
       if (typeFilter) params.type = typeFilter;
       if (query) params.q = query;
       const data = await api.listMemories(params);
+      if (seq !== loadSeqRef.current) return; // 已有更新的请求：丢弃过期响应
       setMemories(data.memories);
       setStats(data.stats);
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       showToast("err", (e as Error).message);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [filter, typeFilter, query, showToast]);
 
@@ -139,7 +147,14 @@ export default function MemoryPage({
     }
   };
 
+  // v0.17.6（F-L3）：act 防重入——双击任意操作按钮（确认/禁用/删除/编辑
+  // 保存等）会并发两次请求（同一条记忆被重复操作，出现误导提示）。进行中
+  // 直接忽略；用 ref 而非 state，防同一帧内双击双双通过检查（仿 bulkBusy）
+  const actBusyRef = useRef(false);
+
   const act = async (fn: () => Promise<unknown>, okMsg: string): Promise<boolean> => {
+    if (actBusyRef.current) return false;
+    actBusyRef.current = true;
     try {
       await fn();
       showToast("ok", okMsg);
@@ -149,6 +164,8 @@ export default function MemoryPage({
     } catch (e) {
       showToast("err", (e as Error).message);
       return false;
+    } finally {
+      actBusyRef.current = false;
     }
   };
 
@@ -223,15 +240,20 @@ export default function MemoryPage({
     setMergeText(m.content);
   };
 
+  // v0.17.6（F-L3）：冲突裁决对话框防重入——双击「合并」曾并发两次请求
+  // （同页 bulkBusy 范式；请求期间禁用三个裁决按钮）
+  const [conflictBusy, setConflictBusy] = useState(false);
+
   const resolveConflict = async (
     action: "merge" | "overwrite" | "coexist",
   ) => {
-    if (!conflictFor) return;
+    if (!conflictFor || conflictBusy) return;
     if (action === "merge" && !mergeText.trim()) {
       showToast("err", "请先填写合并后的文本");
       return;
     }
     const target = conflictFor;
+    setConflictBusy(true);
     // v0.17.1：仅在裁决成功后才关闭对话框——此前 act 内部吞掉异常、永不
     // reject，导致失败时对话框也关闭、用户填写的合并文本丢失。
     const ok = await act(
@@ -240,6 +262,7 @@ export default function MemoryPage({
         : action === "overwrite" ? "新记忆已生效，冲突旧记忆已删除"
           : "两条记忆都已保留",
     );
+    setConflictBusy(false);
     if (ok) setConflictFor(null);
   };
 
@@ -709,6 +732,7 @@ export default function MemoryPage({
               <button
                 className="btn-ghost !py-1 text-xs"
                 title="两条记忆都保留，AI 自行斟酌"
+                disabled={conflictBusy}
                 onClick={() => resolveConflict("coexist")}
               >
                 并存
@@ -716,6 +740,7 @@ export default function MemoryPage({
               <button
                 className="btn-ghost !py-1 text-xs"
                 title="新记忆生效，冲突的旧记忆删除"
+                disabled={conflictBusy}
                 onClick={() => resolveConflict("overwrite")}
               >
                 覆盖
@@ -723,6 +748,7 @@ export default function MemoryPage({
               <button
                 className="btn-primary !py-1 text-xs"
                 title="按上面的合并文本生效一条新记忆，冲突的旧记忆删除"
+                disabled={conflictBusy}
                 onClick={() => resolveConflict("merge")}
               >
                 合并

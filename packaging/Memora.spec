@@ -87,6 +87,13 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
+    # v0.17.6（R-L15）：排除 numpy/pandas/scipy 是隐式约束——已核实当前
+    # src 无 numpy/pandas 导入（sherpa-onnx 纯 ctypes，不传递依赖 numpy），
+    # 排除无实际影响。但若未来某依赖传递引入 numpy，excludes 会在 Analysis
+    # 阶段静默不收集，frozen 运行时才 ImportError。验证方法：
+    # ① grep src/ 与 packaging/ 确认无 numpy/pandas 导入；② 打包后跑
+    # frozen 冒烟（scripts/smoke_test.py --frozen-exe），启动/lifespan
+    # 装配即暴露缺模块。若确需 numpy，从这里移除并重新验证包体大小。
     excludes=["tkinter", "matplotlib", "numpy", "pandas", "scipy",
               "PyQt5", "PySide6", "IPython", "jupyter",
               # v0.17.2：开发期类型检查工具，运行期无用（约 50MB）
@@ -105,7 +112,14 @@ def _exe_version_text() -> str:
 
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     m = re.search(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', text, re.M)
-    major, minor, patch = (int(g) for g in m.groups()) if m else (0, 0, 0)
+    if m is None:
+        # v0.17.6（R-L14）：失配即构建期报错——此前静默回退 (0,0,0)，
+        # 版本格式漂移（如加预发布后缀 1.2.3-rc1）会打出版本 0.0.0 的
+        # exe 且几乎无法察觉；构建期报错优于静默错版本。
+        raise RuntimeError(
+            "无法从 pyproject.toml 提取 X.Y.Z 版本号（exe 版本资源需要）；"
+            "版本格式若已漂移，请同步更新 packaging/Memora.spec 中的正则")
+    major, minor, patch = (int(g) for g in m.groups())
     nums = (major, minor, patch, 0)
     dot = ".".join(str(x) for x in nums)
     return f"""VSVersionInfo(

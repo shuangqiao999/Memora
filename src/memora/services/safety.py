@@ -22,8 +22,15 @@ logger = logging.getLogger(__name__)
 
 _PACKAGE_DATA = Path(__file__).resolve().parent.parent / "data"
 
-# 危机词前置排除字（"累死""忙死"等夸张用法不算危机）
+# 危机词前置排除字（"累死""忙死"等夸张用法不算危机）。
+# 与 data/crisis_keywords.json 的 exclusions 是两套互补机制：json 表「重叠
+# 排除短语」（按命中位置豁免短语覆盖段，如「自杀小队」中的「自杀」，见
+# _exclusion_spans）；本表是「前置排除字」（命中词紧邻左侧的字符/词，如
+# 「无聊想死」整体视为夸张用法）。新增条目须同步评估两侧语义。
 _EXCLUSION_PREFIXES = ("累", "忙", "困", "热", "馋", "笑", "闷", "急", "无聊")
+# 前缀窗（v0.17.6 A-L7）：取最长排除词长度个字符——此前固定 1 字符，
+# 双字词「无聊」永远命中不了（窗里只取得到单字），排除形同虚设。
+_PREFIX_WINDOW = max(len(p) for p in _EXCLUSION_PREFIXES)
 
 
 @dataclass
@@ -143,7 +150,9 @@ class SafetyService:
                 if i < 0:
                     break
                 start = i + len(kw)
-                prefix = text[max(0, i - 1):i]
+                # v0.17.6（A-L7）：前缀窗扩到最长排除词长度（双字词「无聊」
+                # 此前因窗只有 1 字符永不命中）
+                prefix = text[max(0, i - _PREFIX_WINDOW):i]
                 if any(prefix.endswith(ch) for ch in _EXCLUSION_PREFIXES):
                     continue
                 if any(s <= i and i + len(kw) <= e for s, e in spans):

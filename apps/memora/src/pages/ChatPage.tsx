@@ -103,6 +103,17 @@ export default function ChatPage({
   // v0.10.0：图片附件（data URL 发送；原图不落盘，转文字描述后进入对话）
   const [imageData, setImageData] = useState("");
   const [imagePreview, setImagePreview] = useState("");
+  // v0.17.6（F-L2）：图片预览 ObjectURL 生命周期——ref 跟踪当前 URL 供
+  // 卸载兜底释放（此前带图离开聊天页会泄漏一个 blob）；设置入口统一为
+  // setPreview，把 createObjectURL / revokeObjectURL 副作用移出 setState
+  // updater（StrictMode dev 下 updater 双跑此前会多泄漏一个 blob）
+  const imagePreviewRef = useRef("");
+  const setPreview = useCallback((url: string) => {
+    const old = imagePreviewRef.current;
+    if (old && old !== url) URL.revokeObjectURL(old);
+    imagePreviewRef.current = url;
+    setImagePreview(url);
+  }, []);
   // v0.17.1：刚发送图片的缩略图（仅内存）。done 后服务端消息只有文字
   // 描述，把缩略图重新挂回对应消息，本次会话内持续可见。
   const pendingImageRef = useRef("");
@@ -126,6 +137,10 @@ export default function ChatPage({
   const [voicePhase, setVoicePhase] = useState<
     "listening" | "thinking" | "speaking">("listening");
   const voiceOnRef = useRef(false);
+  // v0.17.6（F-M1）：会话 id 的 ref 镜像——语音循环在 await 间隙读取最新
+  // 会话（闭包里的 state 是陈旧的），用于「会话被外部切走」的防御性检测
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   // 聆听 Promise 的 resolve：stopAndTranscribe(autoSend=true) 完成时
   // 交还识别文本（失败为空串），语音循环据此决定下一步
   const voiceResolveRef = useRef<((t: string) => void) | null>(null);
@@ -227,6 +242,12 @@ export default function ChatPage({
     streamAbortRef.current?.abort();
     if (deltaRafRef.current !== null) {
       window.cancelAnimationFrame(deltaRafRef.current);
+    }
+    // v0.17.6（F-L2）：释放当前持有的图片预览 ObjectURL（此前带图离开
+    // 聊天页会泄漏一个 blob）
+    if (imagePreviewRef.current) {
+      URL.revokeObjectURL(imagePreviewRef.current);
+      imagePreviewRef.current = "";
     }
     timersRef.current.forEach((id) => window.clearTimeout(id));
     timersRef.current = [];
@@ -391,6 +412,13 @@ export default function ChatPage({
         setVoicePhase("listening");
         const text = await listenOnce();
         if (!voiceOnRef.current) break;
+        // v0.17.6（F-M1）：防御性双保险——语音模式中 loadSession/newChat
+        // 入口已拦截切会话；若仍发现会话被外部切走（未来新增入口遗漏拦截），
+        // 立即退出：绝不把识别文本发往旧会话、更不把旧会话消息覆盖进新视图
+        if (sessionIdRef.current && sessionIdRef.current !== sid) {
+          showToast("err", "已切换会话，退出语音陪伴模式");
+          break;
+        }
         const msg = text.trim();
         if (!msg) {
           // 没听到（误触/环境噪音）：再多听几次，连续空转就退出，
@@ -437,6 +465,10 @@ export default function ChatPage({
         setDraft("");
         if (!voiceOnRef.current) break;
         if (failed || !done || !reply.trim()) {
+          // v0.17.6（F-M1）：本流被主动中止（退出语音模式/卸载等）属预期
+          // 退出，不误报「发送失败」（此前切会话语径会弹误导文案）；仅真实
+          // 失败才提示并退出
+          if (abortCtrl.signal.aborted) break;
           showToast("err", failed || "发送失败，已退出语音陪伴模式");
           break;
         }
@@ -482,16 +514,22 @@ export default function ChatPage({
     }
   };
 
+  // 停止语音陪伴循环（语音按钮停止分支 / 删除当前会话共用）：置退出标记、
+  // 中止在途流；若正在录音先停掉并交识别回调——循环在下一检查点退出
+  const stopVoiceLoop = () => {
+    voiceOnRef.current = false;
+    streamAbortRef.current?.abort();
+    const rec = recorderRef.current;
+    if (rec?.recording) void stopAndTranscribe(undefined, true);
+  };
+
   // 语音按钮：开启/停止循环。停止时若正在聆听先停录音（识别回调
   // 唤醒循环、循环在检查点退出）；朗读中则等当前句读完（同步朗读
   // 无法打断）。
   const toggleVoiceMode = () => {
     if (voiceOnRef.current) {
-      voiceOnRef.current = false;
       // v0.17.2：若此刻正在流式生成，中止之（否则后端继续空耗 LLM）
-      streamAbortRef.current?.abort();
-      const rec = recorderRef.current;
-      if (rec?.recording) void stopAndTranscribe(undefined, true);
+      stopVoiceLoop();
       return;
     }
     if (!asrReady) return;
@@ -528,6 +566,15 @@ export default function ChatPage({
   const loadSeqRef = useRef(0);
 
   const loadSession = useCallback(async (id: string) => {
+    // v0.17.6（F-M1）：语音陪伴模式中拦截切会话——循环按快照 sid 持续写
+    // 旧会话，流结束后还会把旧会话消息覆盖进切走后的视图（侧栏此前仅以
+    // streaming 作守卫，语音循环不置 streaming，聆听/朗读阶段可点）。
+    // 选入口拦截而非侧栏整体禁用：交互一致（可点但提示），且搜索结果等
+    // 未来新增入口自动被覆盖
+    if (voiceOnRef.current) {
+      showToast("err", "语音陪伴模式中，请先点 🗣️ 退出再切换会话");
+      return;
+    }
     const seq = ++loadSeqRef.current;
     setSessionId(id);
     setDraft("");
@@ -538,10 +585,7 @@ export default function ChatPage({
     setShowMemoryPanel(false);
     setNotice("");
     setImageData("");
-    setImagePreview((old) => {
-      if (old) URL.revokeObjectURL(old);
-      return "";
-    });
+    setPreview("");
     // v0.17.2：切换会话即作废上一会话的在途图片缩略图与流式回复——避免旧
     // 缩略图挂到新会话、旧流继续消耗 LLM 并覆盖新会话视图。
     pendingImageRef.current = "";
@@ -562,9 +606,15 @@ export default function ChatPage({
       if (seq !== loadSeqRef.current) return;
       showToast("err", `加载会话失败：${(e as Error).message}`);
     }
-  }, [showToast]);
+  }, [showToast, setPreview]);
 
   const newChat = () => {
+    // v0.17.6（F-M1）：同 loadSession——语音模式中拦截新建对话（否则循环
+    // 继续写旧会话并把旧消息覆盖进空视图）
+    if (voiceOnRef.current) {
+      showToast("err", "语音陪伴模式中，请先点 🗣️ 退出再新建对话");
+      return;
+    }
     loadSeqRef.current++; // 作废在途的 loadSession 响应（与序号守卫同一机制）
     setSessionId("");
     setMessages([]);
@@ -577,10 +627,7 @@ export default function ChatPage({
     setNotice("");
     setCrisis(null);
     setImageData("");
-    setImagePreview((old) => {
-      if (old) URL.revokeObjectURL(old);
-      return "";
-    });
+    setPreview("");
     // v0.17.2：新对话即作废上一会话的在途图片缩略图与流式回复。
     pendingImageRef.current = "";
     streamAbortRef.current?.abort();
@@ -594,6 +641,9 @@ export default function ChatPage({
       ? `\n同时会清理其名下 ${n} 条「仅本会话」记忆（全局记忆保留）。`
       : "";
     if (!window.confirm(`删除该会话？其中的消息将一并删除，此操作不可恢复。${tip}`)) return;
+    // v0.17.6（F-M1）：删除的是当前会话且正处语音陪伴模式——先退出循环
+    // （否则 newChat 被语音模式拦截、循环还继续往正被删除的会话写）
+    if (s.id === sessionId && voiceOnRef.current) stopVoiceLoop();
     try {
       const r = await api.deleteSession(s.id, n > 0);
       if (s.id === sessionId) newChat();
@@ -691,11 +741,10 @@ export default function ChatPage({
       const url = String(reader.result || "");
       if (!url.startsWith("data:image/")) return;
       setImageData(url);
-      // 预览用本地 ObjectURL（发送后释放，不上传原图）
-      setImagePreview((old) => {
-        if (old) URL.revokeObjectURL(old);
-        return URL.createObjectURL(file);
-      });
+      // 预览用本地 ObjectURL（发送后释放，不上传原图）。
+      // v0.17.6（F-L2）：URL 先算好再进 setPreview——createObjectURL
+      // 副作用不再放在 setState updater 内（StrictMode dev 双跑会多泄漏）
+      setPreview(URL.createObjectURL(file));
     };
     reader.onerror = () => showToast("err", "读取图片失败");
     reader.readAsDataURL(file);
@@ -703,10 +752,7 @@ export default function ChatPage({
 
   const clearImage = () => {
     setImageData("");
-    setImagePreview((old) => {
-      if (old) URL.revokeObjectURL(old);
-      return "";
-    });
+    setPreview("");
   };
 
   // 发送 / 重新生成共用流式管道（regenerateId 非空 = 重新生成最后回复）
@@ -796,6 +842,12 @@ export default function ChatPage({
             clearDeltaBuf();  // v0.17.5：done 后不再接受任何增量帧
             setDraft("");
             if (e.session_id) {
+              // v0.17.6（F-M2）：onDone 是 async 但 streamChat 不等待它完成——
+              // finally 的 setStreaming(false) 先落地，用户随即切会话时本请求
+              // 可能仍在途；无守卫的 setMessages 会用旧会话消息覆盖新会话视图。
+              // 复用 loadSeqRef 序号范式：发起前记快照，落地前比对（切会话/
+              // 新建对话都会递增序号，与 loadSession 既有守卫同一机制）
+              const seq = loadSeqRef.current;
               try {
                 const data = await api.getSession(e.session_id);
                 const list: DisplayMessage[] = data.messages.map(
@@ -818,7 +870,8 @@ export default function ChatPage({
                   }
                   pendingImageRef.current = "";
                 }
-                setMessages(list);
+                // 已切走会话：丢弃过期响应（F-M2）
+                if (seq === loadSeqRef.current) setMessages(list);
               } catch {
                 /* 保留本地视图 */
               }

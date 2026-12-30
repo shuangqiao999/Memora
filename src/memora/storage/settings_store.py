@@ -42,7 +42,10 @@ class SettingsStore:
         try:
             return json.loads(row["value_json"])
         except Exception:
-            return default
+            # v0.17.6（B-L11）：行存在但 JSON 损坏时与 get_all 回落口径
+            # 一致——优先系统默认值（DEFAULT_SETTINGS），而非调用方传入
+            # 的 default（否则同一损坏键经不同读取路径得到两种结果）。
+            return DEFAULT_SETTINGS.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
         with self._db.transaction() as conn:

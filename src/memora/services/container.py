@@ -35,12 +35,26 @@ from .graph_service import GraphService
 from .intimacy_service import IntimacyService
 from .memory_service import MemoryService
 from .orchestrator import Orchestrator
-from .persona_service import PersonaService
+from .persona_service import PersonaService, is_valid_topic_list
 from .profile_service import ProfileService
 from .safety import SafetyService
 from .session_service import SessionService
 
 logger = logging.getLogger(__name__)
+
+
+class ExportIntegrityError(RuntimeError):
+    """导出/备份因存在无法解密的数据而中止（v0.17.6 H-1b）。
+
+    密钥缺失/不匹配/数据损坏时，decrypt 对历史密文静默返回空串——
+    若照常导出会得到「格式完好但内容被掏空」的备份文件，再经备份
+    保留策略逐步淘汰完好旧份，最终唯一副本也被掏空（不可逆丢失）。
+    因此导出路径检测到解密失败即中止，宁可不产出也不产出坏备份。
+    """
+
+    def __init__(self, failures: int) -> None:
+        super().__init__(f"导出中止：{failures} 条数据无法解密")
+        self.failures = failures
 
 
 class Services:
@@ -104,7 +118,9 @@ class Services:
             self.get_llm)
         self.intimacy_service = IntimacyService(
             self.intimacies, self.session_service, lambda: self.get_llm(),
-            settings=self.settings)  # v0.17.2（M2）：执行期复查记忆开关
+            settings=self.settings,  # v0.17.2（M2）：执行期复查记忆开关
+            # v0.17.6（A-L6）：人格回退口径对齐激活人格
+            persona_provider=lambda: self.personas.get_active_id())
         self.profile_service = ProfileService(
             self.profiles, self.memories, self.audit, self.get_llm,
             settings_store=self.settings, job_store=self.jobs,
@@ -268,7 +284,12 @@ class Services:
         logger.info("人格 %s 级联删除完成：记忆 %d 条（含向量/关系边）",
                     persona_id, len(mem_ids))
 
-    def export_all(self) -> dict:
+    def export_all(self, strict: bool = True) -> dict:
+        """全量导出。strict（默认 True，v0.17.6 H-1b）：存在无法解密的
+        历史密文时抛 ExportIntegrityError 中止，防空内容备份掏空备份链。
+        """
+        # 清掉导出窗口之外的历史解密失败残留（聊天路径等），只计本次
+        crypto.take_decrypt_failures()
         active_id = self.personas.get_active_id()
         profile = self.personas.get_profile(active_id)
         catalog = self.personas.list_catalog()
@@ -279,7 +300,7 @@ class Services:
             block = self.profiles.all_for_export(it["persona_id"])
             if block:
                 user_profile[it["persona_id"]] = block
-        return {
+        payload: dict[str, Any] = {
             "app": "Memora",
             # v0.17.5（M-2）：备份格式版本号——导入端据此诊断跨版本兼容
             # 问题；未来格式变更时旧版导入端可识别并提示升级。
@@ -323,6 +344,15 @@ class Services:
             "mood_entries": self.moods.all_for_export(),
             "audit_events": self.audit.list_events(limit=2000),
         }
+        # v0.17.6（H-1b）：导出窗口内出现解密失败 → 中止导出。宁可不产出，
+        # 也不产出「看似完好、实为空内容」的备份（保留策略会淘汰完好旧份）。
+        if strict:
+            failures = crypto.take_decrypt_failures()
+            if failures:
+                logger.error("导出完整性校验失败：%d 条数据无法解密，已中止",
+                             failures)
+                raise ExportIntegrityError(failures)
+        return payload
 
     def import_all(self, data: dict,
                    settings_keys: dict | None = None) -> dict:
@@ -371,6 +401,12 @@ class Services:
             expected = allowed.get(key)
             if expected is None or not isinstance(value, expected) \
                     or (expected is int and isinstance(value, bool)):
+                continue
+            # v0.17.6（A-M3）：no_memory_topics 元素级校验——非法元素
+            # （int/dict）与类型不符同口径跳过，不计入导入数；脏元素一旦
+            # 落库，消费点（提示词编译 join / 记忆抽取话题过滤）会抛
+            # TypeError 全站聊天瘫痪
+            if key == "no_memory_topics" and not is_valid_topic_list(value):
                 continue
             self.settings.set(key, value)
             n_set += 1

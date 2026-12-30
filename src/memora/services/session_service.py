@@ -198,7 +198,12 @@ class SessionService:
         return False
 
     async def generate_summary(self, session_id: str) -> bool:
-        """生成/更新会话滚动摘要（异步任务调用）。"""
+        """生成/更新会话滚动摘要（异步任务调用）。
+
+        v0.17.6（A-L4）：模型调用失败（LLMError）向上抛——由 worker 的
+        有界重试/死信机制接管，不再静默标记完成。返回 False 仅表示
+        「无需摘要」（会话不存在/消息不足/未配置模型/摘要为空）。
+        """
         session = self._store.get_session(session_id)
         if not session:
             return False
@@ -229,8 +234,13 @@ class SessionService:
                 [{"role": "user", "content": prompt_text}],
                 temperature=0.2, max_tokens=512, scene="summary")
         except LLMError as e:
+            # v0.17.6（A-L4）：向上抛交给死信机制——此前静默 return False，
+            # worker 无条件 mark_done：无死信无审计，摘要持续失败用户永远
+            # 不知（与 profile/proactive 的 raise→有界重试→死信契约对齐）。
+            # 自愈性：失败时 summary_upto 不推进，恢复后重试自动补上本批；
+            # 死信有界重试（默认 3 次），不会风暴。
             logger.warning("会话摘要生成失败（会话 %s）：%s", session_id, e)
-            return False
+            raise
         summary = (summary or "").strip()
         if not summary:
             return False

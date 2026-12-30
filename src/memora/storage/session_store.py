@@ -206,6 +206,9 @@ class SessionStore:
         口径（与记忆/画像注入的隐私边界一致）：
         - 只取同归属人格的会话（不跨人格）；
         - 排除当前会话与无痕会话（memory_disabled）；
+        - v0.17.6（H-1c）渠道隔离：QQ 群聊（qqg_ 前缀）是多人在读场景，
+          只注入其他群聊的摘要；非群聊（桌面/私聊）只注入非群聊摘要——
+          防私聊内容经「话题连续性」泄入群聊；
         - 只取已有非空摘要的会话，按最近活动倒序，最多 limit 条；
         - 摘要解密后截断 120 字——仅作自然衔接参考，不整段注入。
         """
@@ -222,6 +225,13 @@ class SessionStore:
         if exclude_session_id:
             sql += " AND id != ?"
             params.append(exclude_session_id)
+            # v0.17.6（H-1c）：按当前会话的渠道类过滤（群聊 ↔ 群聊，
+            # 非群聊 ↔ 非群聊）。substr 精确前缀比较，避免 LIKE 的
+            # 下划线通配语义（qqg_ 的 _ 会匹配任意字符）。
+            if exclude_session_id.startswith("qqg_"):
+                sql += " AND substr(id, 1, 4) = 'qqg_'"
+            else:
+                sql += " AND substr(id, 1, 4) != 'qqg_'"
         sql += " ORDER BY updated_at DESC LIMIT ?"
         params.append(max(1, limit))
         rows = self._conn.execute(sql, params).fetchall()

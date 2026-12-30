@@ -61,30 +61,54 @@ def current_versions() -> dict[str, str]:
     out["apps/memora/package.json"] = _json_version(
         "apps/memora/package.json", _read("apps/memora/package.json"))
 
-    out["src-tauri/Cargo.toml"] = _search(
-        "src-tauri/Cargo.toml", _read("apps/memora/src-tauri/Cargo.toml"),
+    out["apps/memora/src-tauri/Cargo.toml"] = _search(
+        "apps/memora/src-tauri/Cargo.toml",
+        _read("apps/memora/src-tauri/Cargo.toml"),
         r'\[package\][^[]*?version\s*=\s*"([^"]+)"', re.S)
 
-    out["src-tauri/tauri.conf.json"] = _json_version(
-        "src-tauri/tauri.conf.json",
+    out["apps/memora/src-tauri/tauri.conf.json"] = _json_version(
+        "apps/memora/src-tauri/tauri.conf.json",
         _read("apps/memora/src-tauri/tauri.conf.json"))
 
     # Cargo.lock：memora 包块内的 version（name 行之后第一行 version）
-    out["src-tauri/Cargo.lock"] = _search(
-        "src-tauri/Cargo.lock", _read("apps/memora/src-tauri/Cargo.lock"),
+    out["apps/memora/src-tauri/Cargo.lock"] = _search(
+        "apps/memora/src-tauri/Cargo.lock",
+        _read("apps/memora/src-tauri/Cargo.lock"),
         r'name = "memora"\nversion = "([^"]+)"')
 
     return out
 
 
+def _strip_fenced_code(text: str) -> str:
+    """去掉 ``` 围栏代码块（v0.17.6 R-L6）。
+
+    版本小节正则不应匹配代码块内的示例文本（如文档里的格式示例），
+    否则「小节缺失」会被误判为存在。
+    """
+    out: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            out.append(line)
+    return "\n".join(out)
+
+
 def check_changelog(version: str) -> None:
-    """CHANGELOG.md 必须有当前版本小节（## [X.Y.Z] 或 ## X.Y.Z）。
+    """CHANGELOG.md 必须有当前版本小节，且为完整 `## [X.Y.Z]` 格式。
 
     v0.17.5：发版漏写变更说明 → Release 摘要无从复制；与版本号一致性
     同门禁，bump 后忘写 CHANGELOG 在 CI 即红。
+
+    v0.17.6（R-L6）收紧：此前两个方括号均可选（`\\]?`），`## [0.17.5`
+    （缺右括号）甚至 `## 0.17.5`（无括号）都能通过，且会匹配代码块内
+    的示例文本。现要求完整的 `## [X.Y.Z]` 格式（Keep a Changelog，行首
+    锚定，日期可选），并先剔除围栏代码块。
     """
-    text = _read("CHANGELOG.md")
-    if not re.search(rf"^##\s*\[?{re.escape(version)}\]?", text, re.M):
+    text = _strip_fenced_code(_read("CHANGELOG.md"))
+    if not re.search(rf"^##\s*\[{re.escape(version)}\]", text, re.M):
         raise RuntimeError(
             f"CHANGELOG.md 缺少版本 {version} 的小节"
             f"（应为 '## [{version}] - 日期'，格式遵循 Keep a Changelog）")

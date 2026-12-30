@@ -1,10 +1,29 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { EmbeddingConfig, FallbackModel, ImportantDate, LLMConfig, PrivacySettings, ProviderDef, QQConfig, SessionItem, TTSVoice } from "../types";
 import { Badge, SectionTitle } from "../components";
 
 const RELEASES_URL =
   "https://github.com/shuangqiao999/Memora/releases/latest";
+
+// v0.17.6（F-L6）：给 fetch 加超时——检查更新直连 GitHub，此前网络挂起
+// （DNS/代理黑洞）时按钮长期停在「检查中…」无出路
+async function fetchWithTimeout(
+  url: string, ms: number, init?: RequestInit,
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } catch (e) {
+    if (ctrl.signal.aborted) {
+      throw new Error(`请求超时（超过 ${Math.round(ms / 1000)}s），请确认网络后重试`);
+    }
+    throw e;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 // v0.15.0：静默时段时间选项（每 30 分钟一档）
 const TIME_OPTIONS = Array.from({ length: 48 }, (_, i) =>
@@ -89,6 +108,39 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
   const [petEnabled, setPetEnabled] = useState(false);
   // v0.17.0：全局快捷键耳语（默认开；Ctrl+Alt+M 唤起速记小窗）
   const [whisperEnabled, setWhisperEnabled] = useState(true);
+
+  // v0.17.6（F-L6）：延时任务统一登记——doQqSave 的 3s 状态刷新与
+  // copyReleaseUrl 的 2s「已复制」复位此前裸用 setTimeout，离开设置页后
+  // 回调仍会触发（对已卸载组件 setState）。统一登记、卸载时全部清除
+  //（对照 ChatPage 的 later() 范式）
+  const timersRef = useRef<number[]>([]);
+  const later = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== id);
+      fn();
+    }, ms);
+    timersRef.current.push(id);
+  }, []);
+  useEffect(() => () => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+  }, []);
+
+  // 陪伴与语音设置应用到本地状态（挂载加载与失败回滚共用）
+  const applyCompanionSettings = (s: PrivacySettings) => {
+    setProactiveEnabled(!!s.proactive_enabled);
+    setProactiveHours(Number(s.proactive_interval_hours) || 6);
+    setProactiveTarget(s.proactive_target || "");
+    setQuietEnabled(!!s.quiet_hours_enabled);
+    setQuietStart(s.quiet_hours_start || "23:00");
+    setQuietEnd(s.quiet_hours_end || "07:00");
+    // 默认开启：旧库未播种该键时 undefined 也按开启处理
+    setBalanceEnabled(s.balance_reminder_enabled !== false);
+    setTtsVoice(s.tts_voice || "");
+    setPetEnabled(!!s.pet_enabled);
+    // 默认开启：旧库未播种该键时 undefined 也按开启处理
+    setWhisperEnabled(s.whisper_enabled !== false);
+  };
 
   // v0.15.0：重要日子加载——全量列表 + 未来一年临近度（下次发生日/距今天数
   // 由后端计算，前端不重复实现闰年回退等规则）；失败静默不阻塞其他设置
@@ -182,19 +234,7 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
     (async () => {
       // 陪伴与语音设置独立加载：失败不影响模型配置主流程
       try {
-        const s = await api.getSettings();
-        setProactiveEnabled(!!s.proactive_enabled);
-        setProactiveHours(Number(s.proactive_interval_hours) || 6);
-        setProactiveTarget(s.proactive_target || "");
-        setQuietEnabled(!!s.quiet_hours_enabled);
-        setQuietStart(s.quiet_hours_start || "23:00");
-        setQuietEnd(s.quiet_hours_end || "07:00");
-        // 默认开启：旧库未播种该键时 undefined 也按开启处理
-        setBalanceEnabled(s.balance_reminder_enabled !== false);
-        setTtsVoice(s.tts_voice || "");
-        setPetEnabled(!!s.pet_enabled);
-        // 默认开启：旧库未播种该键时 undefined 也按开启处理
-        setWhisperEnabled(s.whisper_enabled !== false);
+        applyCompanionSettings(await api.getSettings());
       } catch {
         /* ignore */
       }
@@ -224,6 +264,14 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
       onSettingsChange();
     } catch (e) {
       showToast("err", (e as Error).message);
+      // v0.17.6（F-L6）：失败回滚——调用方先乐观 setState 再请求，此前失败
+      // 仅 toast，UI 与服务端分叉。重拉设置按服务端真实值复位（对照
+      // PrivacyPage patch 的失败处理范式）
+      try {
+        applyCompanionSettings(await api.getSettings());
+      } catch {
+        /* 回滚重拉也失败：保持现状，用户可手动改回 */
+      }
     }
   };
 
@@ -419,8 +467,10 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
       showToast("ok", res.configured
         ? (qq.enabled ? "已保存，QQ 机器人正在后台启动…" : "已保存（机器人处于关闭状态）")
         : "已保存（未填写 App ID / Secret，机器人保持关闭）");
-      // 登录是异步的：稍后刷新一次状态，捕捉凭据错误（last_error）
-      setTimeout(() => {
+      // 登录是异步的：稍后刷新一次状态，捕捉凭据错误（last_error）。
+      // v0.17.6（F-L6）：经 later 登记——裸 setTimeout 在离开设置页后
+      // 回调仍会触发（对已卸载组件 setState）
+      later(() => {
         api.getQQConfig().then((cur) => {
           setQqStatus(cur);
           if (cur.last_error) showToast("err", cur.last_error);
@@ -460,9 +510,11 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
         local = h.version;
         setAppVersion(local);
       }
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         "https://api.github.com/repos/shuangqiao999/Memora/releases/latest",
-        { headers: { Accept: "application/vnd.github+json" } });
+        15_000,
+        { headers: { Accept: "application/vnd.github+json" } },
+      );
       if (!res.ok) throw new Error(`GitHub 返回 HTTP ${res.status}`);
       const data = await res.json() as { tag_name?: string };
       const tag = String(data.tag_name || "");
@@ -479,7 +531,8 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
     try {
       await navigator.clipboard.writeText(RELEASES_URL);
       setUrlCopied(true);
-      window.setTimeout(() => setUrlCopied(false), 2000);
+      // v0.17.6（F-L6）：经 later 登记，离开设置页后不再触发复位回调
+      later(() => setUrlCopied(false), 2000);
     } catch {
       showToast("err", "复制失败，请手动选中下方链接复制");
     }
