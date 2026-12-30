@@ -117,8 +117,9 @@ class SessionService:
                         trace_id=trace_id, actor="system")
         return msg
 
-    def delete_message(self, message_id: str) -> bool:
-        ok = self._store.delete_message(message_id)
+    def delete_message(self, message_id: str,
+                       session_id: str | None = None) -> bool:
+        ok = self._store.delete_message(message_id, session_id=session_id)
         if ok:
             self._audit.add("message.deleted", object_type="message",
                             object_id=message_id)

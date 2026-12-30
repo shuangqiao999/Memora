@@ -17,6 +17,15 @@ jobs:
           curl -LsSf https://astral.sh/uv/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      # v0.17.5：缓存 uv 下载/构建缓存（按锁文件失效）——此前每次 CI
+      # 全量重新下载全部依赖 wheel（约 1-2 分钟纯网络开销）
+      - name: 缓存 uv 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-
+
       - name: 按锁文件安装依赖（可复现）
         run: uv sync --extra dev --frozen
 
@@ -36,6 +45,34 @@ jobs:
 
       - name: 版本号一致性检查（6 处文件）
         run: uv run python scripts/check_version_sync.py
+
+  # ── 冒烟测试（v0.17.5 M-7）：pytest 覆盖「功能是否符合预期」，本
+  # job 覆盖「进程能否真的起来服务」——uvicorn 起不来 / lifespan 崩溃 /
+  # 依赖装配断裂时单测可以全绿而应用打不开。隔离端口 + 临时数据目录，
+  # 与 backend job 并行跑。
+  smoke:
+    name: 冒烟（拉起后端 + 健康探测）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: 缓存 uv 依赖缓存
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: uv-${{ runner.os }}-
+
+      - name: 按锁文件安装依赖
+        run: uv sync --extra dev --frozen
+
+      - name: 冒烟测试（隔离端口 + 临时数据目录）
+        run: uv run python scripts/smoke_test.py
 
   frontend:
     name: 前端（类型检查 + 构建）

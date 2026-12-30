@@ -77,7 +77,9 @@ Set-Location apps\memora; npm.cmd run tauri -- build; Set-Location ..\..
 ### 5. 发布
 
 ```powershell
-git add -A; git commit -m "chore: 发布 v0.8.0"
+# v0.17.5：-u 只暂存已跟踪文件的改动——此前 git add -A 会把本地未
+# 预期的临时产物（诊断日志、临时脚本输出等）一并卷进发版提交。
+git add -u; git commit -m "chore: 发布 v0.8.0"
 git tag v0.8.0
 git push origin main --tags
 ```

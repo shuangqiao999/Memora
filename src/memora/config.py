@@ -4,9 +4,12 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 def _get_root() -> Path:
@@ -27,6 +30,36 @@ def _get_data_dir() -> Path:
     return _get_root() / "data"
 
 
+def _env_int(name: str, default: int) -> int:
+    """环境变量整数解析：值非法回退默认并告警（v0.17.5）。
+
+    此前裸 int(os.getenv(...))：环境变量手误（如 MEMORA_PORT=abc）
+    会让整个应用在 import 阶段崩溃，用户无从知晓原因。
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("环境变量 %s=%r 不是合法整数，回退默认值 %d",
+                       name, raw, default)
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    """环境变量浮点解析：值非法回退默认并告警（同 _env_int 理由）。"""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning("环境变量 %s=%r 不是合法数值，回退默认值 %s",
+                       name, raw, default)
+        return default
+
+
 class MemoraConfig:
     """非端点配置（检索、抽取、安全、LLM 容错参数）。"""
 
@@ -35,47 +68,47 @@ class MemoraConfig:
         self.data_dir = _get_data_dir()
         self.db_path = Path(os.getenv("MEMORA_DB", str(self.data_dir / "memora.db")))
         self.host = os.getenv("MEMORA_HOST", "127.0.0.1")
-        self.port = int(os.getenv("MEMORA_PORT", "8700"))
+        self.port = _env_int("MEMORA_PORT", 8700)
 
         # ── 记忆检索与注入（设计书 §8.2：默认最多注入 5-8 条）──
-        self.memory_top_k = int(os.getenv("MEMORA_MEMORY_TOPK", "6"))
-        self.memory_min_confidence = float(os.getenv("MEMORA_MEMORY_MIN_CONF", "0.5"))
+        self.memory_top_k = _env_int("MEMORA_MEMORY_TOPK", 6)
+        self.memory_min_confidence = _env_float("MEMORA_MEMORY_MIN_CONF", 0.5)
         # 记忆注入的最低相关性打分（0-1），低于此值不注入，避免上下文污染
-        self.memory_min_score = float(os.getenv("MEMORA_MEMORY_MIN_SCORE", "0.08"))
+        self.memory_min_score = _env_float("MEMORA_MEMORY_MIN_SCORE", 0.08)
 
         # ── 语义检索（混合检索：sqlite-vec 向量索引 + RRF 融合）──
         # 向量 KNN 取回的候选数（再经有效性与距离阈值过滤后参与融合）
-        self.vector_top_k = int(os.getenv("MEMORA_VECTOR_TOPK", "24"))
+        self.vector_top_k = _env_int("MEMORA_VECTOR_TOPK", 24)
         # 余弦距离阈值（0-2）：超过视为语义不相关，直接排除
-        self.vector_max_distance = float(os.getenv("MEMORA_VECTOR_MAX_DISTANCE", "0.62"))
+        self.vector_max_distance = _env_float("MEMORA_VECTOR_MAX_DISTANCE", 0.62)
         # RRF（Reciprocal Rank Fusion）融合常数，学术标准值 60
-        self.rrf_k = int(os.getenv("MEMORA_RRF_K", "60"))
+        self.rrf_k = _env_int("MEMORA_RRF_K", 60)
         # Embedding 调用超时（秒）与回填批大小
-        self.embed_timeout = float(os.getenv("MEMORA_EMBED_TIMEOUT", "10.0"))
-        self.embed_batch_size = int(os.getenv("MEMORA_EMBED_BATCH", "16"))
+        self.embed_timeout = _env_float("MEMORA_EMBED_TIMEOUT", 10.0)
+        self.embed_batch_size = _env_int("MEMORA_EMBED_BATCH", 16)
 
         # ── 记忆图谱（参照 openakita 关系图谱：相似度边 + LLM 关系边）──
         # 图谱节点上限（按时间取最近的已确认记忆，防止大规模渲染卡顿）
-        self.graph_max_nodes = int(os.getenv("MEMORA_GRAPH_MAX_NODES", "160"))
+        self.graph_max_nodes = _env_int("MEMORA_GRAPH_MAX_NODES", 160)
         # 相似度边阈值（余弦距离 0-2）：小于等于此值连边；0.5 ≈ 相似度 0.5
-        self.graph_edge_max_distance = float(
-            os.getenv("MEMORA_GRAPH_EDGE_DISTANCE", "0.5"))
+        self.graph_edge_max_distance = _env_float(
+            "MEMORA_GRAPH_EDGE_DISTANCE", 0.5)
         # 每个节点最多保留的最近邻边数（控制图密度，避免毛线球）
-        self.graph_max_edges_per_node = int(
-            os.getenv("MEMORA_GRAPH_EDGES_PER_NODE", "4"))
+        self.graph_max_edges_per_node = _env_int(
+            "MEMORA_GRAPH_EDGES_PER_NODE", 4)
         # LLM 关系抽取：单次喂给模型的候选记忆条数上限
-        self.graph_relation_candidates = int(
-            os.getenv("MEMORA_GRAPH_RELATION_CANDIDATES", "80"))
+        self.graph_relation_candidates = _env_int(
+            "MEMORA_GRAPH_RELATION_CANDIDATES", 80)
 
         # ── 会话上下文与摘要（设计书 §5.2）──
-        self.context_recent_messages = int(os.getenv("MEMORA_CONTEXT_MESSAGES", "20"))
-        self.summary_interval = int(os.getenv("MEMORA_SUMMARY_INTERVAL", "20"))
+        self.context_recent_messages = _env_int("MEMORA_CONTEXT_MESSAGES", 20)
+        self.summary_interval = _env_int("MEMORA_SUMMARY_INTERVAL", 20)
 
         # ── 记忆抽取（设计书 §5.3：规则优先、模型抽取、置信度阈值）──
         self.extraction_enabled = os.getenv("MEMORA_EXTRACTION", "1") == "1"
         self.llm_extraction_enabled = os.getenv("MEMORA_LLM_EXTRACTION", "1") == "1"
-        self.extraction_min_confidence = float(os.getenv("MEMORA_EXTRACT_MIN_CONF", "0.6"))
-        self.extraction_transcript_limit = int(os.getenv("MEMORA_EXTRACT_TRANSCRIPT", "20"))
+        self.extraction_min_confidence = _env_float("MEMORA_EXTRACT_MIN_CONF", 0.6)
+        self.extraction_transcript_limit = _env_int("MEMORA_EXTRACT_TRANSCRIPT", 20)
 
         # ── 人格服务（设计书 §5.4/§7.2）──
         # 摘要类低影响更新自动写入草稿版本；风格/关系类高影响更新只生成提议待确认
@@ -91,14 +124,14 @@ class MemoraConfig:
         # 可能数十秒不响应，过短的超时会让探测被客户端取消——网关日志留下
         # 「错误请求」、消息白等一段才开讲。放宽后多数慢响应能正常完成；
         # 仍可用环境变量 MEMORA_SAFETY_LLM_TIMEOUT 覆盖。
-        self.safety_llm_timeout = float(os.getenv("MEMORA_SAFETY_LLM_TIMEOUT", "20.0"))
+        self.safety_llm_timeout = _env_float("MEMORA_SAFETY_LLM_TIMEOUT", 20.0)
 
         # ── LLM 容错（参照 StrategyForge core/config.py 模式）──
-        self.llm_max_retries = int(os.getenv("MEMORA_LLM_MAX_RETRIES", "3"))
-        self.llm_timeout = float(os.getenv("MEMORA_LLM_TIMEOUT", "120.0"))
-        self.llm_connect_timeout = float(os.getenv("MEMORA_LLM_CONNECT_TIMEOUT", "15.0"))
-        self.llm_max_concurrent = int(os.getenv("MEMORA_LLM_MAX_CONCURRENT", "3"))
-        self.llm_generation_timeout = float(os.getenv("MEMORA_LLM_GENERATION_TIMEOUT", "300.0"))
+        self.llm_max_retries = _env_int("MEMORA_LLM_MAX_RETRIES", 3)
+        self.llm_timeout = _env_float("MEMORA_LLM_TIMEOUT", 120.0)
+        self.llm_connect_timeout = _env_float("MEMORA_LLM_CONNECT_TIMEOUT", 15.0)
+        self.llm_max_concurrent = _env_int("MEMORA_LLM_MAX_CONCURRENT", 3)
+        self.llm_generation_timeout = _env_float("MEMORA_LLM_GENERATION_TIMEOUT", 300.0)
 
 
 config = MemoraConfig()

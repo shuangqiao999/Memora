@@ -34,9 +34,16 @@ LOCKED_BONUS = 0.5
 
 def _parse_dt(value: str) -> datetime | None:
     try:
-        return datetime.fromisoformat(value)
+        dt = datetime.fromisoformat(value)
     except (TypeError, ValueError):
         return None
+    # v0.17.5：时区感知时间戳归一化为本地 naive 时间——库内口径是 naive
+    # 本地时间（datetime.now()）；不归一化则 aware/naive 混用会在
+    # (now - ts) 减法与排序元组比较处抛 TypeError（违反本模块
+    # 「脏数据绝不抛异常」的承诺）。
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
 
 
 def quality_score(memory: dict, now: datetime | None = None) -> float:

@@ -9,9 +9,11 @@ import type {
   ProviderDef, QQConfig, SafetyResources, SessionItem, MessageItem, Stats,
 } from "./types";
 
-const API_BASE = import.meta.env.DEV
-  ? "/api/v1"
-  : "http://127.0.0.1:8700/api/v1";
+// v0.17.5：一律相对路径——生产构建由后端同源承载（Tauri 壳就绪后把主窗口
+// 导航到 http://127.0.0.1:8700/ 的 "/" 路由，静态资源与 API 同源），开发走
+// Vite 代理。此前生产硬编码 127.0.0.1:8700：用户自定义 MEMORA_PORT 或自托管
+// dist 时前端全部请求指向错误端口。相对路径对两种承载方式都自适应。
+const API_BASE = "/api/v1";
 
 // 本地 API token（v0.8.0）：桌面模式下由后端注入 index.html
 // （window.__MEMORA_TOKEN__）；开发模式无注入 → 不带该头（后端豁免）。
@@ -24,26 +26,54 @@ function authHeaders(): Record<string, string> {
   return t ? { "X-Memora-Token": t } : {};
 }
 
-async function req<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders(),
-      ...(options?.headers as Record<string, string> | undefined),
-    },
-  });
-  if (!res.ok) {
-    let msg = `请求失败（HTTP ${res.status}）`;
-    try {
-      const data = await res.json();
-      if (data?.detail) msg = String(data.detail);
-    } catch {
-      /* 忽略解析失败 */
+// v0.17.5：请求默认超时——此前 fetch 无超时：后端挂起时 UI 永远转圈
+// （用户无法分辨「仍在处理」还是「已死」）。30s 覆盖全部常规本地端点；
+// 可能合法更久的端点（TTS 合成 / LLM 连通性测试等）显式传更长值。
+const REQ_TIMEOUT_MS = 30_000;
+
+async function req<T>(
+  path: string,
+  options?: RequestInit,
+  timeoutMs: number = REQ_TIMEOUT_MS,
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  // 调用方自带 signal 时联动：调用方中止 → 本请求一并中止
+  const onOuterAbort = () => controller.abort();
+  options?.signal?.addEventListener("abort", onOuterAbort, { once: true });
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders(),
+        ...(options?.headers as Record<string, string> | undefined),
+      },
+    });
+    if (!res.ok) {
+      let msg = `请求失败（HTTP ${res.status}）`;
+      try {
+        const data = await res.json();
+        if (data?.detail) msg = String(data.detail);
+      } catch {
+        /* 忽略解析失败 */
+      }
+      throw new Error(msg);
     }
-    throw new Error(msg);
+    return res.json() as Promise<T>;
+  } catch (e) {
+    // 区分「超时中止」与「调用方主动中止」：前者给用户可读提示
+    if (controller.signal.aborted && !options?.signal?.aborted) {
+      throw new Error(
+        `请求超时（超过 ${Math.round(timeoutMs / 1000)}s），后端可能无响应`,
+      );
+    }
+    throw e;
+  } finally {
+    window.clearTimeout(timer);
+    options?.signal?.removeEventListener("abort", onOuterAbort);
   }
-  return res.json() as Promise<T>;
 }
 
 export const api = {
@@ -325,10 +355,11 @@ export const api = {
     }),
   // v0.9.0：从备份文件恢复（导出 JSON 原文；按 ID 合并，不覆盖本地）
   importData: (data: unknown) =>
+    // 大备份导入（逐条合并+索引）可能超过默认 30s
     req<{ ok: boolean; report: ImportReport }>("/data/import", {
       method: "POST",
       body: JSON.stringify(data),
-    }),
+    }, 120_000),
   // v0.16.0：定时自动备份（本机 backups 目录；手动触发/清单/删除/恢复）
   createBackup: () =>
     req<{ ok: boolean; file: string; size: number; removed: number }>(
@@ -340,10 +371,11 @@ export const api = {
       method: "DELETE",
     }),
   restoreBackup: (name: string) =>
+    // 备份恢复 = 导入语义，同 importData 给足余量
     req<{ ok: boolean; report: ImportReport }>(
       `/data/backups/${encodeURIComponent(name)}/restore`, {
         method: "POST",
-      }),
+      }, 120_000),
   listAudit: (limit = 50) =>
     req<{ events: AuditEvent[]; total: number }>(`/audit?limit=${limit}`),
 
@@ -411,10 +443,11 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
   testLLMConfig: (cfg: Omit<LLMConfig, "configured">) =>
+    // 后端真实调用一次 LLM（默认超时 120s），给足余量
     req<{ ok: boolean; message: string }>("/config/llm/test", {
       method: "POST",
       body: JSON.stringify(cfg),
-    }),
+    }, 180_000),
 
   // 语义检索（混合检索：Embedding + 本地向量索引）
   getEmbeddingConfig: () => req<EmbeddingConfig>("/config/embedding"),
@@ -426,10 +459,11 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
   testEmbeddingConfig: (cfg: { base_url: string; api_key: string; model: string }) =>
+    // 远端 embedding 服务网络调用，给足余量
     req<{ ok: boolean; message: string; dim: number }>("/config/embedding/test", {
       method: "POST",
       body: JSON.stringify(cfg),
-    }),
+    }, 60_000),
   reindexMemories: () =>
     req<{ ok: boolean; job_id: string }>("/memory/reindex", { method: "POST" }),
 
@@ -441,10 +475,11 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
   testQQConfig: (cfg: { app_id: string; app_secret: string }) =>
+    // QQ 开放平台网络调用，给足余量
     req<{ ok: boolean; message: string }>("/config/qq/test", {
       method: "POST",
       body: JSON.stringify(cfg),
-    }),
+    }, 60_000),
 
   // 记忆图谱（相似度边 + LLM 关系边）
   getGraph: (limit = 0) =>
@@ -460,10 +495,11 @@ export const api = {
     provider?: string; base_url?: string; api_key?: string;
     kind?: "llm" | "embedding";
   }) =>
+    // 远端模型服务网络调用，给足余量
     req<{ ok: boolean; models: string[] }>("/config/models", {
       method: "POST",
       body: JSON.stringify(p),
-    }),
+    }, 60_000),
 
   // ── 语音朗读（v0.9.0：Windows 系统本地合成，完全离线）──
   listTTSVoices: () =>
@@ -471,20 +507,25 @@ export const api = {
       "/tts/voices",
     ),
   speakTTS: (text: string, voice = "") =>
+    // Windows SAPI 同步合成：长文本可达数十秒，给足余量
     req<{ ok: boolean; message: string }>("/tts/speak", {
       method: "POST",
       body: JSON.stringify({ text, voice }),
-    }),
+    }, 180_000),
 
   // ── 本地语音识别（v0.11.0：sherpa-onnx 全离线；音频只发本机后端）──
   getAsrStatus: () =>
     req<{ available: boolean; enabled: boolean }>("/asr/status"),
   // 原始 WAV 字节上传（非 JSON，不能走 req 助手）
-  transcribeAudio: (wav: Blob) =>
-    fetch(`${API_BASE}/asr`, {
+  transcribeAudio: (wav: Blob) => {
+    // v0.17.5：本地转写可能较慢（长音频），给 300s 余量；超时给出可读提示
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 300_000);
+    return fetch(`${API_BASE}/asr`, {
       method: "POST",
       headers: { "Content-Type": "audio/wav", ...authHeaders() },
       body: wav,
+      signal: controller.signal,
     }).then(async (res) => {
       if (!res.ok) {
         let msg = `语音识别失败（HTTP ${res.status}）`;
@@ -498,7 +539,13 @@ export const api = {
       }
       return res.json() as Promise<
         { ok: boolean; text?: string; message?: string }>;
-    }),
+    }).catch((e: unknown) => {
+      if (controller.signal.aborted) {
+        throw new Error("语音识别超时（超过 300s），后端可能无响应");
+      }
+      throw e;
+    }).finally(() => window.clearTimeout(timer));
+  },
 };
 
 // ── 聊天 SSE 流 ──
@@ -592,29 +639,57 @@ export async function streamChat(
     }
   };
 
+  // v0.17.5：单帧解析（SSE 语义）——跳过注释行（心跳）、data 值去掉一个
+  // 前导空格、多行 data 按规范以 \n 拼接；坏包静默忽略不中断流。
+  const handleFrame = (raw: string) => {
+    let event = "message";
+    const dataLines: string[] = [];
+    for (const line of raw.split("\n")) {
+      if (line.startsWith(":")) continue; // 注释/心跳行
+      if (line.startsWith("event:")) {
+        event = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        let v = line.slice(5);
+        if (v.startsWith(" ")) v = v.slice(1); // 规范：仅去一个前导空格
+        dataLines.push(v);
+      }
+      // 其余字段（id/retry 等）忽略
+    }
+    const data = dataLines.join("\n");
+    if (!data.trim()) return;
+    try {
+      dispatch(event, JSON.parse(data));
+    } catch {
+      /* 忽略半包/坏包 */
+    }
+  };
+
+  // v0.17.5：行尾归一化（\r\n / \r → \n）后再按空行切帧。JSON 载荷中的
+  // 控制字符必为转义形式，原文 \r/\n 不会出现在合法 JSON 字符串内，
+  // 归一化安全；块边界拆开的 \r\n 对（块尾 \r + 块首 \n）归一后恰好
+  // 还原为空行，不会误切。
+  const pushChunk = (text: string) => {
+    buffer += text.replace(/\r\n?/g, "\n");
+    let idx: number;
+    while ((idx = buffer.indexOf("\n\n")) >= 0) {
+      const raw = buffer.slice(0, idx);
+      buffer = buffer.slice(idx + 2);
+      handleFrame(raw);
+    }
+  };
+
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx: number;
-      while ((idx = buffer.indexOf("\n\n")) >= 0) {
-        const raw = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
-        let event = "message";
-        let data = "";
-        for (const line of raw.split("\n")) {
-          if (line.startsWith("event:")) event = line.slice(6).trim();
-          else if (line.startsWith("data:")) data += line.slice(5).trim();
-        }
-        if (!data) continue;
-        try {
-          dispatch(event, JSON.parse(data));
-        } catch {
-          /* 忽略半包/坏包 */
-        }
-      }
+      pushChunk(decoder.decode(value, { stream: true }));
     }
+    // v0.17.5：尾帧冲刷——连接结束时处理残余缓冲（解码器收尾 + 最后一个
+    // 事件）。此前若服务端末事件后未再发空行、或连接被掐断，最后一帧会
+    // 被静默丢弃——done 事件丢失即让 UI 永远停在「生成中」。
+    buffer += decoder.decode();
+    if (buffer.trim()) handleFrame(buffer);
+    buffer = "";
   } catch (e) {
     // 连接被主动中止（组件卸载 / 切换会话 / 退出语音模式）：静默退出，
     // 不作为错误上报；其它异常照常抛出。

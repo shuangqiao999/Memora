@@ -123,6 +123,40 @@ def test_settings_and_audit(client):
     assert any(e["event_type"] == "settings.updated" for e in r.json()["events"])
 
 
+def test_settings_no_memory_topics_writes_active_persona(client):
+    """v0.17.5（H-2）：PATCH /settings 同步「不记忆话题」必须写入激活人格行，
+    而非默认 "local" 行。此前 save_profile 漏传 user_id（默认 "local"），会把
+    激活人格的完整 JSON 覆盖到 local 行——默认人格被毁、激活人格自身反而没写入。"""
+    svc = client.app.state.services
+    # 播种默认人格行（新库中 local 档案惰性创建）并记录其标识
+    local_default_name = svc.persona_service.get_or_create("local")[
+        "persona"]["stable_traits"]["ai_name"]
+    # 新建并激活一个非 local 人格
+    p = svc.persona_service.create_identity("温柔姐姐")
+    pid = p["user_id"]
+    assert pid != "local"
+    assert svc.personas.get_active_id() == pid
+    # 给激活人格一个区分性标识（否则与默认人格同模板，无法检测覆盖）
+    svc.persona_service.update_by_user(
+        {"stable_traits": {"ai_name": "小改"}}, user_id=pid)
+
+    r = client.patch("/api/v1/settings",
+                     json={"settings": {"no_memory_topics": ["前男友"]}})
+    assert r.status_code == 200
+
+    # 激活人格的 boundaries 应被更新（写到自己的行）
+    active = svc.personas.get_profile(pid)
+    assert active["persona"]["boundaries"]["no_memory_topics"] == ["前男友"]
+    assert active["persona"]["stable_traits"]["ai_name"] == "小改"
+
+    # local 人格不得被激活人格内容污染
+    local = svc.personas.get_profile("local")
+    assert local is not None
+    assert local["persona"]["stable_traits"]["ai_name"] == local_default_name
+    assert local["persona"].get("boundaries", {}).get(
+        "no_memory_topics") != ["前男友"]
+
+
 def test_proactive_target_setting_and_delete_clear(client):
     """v0.15.0：proactive_target 可设置（类型校验）；删除指定会话时清回自动。"""
     r = client.post("/api/v1/sessions", json={"title": "指定会话"})

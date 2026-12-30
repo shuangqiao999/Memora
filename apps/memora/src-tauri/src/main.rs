@@ -37,13 +37,34 @@ fn launcher_log(line: &str) {
         return;
     }
     use std::io::Write;
+    let path = dir.join("launcher.log");
+    // v0.17.5：简单轮转——超过 1MB 改名 launcher.log.1（覆盖旧备份）后
+    // 重开新文件。此前只追加不封顶，长期使用可涨到数 MB 妨碍排查。
+    // 改名失败（被其他实例占用等）容忍，继续追加。
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 1024 * 1024 {
+            let _ = std::fs::rename(&path, dir.join("launcher.log.1"));
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("launcher.log"))
+        .open(&path)
     {
         let _ = writeln!(f, "[{}] {}", utc_stamp(), line);
     }
+}
+
+/// 托盘气泡通知（v0.17.5：启动期关键异常的用户可见化——此前只写
+/// launcher.log，release 无控制台，用户无从知晓）。通知失败静默容忍。
+fn notify_user(app: &tauri::AppHandle, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title("Memora · 记忆伴侣")
+        .body(body)
+        .show();
 }
 
 fn utc_stamp() -> String {
@@ -287,7 +308,7 @@ fn attach_child_to_job(child: &Child) {
 #[cfg(not(target_os = "windows"))]
 fn attach_child_to_job(_child: &Child) {}
 
-fn launch_backend() {
+fn launch_backend(app: &tauri::AppHandle) {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
@@ -318,10 +339,26 @@ fn launch_backend() {
                 std::thread::sleep(Duration::from_millis(800));
             } else {
                 launcher_log("警告: 旧后端进程清理失败（可能被占用或权限不足）");
+                // v0.17.5：清理失败时旧后端继续占用 8700，新壳导航将落在
+                // 旧版页面——且守护探测不到异常（端口健康检查依旧通过），
+                // 全程静默。明确告知用户本次仍在用旧版本。
+                notify_user(app, &format!(
+                    "旧版本 Memora 后端（v{}）仍在运行且无法结束，本次将继续使用旧版本；\
+                     请重启电脑或手动结束 memora-backend 进程后重试",
+                    h.version
+                ));
             }
         } else {
             launcher_log(&format!(
                 "警告: 端口 8700 被非 Memora 服务占用 (app={})，仍尝试启动后端",
+                h.app
+            ));
+            // v0.17.5：非 Memora 服务占用端口 → 后端必然绑定失败进入崩溃
+            // 循环，而守护通知只说「反复出错」，用户无从理解真因。直接
+            // 告知端口冲突（仍尝试启动：占用方可能随即退出）。
+            notify_user(app, &format!(
+                "端口 8700 被其他程序占用（{}），Memora 后端可能无法启动；\
+                 请关闭占用程序后重启 Memora",
                 h.app
             ));
         }
@@ -807,7 +844,7 @@ fn restart_backend(handle: &tauri::AppHandle) {
     launcher_log(&format!("守护: 旧后端状态：{}", state));
 
     // 2) 重新启动（launch_backend 自带路径解析 / 复用判断 / Job 绑定）
-    launch_backend();
+    launch_backend(handle);
 
     // 3) 等待健康恢复（最多 60s），成功则重新导航主窗口
     for _ in 0..120u32 {
@@ -995,10 +1032,16 @@ fn main() {
             // 发生在单实例门禁之前：次实例被插件终止前仍会干扰健康后端
             // （旧版壳误开时会 taskkill 掉现行实例的后端）。移入 setup 后，
             // 次实例在单实例插件初始化阶段即退出，根本不会触碰后端。
-            launch_backend();
+            launch_backend(app.handle());
             // 托盘初始化失败只记日志，不中断应用启动
             if let Err(e) = setup_tray(app) {
                 launcher_log(&format!("警告: 托盘初始化失败（不影响主功能）: {}", e));
+                // v0.17.5：托盘不可用 = 没有「退出」入口（关闭按钮被拦截
+                // 转隐藏），告知后果与替代退出路径——此前用户只能任务管理器
+                // 强杀，或根本不知道如何退出。
+                notify_user(app.handle(),
+                    "系统托盘初始化失败：关闭窗口将最小化但无托盘图标可退出，\
+                     如需退出请通过任务管理器结束 Memora 进程");
             }
             // v0.8.1：后端就绪后导航主窗口到后端页面（修复桌面版全部 401）。
             // 开发构建走 vite devUrl（localhost:5173），跳过导航。

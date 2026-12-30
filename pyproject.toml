@@ -1,6 +1,6 @@
 [project]
 name = "memora"
-version = "0.17.4"
+version = "0.17.5"
 description = "Memora — 聊天陪伴式 AI 工具：长期记忆 + 动态人格 + 用户可控"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -76,6 +76,8 @@ files = [
     # v0.17.2：入口与全局配置纳入（两者已满足严格模式，防回归）
     "src/memora/main.py",
     "src/memora/config.py",
+    # v0.17.5：QQ 机器人纳入（M-6 并发重构时全量补齐注解，严格通过）
+    "src/memora/bot/qq_bot.py",
 ]
 ignore_missing_imports = true
 check_untyped_defs = true

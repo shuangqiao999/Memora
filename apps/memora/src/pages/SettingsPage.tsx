@@ -451,6 +451,15 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
     setUpdateState("checking");
     setUpdateErr("");
     try {
+      // v0.17.5：本地版本尚未取到（健康检查未就绪或失败）时当场补取——
+      // 此前拿空串对比：cmpVersion(tag, "") 恒为正，任何时刻点「检查更新」
+      // 都误报「有新版本」。补取仍失败则走 error 分支，绝不误报。
+      let local = appVersion;
+      if (!local) {
+        const h = await api.getHealth();
+        local = h.version;
+        setAppVersion(local);
+      }
       const res = await fetch(
         "https://api.github.com/repos/shuangqiao999/Memora/releases/latest",
         { headers: { Accept: "application/vnd.github+json" } });
@@ -459,7 +468,7 @@ export default function SettingsPage({ showToast, onSettingsChange }: Props) {
       const tag = String(data.tag_name || "");
       if (!tag) throw new Error("未返回版本信息");
       setLatestTag(tag);
-      setUpdateState(cmpVersion(tag, appVersion) > 0 ? "update" : "latest");
+      setUpdateState(cmpVersion(tag, local) > 0 ? "update" : "latest");
     } catch (e) {
       setUpdateErr((e as Error).message);
       setUpdateState("error");

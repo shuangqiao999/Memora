@@ -33,6 +33,14 @@
 
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $DeleteAppDataCheckboxState = 1
+    ; v0.17.5：删除前先结束 Memora 进程——应用仍在运行时壳持有
+    ; launcher.log、后端持有加密数据库与密钥，文件锁会让 RMDir /r
+    ; 部分失败、数据静默残留。taskkill 失败（进程不在/权限不足）
+    ; 一律容忍；结束后稍候让 OS 释放文件句柄。
+    DetailPrint "停止 Memora 进程..."
+    nsExec::ExecToLog 'taskkill /F /IM memora-backend.exe'
+    nsExec::ExecToLog 'taskkill /F /IM Memora.exe'
+    Sleep 800
     DetailPrint "清理 Memora 运行期数据..."
     RMDir /r "$LOCALAPPDATA\Memora"
     DetailPrint "Memora 运行期数据已清理"

@@ -24,10 +24,16 @@ import threading
 import wave
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# v0.17.5：有界重定向（与 vision.download_image 同构）——手动逐跳、
+# 每跳重验 http/https 协议、跳数有界，防重定向环挂满超时。
+_MAX_REDIRECTS = 5
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 
 # 单次识别音频上限（字节）：10MB WAV ≈ 16kHz/16bit 单声道约 5.5 分钟
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
@@ -209,25 +215,39 @@ async def download_audio(
     """下载远程音频（QQ 语音 voice_wav_url 等）。返回 (是否可用, 字节, 原因)。
 
     仅接受 http/https；流式读取并超过 MAX_AUDIO_BYTES 立即中断。
+    重定向手动逐跳跟随（每跳重验协议、跳数有界，v0.17.5）。
     （与 vision.download_image 同构，但上限与文案面向音频。）
     """
     if not url.lower().startswith(("http://", "https://")):
         return False, b"", "语音链接不是 http(s) 地址"
+    chunks: list[bytes] = []
     try:
-        async with (
-            httpx.AsyncClient(timeout=timeout,
-                              follow_redirects=True) as client,
-            client.stream("GET", url) as resp,
-        ):
-            if resp.status_code != 200:
-                return False, b"", f"语音下载失败（HTTP {resp.status_code}）"
-            chunks: list[bytes] = []
-            total = 0
-            async for piece in resp.aiter_bytes(64 * 1024):
-                total += len(piece)
-                if total > MAX_AUDIO_BYTES:
-                    return False, b"", "语音过大（上限 10MB）"
-                chunks.append(piece)
+        current = url
+        for _hop in range(_MAX_REDIRECTS + 1):
+            async with (
+                httpx.AsyncClient(timeout=timeout) as client,
+                client.stream("GET", current) as resp,
+            ):
+                status = resp.status_code
+                if status in _REDIRECT_CODES:
+                    # v0.17.5：手动逐跳——每跳重验协议、跳数有界
+                    nxt = urljoin(
+                        current, str(resp.headers.get("Location") or ""))
+                    if not nxt.lower().startswith(("http://", "https://")):
+                        return False, b"", "语音重定向目标不是 http(s) 地址"
+                    current = nxt
+                    continue
+                if status != 200:
+                    return False, b"", f"语音下载失败（HTTP {status}）"
+                total = 0
+                async for piece in resp.aiter_bytes(64 * 1024):
+                    total += len(piece)
+                    if total > MAX_AUDIO_BYTES:
+                        return False, b"", "语音过大（上限 10MB）"
+                    chunks.append(piece)
+                break
+        else:
+            return False, b"", "语音重定向次数过多（疑似重定向环）"
     except httpx.HTTPError as e:
         logger.warning("语音下载失败：%s", str(e)[:200])
         return False, b"", "语音下载失败（网络错误）"

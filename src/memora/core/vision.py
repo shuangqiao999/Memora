@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+from urllib.parse import urljoin
 
 import httpx
 
@@ -26,6 +27,12 @@ logger = logging.getLogger(__name__)
 
 # 单张图片上限（字节）：8MB，前端与后端双重校验
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+# v0.17.5：有界重定向——QQ 附件链接可能重定向到 CDN 域名，但自动跟随
+# 无跳数上限（重定向环会挂满超时）且不再校验目标协议。改为手动逐跳：
+# 每跳重验 http/https 协议、最多 _MAX_REDIRECTS 跳。
+_MAX_REDIRECTS = 5
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 
 # 支持的图片 MIME（与魔数嗅探结果对应）
 ALLOWED_MIMES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
@@ -131,25 +138,39 @@ async def download_image(url: str, timeout: float = 30.0) -> tuple[bool, bytes, 
     """下载远程图片（QQ 附件 URL 等）。返回 (是否可用, 字节, 失败原因)。
 
     仅接受 http/https；流式读取并在超过 MAX_IMAGE_BYTES 时立即中断，
-    防止超大附件撑爆内存。任何网络/协议错误都以 (False, 原因) 返回。
+    防止超大附件撑爆内存。重定向手动逐跳跟随（每跳重验协议、跳数有界，
+    v0.17.5）。任何网络/协议错误都以 (False, 原因) 返回。
     """
     if not url.lower().startswith(("http://", "https://")):
         return False, b"", "附件链接不是 http(s) 地址"
+    chunks: list[bytes] = []
     try:
-        async with (
-            httpx.AsyncClient(timeout=timeout,
-                              follow_redirects=True) as client,
-            client.stream("GET", url) as resp,
-        ):
-            if resp.status_code != 200:
-                return False, b"", f"附件下载失败（HTTP {resp.status_code}）"
-            chunks: list[bytes] = []
-            total = 0
-            async for piece in resp.aiter_bytes(64 * 1024):
-                total += len(piece)
-                if total > MAX_IMAGE_BYTES:
-                    return False, b"", "图片过大（上限 8MB）"
-                chunks.append(piece)
+        current = url
+        for _hop in range(_MAX_REDIRECTS + 1):
+            async with (
+                httpx.AsyncClient(timeout=timeout) as client,
+                client.stream("GET", current) as resp,
+            ):
+                status = resp.status_code
+                if status in _REDIRECT_CODES:
+                    # v0.17.5：手动逐跳——每跳重验协议、跳数有界
+                    nxt = urljoin(
+                        current, str(resp.headers.get("Location") or ""))
+                    if not nxt.lower().startswith(("http://", "https://")):
+                        return False, b"", "附件重定向目标不是 http(s) 地址"
+                    current = nxt
+                    continue
+                if status != 200:
+                    return False, b"", f"附件下载失败（HTTP {status}）"
+                total = 0
+                async for piece in resp.aiter_bytes(64 * 1024):
+                    total += len(piece)
+                    if total > MAX_IMAGE_BYTES:
+                        return False, b"", "图片过大（上限 8MB）"
+                    chunks.append(piece)
+                break
+        else:
+            return False, b"", "附件重定向次数过多（疑似重定向环）"
     except httpx.HTTPError as e:
         logger.warning("附件下载失败：%s", str(e)[:200])
         return False, b"", "附件下载失败（网络错误）"

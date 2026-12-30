@@ -39,8 +39,12 @@ export default function App() {
   const [pendingCount, setPendingCount] = useState(0);
   const [toast, setToast] = useState<Toast | null>(null);
   const [encWarning, setEncWarning] = useState<string | null>(null);
-  const [healthOk, setHealthOk] = useState(false);
+  // v0.17.5（F-1）：就绪后失联可见提示（后端重启/崩溃时用户能看见并在恢复后消失）
+  const [backendLost, setBackendLost] = useState(false);
   const toastTimer = useRef<number | null>(null);
+  // 轮询调度用的状态镜像（避免 effect 依赖对象引用导致定时器反复重建）
+  const settingsRef = useRef<PrivacySettings | null>(null);
+  const healthOkRef = useRef(false);
 
   const showToast = useCallback((kind: "ok" | "err", text: string) => {
     setToast({ kind, text });
@@ -50,7 +54,9 @@ export default function App() {
 
   const refreshSettings = useCallback(async () => {
     try {
-      setSettings(await api.getSettings());
+      const s = await api.getSettings();
+      setSettings(s);
+      settingsRef.current = s;
     } catch {
       /* 后端未就绪时静默 */
     }
@@ -80,12 +86,16 @@ export default function App() {
   const refreshHealth = useCallback(async () => {
     try {
       const h = await api.getHealth();
-      setHealthOk(true);
+      healthOkRef.current = true;
+      setBackendLost(false);
       setEncWarning(
         h.encrypted ? null : (h.encryption_note || "存储加密不可用"),
       );
     } catch {
-      /* 后端未就绪时静默 */
+      // v0.17.5（F-1）：失败翻回未就绪——心跳轮询据此自动恢复快重试；
+      // 已就绪过才失联时给出可见提示（启动期失败则保持静默）
+      healthOkRef.current = false;
+      if (settingsRef.current) setBackendLost(true);
     }
   }, []);
 
@@ -96,18 +106,33 @@ export default function App() {
     refreshHealth();
   }, [refreshSettings, refreshPersona, refreshPendingCount, refreshHealth]);
 
-  // 桌面版：本地后端需要几秒启动，未就绪时每 2 秒自动重试直至加载成功
+  // 桌面版：本地后端需要几秒启动，未就绪时自动重试直至加载成功。
+  // v0.17.5（F-1）：定时器只建一次、自调度——此前 effect 依赖 settings/
+  // healthOk 对象引用，每次刷新成功都重建 interval 并重置计时；单次刷新
+  // 耗时逼近周期时计时器总在触发前被重置，轮询实质停摆（后端迟迟不
+  // 就绪）。改为：未就绪 2s 快重试；就绪后降为 15s 心跳继续探活——
+  // 后端重启/崩溃时 healthOk 翻回 false，自动回到快重试直至恢复。
   useEffect(() => {
-    if (settings && healthOk) return;
-    const timer = window.setInterval(() => {
-      refreshSettings();
-      refreshPersona();
-      refreshPendingCount();
-      refreshHealth();
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [settings, healthOk, refreshSettings, refreshPersona, refreshPendingCount,
-      refreshHealth]);
+    let alive = true;
+    let timer: number | null = null;
+    const tick = async () => {
+      if (!alive) return;
+      await Promise.allSettled([
+        refreshSettings(),
+        refreshPersona(),
+        refreshPendingCount(),
+        refreshHealth(),
+      ]);
+      if (!alive) return;
+      const ready = settingsRef.current !== null && healthOkRef.current;
+      timer = window.setTimeout(tick, ready ? 15000 : 2000);
+    };
+    timer = window.setTimeout(tick, 2000);
+    return () => {
+      alive = false;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [refreshSettings, refreshPersona, refreshPendingCount, refreshHealth]);
 
   const badgeFor = (key: PageKey): number => {
     if (key === "memory") return pendingCount;
@@ -196,6 +221,13 @@ export default function App() {
             ⚠️ {encWarning}——请检查数据目录
             （%LOCALAPPDATA%\Memora）磁盘与权限，或重启应用；
             修复前产生的数据可能未加密保存。
+          </div>
+        )}
+        {/* ── 后端失联提示（v0.17.5 F-1：心跳探活失败时可见，恢复后自动消失）── */}
+        {backendLost && (
+          <div className="shrink-0 bg-amber-950/95 border-b border-amber-800 text-amber-200 text-xs px-4 py-2 leading-relaxed">
+            ⚠️ 与本地服务的连接中断（可能在重启或已崩溃），正在自动重试；
+            若长时间未恢复，请重启 Memora。
           </div>
         )}
         {page === "chat" && (

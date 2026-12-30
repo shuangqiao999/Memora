@@ -94,6 +94,77 @@ class PersonaPatchRequest(BaseModel):
     patch: dict[str, Any]
 
 
+# v0.17.5：人格补丁叶字段类型表（设计书 §7.1 schema 的 API 边界校验）。
+# 这些字段被提示词编译与各后台流程消费——脏值（如 humor_level="high"）
+# 一旦落库会污染后续每一轮聊天且跨重启持久。按 schema 校验、400 拒绝，
+# 绝不让非法数据进入存储。兼容两种补丁格式：点号叶键与节级嵌套字典。
+_PERSONA_LEAF_TYPES: dict[str, tuple] = {
+    "stable_traits.ai_name": (str,),
+    "stable_traits.address_style": (str,),
+    "stable_traits.tone": (str,),
+    "stable_traits.humor_level": (int,),
+    "stable_traits.directness": (int,),
+    "stable_traits.empathy_style": (str,),
+    "user_preferences.preferred_name": (str,),
+    "user_preferences.disliked_topics": (list,),
+    "user_preferences.preferred_response_length": (str,),
+    "user_preferences.advice_preference": (str,),
+    "memory_summary.key_facts": (list,),
+    "memory_summary.recent_events": (list,),
+    "memory_summary.active_concerns": (list,),
+    "boundaries.forbidden_topics": (list,),
+    "boundaries.no_memory_topics": (list,),
+    "boundaries.crisis_policy": (str,),
+    "safety.minor_flag": (bool,),
+    "safety.vulnerability_flag": (bool,),
+    "safety.dependency_risk": (str,),
+    "style_rules.do": (list,),
+    "style_rules.dont": (list,),
+    "style_rules.fallback_phrases": (list,),
+    "source_refs.memory_ids": (list,),
+    "source_refs.message_ids": (list,),
+}
+# apply_patch 忽略的系统字段（校验同样放行，保持行为一致）
+_PERSONA_SYSTEM_KEYS = frozenset(
+    ("version", "persona_id", "user_id", "updated_at"))
+
+
+def _check_persona_leaf(path: str, value: Any, expected: tuple) -> None:
+    if expected == (int,):
+        # bool 是 int 的子类，显式拒绝（True 不是合法的幽默等级）
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"人格字段 {path} 应为整数")
+        return
+    if expected == (list,):
+        if not isinstance(value, list):
+            raise ValueError(f"人格字段 {path} 应为列表")
+        return
+    if not isinstance(value, expected):
+        raise ValueError(
+            f"人格字段 {path} 类型不符：应为 {expected[0].__name__}")
+
+
+def _validate_persona_patch(patch: dict[str, Any]) -> None:
+    """校验人格补丁的键与值类型；非法抛 ValueError（路由层转 400）。"""
+    for key, value in patch.items():
+        if key in _PERSONA_SYSTEM_KEYS:
+            continue
+        if "." in key:
+            expected = _PERSONA_LEAF_TYPES.get(key)
+            if expected is None:
+                raise ValueError(f"未知的人格字段：{key}")
+            _check_persona_leaf(key, value, expected)
+        elif isinstance(value, dict):
+            for leaf, v in value.items():
+                path = f"{key}.{leaf}"
+                expected = _PERSONA_LEAF_TYPES.get(path)
+                if expected is None:
+                    raise ValueError(f"未知的人格字段：{path}")
+                _check_persona_leaf(path, v, expected)
+        else:
+            raise ValueError(f"非法的人格补丁：{key} 应为对象或点号字段")
+
+
 class LocksRequest(BaseModel):
     fields: list[str]
 
@@ -471,7 +542,9 @@ async def delete_session(session_id: str, request: Request,
 @router.delete("/sessions/{session_id}/messages/{message_id}")
 async def delete_message(session_id: str, message_id: str, request: Request):
     svc = _svc(request)
-    if not svc.session_service.delete_message(message_id):
+    # v0.17.5：校验消息确属该会话——防止路径错配跨会话误删
+    if not svc.session_service.delete_message(message_id,
+                                              session_id=session_id):
         raise HTTPException(404, "消息不存在")
     return {"ok": True}
 
@@ -699,6 +772,11 @@ async def patch_persona(req: PersonaPatchRequest, request: Request):
     svc = _svc(request)
     if not req.patch:
         raise HTTPException(400, "patch 不能为空")
+    # v0.17.5：边界类型校验——脏值不得落库（见 _PERSONA_LEAF_TYPES）
+    try:
+        _validate_persona_patch(req.patch)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     result = svc.persona_service.update_by_user(req.patch)
     return result
 
@@ -970,8 +1048,12 @@ async def patch_settings(req: SettingsPatchRequest, request: Request):
             profile = svc.persona_service.get_or_create()
             persona = profile["persona"]
             persona.setdefault("boundaries", {})["no_memory_topics"] = topics
+            # v0.17.5 修复：save_profile 的 user_id 默认 "local"，而此处 profile
+            # 是激活人格的档案——漏传 user_id 会把激活人格的完整 JSON 写入 local
+            # 行（覆盖默认人格文件），且激活人格自身的 boundaries 反而没写入。
             svc.personas.save_profile(
-                persona, locked_fields=profile.get("locked_fields"),
+                persona, user_id=profile["user_id"],
+                locked_fields=profile.get("locked_fields"),
                 pending=profile.get("pending"))
     return {"settings": svc.settings.get_all(), "changed": changed}
 

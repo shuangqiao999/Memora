@@ -134,6 +134,59 @@ export default function ChatPage({
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
+  // v0.17.5（F-2）：流式增量帧合并——SSE delta 极密（每秒可达数十个），
+  // 此前每个 delta 触发一次整页 setState 重渲染，长回复在低配机器上明显
+  // 卡顿。改为 ref 累积、每动画帧合并一次 setState（至多 ~60 次/秒，
+  // 与 token 密度解耦）。
+  const deltaBufRef = useRef("");
+  const deltaRafRef = useRef<number | null>(null);
+  const flushDelta = useCallback(() => {
+    deltaRafRef.current = null;
+    const t = deltaBufRef.current;
+    if (!t) return;
+    deltaBufRef.current = "";
+    setDraft((d) => d + t);
+  }, []);
+  const pushDelta = useCallback((t: string) => {
+    deltaBufRef.current += t;
+    if (deltaRafRef.current === null) {
+      deltaRafRef.current = window.requestAnimationFrame(flushDelta);
+    }
+  }, [flushDelta]);
+  // 清空缓冲并取消未冲刷帧：done/replace/切换会话前必须调用——否则
+  // 尾部 delta 会在消息重载之后落地，产生幽灵文本
+  const clearDeltaBuf = useCallback(() => {
+    deltaBufRef.current = "";
+    if (deltaRafRef.current !== null) {
+      window.cancelAnimationFrame(deltaRafRef.current);
+      deltaRafRef.current = null;
+    }
+  }, []);
+
+  // v0.17.5（F-2）：贴底滚动——仅当用户本就在底部附近才自动滚底；上滑
+  // 回顾历史时不再被每个流式 delta 拽回底部（滑回底部即恢复贴底）。
+  // 发送新消息 / 切换会话时强制重新贴底。
+  const scrollBoxRef = useRef<HTMLDivElement>(null);
+  const stickBottomRef = useRef(true);
+  const handleScroll = useCallback(() => {
+    const box = scrollBoxRef.current;
+    if (!box) return;
+    const distance = box.scrollHeight - box.scrollTop - box.clientHeight;
+    stickBottomRef.current = distance < 80;
+  }, []);
+
+  // v0.17.5（低危）：延时任务统一登记——此前 setTimeout 裸用（如 done 后
+  // 延迟再拉亲密度），组件卸载后回调仍会对已卸载组件 setState。统一
+  // 登记、卸载时全部清除。
+  const timersRef = useRef<number[]>([]);
+  const later = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== id);
+      fn();
+    }, ms);
+    timersRef.current.push(id);
+  }, []);
+
   const visionEnabled = settings?.vision_enabled !== false;
   const asrReady = asrStatus !== null && asrStatus.available && asrStatus.enabled;
 
@@ -167,10 +220,16 @@ export default function ChatPage({
 
   // 组件卸载兜底：释放麦克风（语音陪伴模式一并停循环）+ 中止在途聊天流
   // （否则离开聊天页后后端仍会继续生成，白白消耗 LLM）。
+  // v0.17.5：一并取消未冲刷的流式增量帧与全部登记的延时任务。
   useEffect(() => () => {
     voiceOnRef.current = false;
     recorderRef.current?.dispose();
     streamAbortRef.current?.abort();
+    if (deltaRafRef.current !== null) {
+      window.cancelAnimationFrame(deltaRafRef.current);
+    }
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
   }, []);
 
   // 停止录音 → 上传本机识别，返回识别文本（失败为空串）。
@@ -295,6 +354,10 @@ export default function ChatPage({
   const listenOnce = (): Promise<string> =>
     new Promise((resolve, reject) => {
       voiceResolveRef.current = resolve;
+      // v0.17.5：防御性清理——创建新录音器前释放既有实例。手动录音
+      // 切语音模式时旧实例会成孤儿（音轨/AudioContext/300s 定时器不释放、
+      // 麦克风长开），此处兜底回收（已停止的实例 dispose 为空操作）。
+      recorderRef.current?.dispose();
       const rec = new MicRecorder();
       recorderRef.current = rec;
       rec.start((wav) => {
@@ -359,7 +422,7 @@ export default function ChatPage({
                   setSessionId(sid);
                 }
               },
-              onDelta: (t) => { reply += t; setDraft((d) => d + t); },
+              onDelta: (t) => { reply += t; pushDelta(t); },
               onSafety: (e) => { if (e.resources) setCrisis(e.resources); },
               onNotice: (e) => setNotice(e.message),
               onDone: (e) => { done = true; if (e.session_id) sid = e.session_id; },
@@ -370,6 +433,7 @@ export default function ChatPage({
         } catch (e) {
           failed = (e as Error).message;
         }
+        clearDeltaBuf();  // v0.17.5：流已结束，作废未冲刷的增量帧
         setDraft("");
         if (!voiceOnRef.current) break;
         if (failed || !done || !reply.trim()) {
@@ -394,7 +458,7 @@ export default function ChatPage({
         refreshSessions();
         onMemoryChange();
         refreshIntimacy();
-        setTimeout(refreshIntimacy, 2500);
+        later(refreshIntimacy, 2500);
         // ③ 朗读：同步端点，播完才 resolve → 再继续听。朗读失败
         // （无语音包等）不打断对话，跳过朗读继续听。
         setVoicePhase("speaking");
@@ -413,6 +477,7 @@ export default function ChatPage({
       setVoicePhase("listening");
       recorderRef.current?.dispose();
       recorderRef.current = null;
+      clearDeltaBuf();  // v0.17.5：退出语音模式时作废残留增量帧
       setDraft("");
     }
   };
@@ -448,7 +513,13 @@ export default function ChatPage({
   }, [settings?.onboarding_done]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    // v0.17.5（F-2）：尊重用户滚动位置——上滑回顾历史时不拽回底部；
+    // 流式中（draft 非空）用即时滚动：每个 delta 都调 smooth 会让动画
+    // 不断互相打断，反而更卡。
+    if (!stickBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({
+      behavior: draft ? "auto" : "smooth",
+    });
   }, [messages, draft, notice]);
 
   // v0.17.1：会话加载请求序号。快速连点不同会话时响应乱序到达——迟到的
@@ -460,6 +531,8 @@ export default function ChatPage({
     const seq = ++loadSeqRef.current;
     setSessionId(id);
     setDraft("");
+    clearDeltaBuf();          // v0.17.5：作废上一会话可能残留的增量帧
+    stickBottomRef.current = true;  // v0.17.5：切会话强制贴底
     setMemoryCount(null);
     setMemoryRefs([]);
     setShowMemoryPanel(false);
@@ -496,6 +569,8 @@ export default function ChatPage({
     setSessionId("");
     setMessages([]);
     setDraft("");
+    clearDeltaBuf();              // v0.17.5：作废残留增量帧
+    stickBottomRef.current = true; // v0.17.5：新对话强制贴底
     setMemoryCount(null);
     setMemoryRefs([]);
     setShowMemoryPanel(false);
@@ -679,6 +754,13 @@ export default function ChatPage({
     streamAbortRef.current?.abort();
     const abortCtrl = new AbortController();
     streamAbortRef.current = abortCtrl;
+    clearDeltaBuf();  // v0.17.5：作废上一轮流可能残留的未冲刷增量帧
+    stickBottomRef.current = true;  // v0.17.5：发送即贴底
+    // v0.17.5（F-3）：done 兜底标记——后端契约「error 必伴随 done」，但
+    // 连接级中断（后端进程被杀 / 物理断连优雅关闭）仍可能让流正常结束
+    // 而收不到 done：此前 UI 停在「生成中」无任何提示。
+    let doneFired = false;
+    let sawError = false;
     try {
       await streamChat(
         {
@@ -691,7 +773,7 @@ export default function ChatPage({
           onMeta: (e) => {
             if (e.new_session || !sessionId) setSessionId(e.session_id);
           },
-          onDelta: (t) => setDraft((d) => d + t),
+          onDelta: pushDelta,
           onImage: (e) => {
             // 失败原因以 notice 呈现；成功描述随 done 后的消息刷新可见
             if (e.message) setNotice(e.message);
@@ -705,8 +787,13 @@ export default function ChatPage({
             if (e.resources) setCrisis(e.resources);
           },
           onNotice: (e) => setNotice(e.message),
-          onReplace: (e) => setDraft(e.text),
+          onReplace: (e) => {
+            clearDeltaBuf();  // v0.17.5：整体替换前作废缓冲，防幽灵文本
+            setDraft(e.text);
+          },
           onDone: async (e) => {
+            doneFired = true;
+            clearDeltaBuf();  // v0.17.5：done 后不再接受任何增量帧
             setDraft("");
             if (e.session_id) {
               try {
@@ -741,12 +828,21 @@ export default function ChatPage({
             // 亲密度评估在回复后异步进行：立即拉一次，延迟再拉一次
             // 以拿到本轮评估结果
             refreshIntimacy();
-            setTimeout(refreshIntimacy, 2500);
+            later(refreshIntimacy, 2500);
           },
-          onError: (e) => setNotice(e.message),
+          onError: (e) => {
+            sawError = true;
+            setNotice(e.message);
+          },
         },
         abortCtrl.signal,
       );
+      // v0.17.5（F-3）：流正常结束却没收到 done 事件——连接被掐断（非本端
+      // 主动中止）。保留已生成的部分内容（draft 不清空），给出可见提示；
+      // error 已提示过的不再重复（sawError）。
+      if (!doneFired && !sawError && !abortCtrl.signal.aborted) {
+        setNotice("与后端的连接中断，上方回复可能不完整；可重新发送或点击重新生成。");
+      }
     } catch (e) {
       setNotice(`发送失败：${(e as Error).message}`);
     } finally {
@@ -999,7 +1095,11 @@ export default function ChatPage({
         )}
 
         {/* 消息流 */}
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+        <div
+          ref={scrollBoxRef}
+          onScroll={handleScroll}
+          className="flex-1 overflow-y-auto px-4 py-4 space-y-4"
+        >
           {messages.length === 0 && !draft && (
             <div className="h-full flex items-center justify-center">
               <EmptyState
@@ -1223,7 +1323,10 @@ export default function ChatPage({
             {/* v0.17.0：语音陪伴模式开关（🗣️；聆听中呼吸灯） */}
             <button
               onClick={toggleVoiceMode}
-              disabled={!voiceMode && (!asrReady || streaming || transcribing)}
+              disabled={
+                !voiceMode
+                && (!asrReady || streaming || transcribing || recording)
+              }
               title={
                 voiceMode
                   ? "退出语音陪伴模式"

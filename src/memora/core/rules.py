@@ -13,7 +13,9 @@ _NAME_PATTERNS = [
     # 叫我 / 喊我 / 称呼我 XXX
     re.compile(r"(?:叫我|喊我|称呼我|叫(?:我)?作为)([\u4e00-\u9fa5A-Za-z0-9·]{1,12}?)(?:就好|就行|可以|呗|。|，|,|\s|$)"),
     # 我叫 XXX（后面不能跟动词性成分）
-    re.compile(r"我叫做|我叫(?![好是想在有不]) ?([\u4e00-\u9fa5·]{2,8})(?:。|，|,|！|!|\s|$)"),
+    # v0.17.5 修复：原写法第一分支「我叫做」无捕获组，命中后 group(1) 为
+    # None 导致 _clean(None) 崩溃、拖垮整个抽取任务；现合并为带统一捕获组
+    re.compile(r"(?:我叫做|我叫)(?![好是想在有不]) ?([\u4e00-\u9fa5·]{2,8})(?:。|，|,|！|!|\s|$)"),
 ]
 
 _BIRTHDAY_RE = re.compile(
@@ -82,8 +84,14 @@ def extract_rules(text: str) -> list[dict]:
     # 称呼 / 姓名
     for pat in _NAME_PATTERNS:
         for m in pat.finditer(text):
-            name = _clean(m.group(1))
-            if name and name not in ("谁", "什么", "谁啊"):
+            raw = m.group(1)
+            if not raw:  # 防御：捕获组未参与匹配时跳过（防 None.strip 崩溃）
+                continue
+            name = _clean(raw)
+            # v0.17.5：排除代词/疑问词开头——「我叫你过来一下」之类是指令
+            # 而非称呼（与 _LIKE_RE/_DISLIKE_RE 的代词前缀防护对齐）
+            if (name and not name.startswith(("你", "他", "她", "谁", "什么"))
+                    and name != "谁啊"):
                 add("fact", f"希望被称为「{name}」", 0.9, "normal", "name")
                 add("preference", f"喜欢的称呼：{name}", 0.85, "normal", "address")
 

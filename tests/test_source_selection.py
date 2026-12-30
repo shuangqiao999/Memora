@@ -179,3 +179,22 @@ def test_select_zero_vector_safe():
     pool, ranked = plan_selection(sources, 40, NOW)
     out = select_representatives(pool, vectors, ranked, 40)
     assert len(out) == 40
+
+
+# ── v0.17.5 回归：时区感知时间戳 ──────────────────────────────
+
+def test_tz_aware_timestamp_never_raises():
+    """时区感知时间戳不得引发 TypeError（v0.17.5）。
+
+    库内口径是 naive 本地时间；混入 aware 时间戳（如外部工具写入）时
+    (now - ts) 会抛 "can't subtract offset-naive and offset-aware
+    datetimes"，排序元组比较同样会炸——违反本模块「脏数据绝不抛异常」
+    的承诺。修复：_parse_dt 统一归一化为本地 naive 时间。
+    """
+    aware = {"id": "tz", "confidence": 0.8,
+             "updated_at": "2026-12-28T12:00:00+08:00"}
+    score = quality_score(aware, NOW)  # 修复前：TypeError
+    assert 0.0 <= score <= 1.0
+    # 与 naive 时间戳混合排序同样不得抛异常
+    ranked = rank_by_quality([aware, mem("naive", days_old=5)], NOW)
+    assert len(ranked) == 2

@@ -7,6 +7,39 @@ import threading
 import time
 
 
+def _setup_file_logging() -> None:
+    """memora logger 文件日志（v0.17.5：轮转 2MB × 3 份）。
+
+    此前应用 logger 无任何处理器：INFO 级日志被静默丢弃（lastResort
+    只输出 WARNING+ 到 stderr），打包版更是完全无落盘日志——出问题
+    无痕迹可查。写入数据目录 logs/memora.log；脱敏过滤器在安装处理器
+    后幂等补装（create_app 启动时也会装一次，双保险）。
+    日志配置失败绝不阻断启动（宁可没有文件日志，不可没有服务）。
+    """
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from pathlib import Path
+
+    from .config import config
+    from .core.logmask import install_mask_filter
+
+    try:
+        log_dir = Path(config.data_dir) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        lg = logging.getLogger("memora")
+        if not any(isinstance(h, RotatingFileHandler) for h in lg.handlers):
+            handler = RotatingFileHandler(
+                log_dir / "memora.log", maxBytes=2 * 1024 * 1024,
+                backupCount=3, encoding="utf-8")
+            handler.setFormatter(logging.Formatter(
+                "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+            lg.addHandler(handler)
+        lg.setLevel(logging.INFO)
+        install_mask_filter()
+    except Exception:
+        pass
+
+
 def _open_browser_when_ready(port: int, timeout_s: float = 30.0) -> None:
     """后台线程：等待本地服务就绪后自动打开默认浏览器（仅打包版使用）。"""
     import urllib.request
@@ -32,6 +65,9 @@ def main() -> None:
     import uvicorn
 
     from .config import config
+
+    # v0.17.5：文件日志先行（uvicorn 启动前的应用日志也能落盘）
+    _setup_file_logging()
 
     # 桌面模式：由 Tauri 壳以内置 sidecar 方式拉起（CREATE_NO_WINDOW），
     # 不打开浏览器、不打印控制台横幅——界面由桌面窗口承载。

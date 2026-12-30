@@ -65,6 +65,15 @@ def main() -> int:
     # 第二遍：统一写入（v0.17.2：任一文件写入失败 → 回滚已写文件，
     # 不留半升级状态；此前写一半失败会让 6 处版本号分裂）
     old = old_versions.pop()
+    # v0.17.5：单调性门禁——新版本必须严格大于当前版本。此前 0.17.4 →
+    # 0.17.4（原地踏步）甚至降级都放行：重复 tag 推送冲突、发版机打出
+    # 「新版本号更旧」的安装包。
+    def _tup(v: str) -> tuple[int, int, int]:
+        return tuple(int(x) for x in v.split("."))  # type: ignore[return-value]
+
+    if _tup(new) <= _tup(old):
+        print(f"FAIL: 新版本 {new} 未大于当前版本 {old}（发版必须单调递增）")
+        return 1
     for idx, (p, data, _) in enumerate(staged):
         try:
             p.write_bytes(data)

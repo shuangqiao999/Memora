@@ -2,7 +2,7 @@
 // 用户本人每日打卡心情（纯本机、备注加密存储），系统只附本地活动
 // 标注（聊天条数 / 深夜 🌙 / 重要日子 🎂）。AI 不推断心情、不代记、
 // 不评判——这里是你自己的记录本。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type {
   MoodCalendar, MoodDay, MoodKey, MonthlyReport,
@@ -68,12 +68,24 @@ export default function CompanionPage({ showToast }: {
     setConfirmDel(false);
   };
 
+  // v0.17.5：月份切换请求守卫——快速连切月份时两个请求的响应可能乱序
+  // 到达，迟到的旧响应会覆盖新月份日历（头部显示 1 月、日历却是 12 月，
+  // 打卡还会写进错误月份）。序号守卫：只允许最新一次请求写状态
+  // （与 ChatPage.loadSession 同一机制）。
+  const loadSeqRef = useRef(0);
+  // 异步回调（保存/删除后的重载）里读最新月份——避免用渲染闭包里的
+  // 陈旧月份回写，盖掉用户刚切换到的新月份
+  const monthRef = useRef(month);
+  monthRef.current = month;
+
   const load = useCallback(async (m: string, keepDay?: string) => {
+    const seq = ++loadSeqRef.current;
     try {
       const [r, rep] = await Promise.all([
         api.getMoodCalendar(m),
         api.getMonthlyReport(m),
       ]);
+      if (seq !== loadSeqRef.current) return; // 已有更新的月份切换：丢弃过期响应
       setCal(r);
       setMonthly(rep);
       // v0.17.2：保存/删除后若指定 keepDay，优先保留当前选中的日子（用新
@@ -90,6 +102,7 @@ export default function CompanionPage({ showToast }: {
         else { setSelected(""); setMoodDraft(""); setNoteDraft(""); }
       }
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       showToast("err", (e as Error).message);
     }
   }, [showToast]);
@@ -110,7 +123,8 @@ export default function CompanionPage({ showToast }: {
       showToast("ok", `已记录 ${Number(selected.slice(5, 7))}月${Number(selected.slice(8, 10))}日 的心情：${MOOD_META[moodDraft].label}`);
       // v0.17.2：保存后保留当前选中的日子（而非跳回今天），避免草稿被今日
       // 数据覆盖、连锁误改今日打卡。
-      await load(month, selected);
+      // v0.17.5：读最新月份——保存期间用户可能已切月，陈旧月份会盖掉新视图
+      await load(monthRef.current, selected);
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {
@@ -126,7 +140,8 @@ export default function CompanionPage({ showToast }: {
       await api.deleteMood(selected);
       showToast("ok", "已删除该日的心情打卡");
       setSelected(""); setMoodDraft(""); setNoteDraft("");
-      await load(month);
+      // v0.17.5：读最新月份（同 save 的理由）
+      await load(monthRef.current);
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {

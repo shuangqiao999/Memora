@@ -130,7 +130,13 @@ class MemoryService:
         if not text.strip():
             return []
 
-        candidates: list[dict] = list(core_rules.extract_rules(text))
+        try:
+            candidates: list[dict] = list(core_rules.extract_rules(text))
+        except Exception:
+            # v0.17.5：规则路是确定性快速路，其异常不应拖垮整个抽取任务
+            # （否则模型路抽取也一并丢失、任务转死信）；记录后继续走模型路。
+            logger.exception("规则记忆抽取失败（本轮跳过规则路，仅模型路）")
+            candidates = []
         if self._llm_extraction_on():
             candidates += await self._llm_extract(text)
 

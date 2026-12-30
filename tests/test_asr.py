@@ -336,6 +336,70 @@ async def test_download_audio_network_error(monkeypatch):
     assert ok is False and "网络错误" in err
 
 
+# ── v0.17.5 回归：有界重定向（与 test_vision 同构）──
+
+
+class _RedirectStream(_HttpFakeStream):
+    """重定向响应：携带 Location 头。"""
+
+    def __init__(self, location: str, status: int = 302):
+        super().__init__([], status)
+        self.headers: dict = {"Location": location}
+
+
+class _SequenceHttpx:
+    """按队列依次返回响应的 httpx 替身。"""
+
+    HTTPError = Exception  # 替身约定
+
+    def __init__(self, responses: list):
+        self._responses = list(responses)
+        self.captured: list = []
+
+    def AsyncClient(self, **_kwargs):  # noqa: N802
+        outer = self
+
+        class _Client:
+            def stream(self, method, url):
+                outer.captured.append((method, url))
+                return outer._responses.pop(0)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        return _Client()
+
+
+async def test_download_audio_follows_redirect(monkeypatch):
+    fake = _SequenceHttpx([
+        _RedirectStream("https://cdn.example.com/final.wav"),
+        _HttpFakeStream([b"RIFF....WAVE"]),
+    ])
+    monkeypatch.setattr(asr, "httpx", fake)
+    ok, data, err = await asr.download_audio("https://example.com/short")
+    assert ok is True and data == b"RIFF....WAVE" and err == ""
+    assert fake.captured[-1] == ("GET", "https://cdn.example.com/final.wav")
+
+
+async def test_download_audio_rejects_non_http_redirect(monkeypatch):
+    fake = _SequenceHttpx([_RedirectStream("ftp://example.com/v.wav")])
+    monkeypatch.setattr(asr, "httpx", fake)
+    ok, _data, err = await asr.download_audio("https://example.com/v.wav")
+    assert ok is False and "http" in err
+
+
+async def test_download_audio_redirect_loop_bounded(monkeypatch):
+    fake = _SequenceHttpx(
+        [_RedirectStream("https://example.com/v.wav")] * 10)
+    monkeypatch.setattr(asr, "httpx", fake)
+    ok, _data, err = await asr.download_audio("https://example.com/v.wav")
+    assert ok is False and "重定向" in err
+    assert len(fake.captured) <= asr._MAX_REDIRECTS + 1
+
+
 # ── 路由与设置键 ──
 
 def test_asr_status_route(client, monkeypatch):

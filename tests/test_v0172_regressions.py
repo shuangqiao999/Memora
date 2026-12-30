@@ -8,8 +8,9 @@
   互斥（「读快照→改→写回」全程临界区），并发写者不以旧快照互相覆盖。
 - db：Database 增加 transaction() 事务级串行化 + _closed（close 后
   拒绝惰性重开）。
-- qq_bot：_gen_lock_for_loop 在事件循环变化时重建生成锁（重启后锁
-  不再绑在已关闭的旧循环上）；_stop_locked 随实例废弃锁。
+- qq_bot：生成锁在事件循环变化时重建（重启后锁不再绑在已关闭的旧
+  循环上）；_stop_locked 随实例废弃锁。（v0.17.5 M-6 起演进为按会话
+  分锁 + 全局信号量，重建/废弃语义不变，测试同步改写为新机制。）
 
 服务/API 域：
 - M1 persona_service.suggest_updates LLM 返回后重读最新档案再落盘
@@ -134,36 +135,63 @@ def test_close_rejects_reopen(tmp_path):
         pass
 
 
-# ── 核心域：QQ 机器人生成锁循环感知 ──
+# ── 核心域：QQ 机器人会话锁/信号量循环感知（v0.17.5 M-6 演进）──
 
-def test_gen_lock_rebuilt_on_new_loop():
+def test_session_lock_rebuilt_on_new_loop():
     runner = qq_bot.QQBotRunner(services=None)
 
     async def _take():
-        return runner._gen_lock_for_loop()
+        return runner._session_lock("s1")
 
     l1 = asyncio.run(_take())
-    l2 = asyncio.run(_take())      # 新事件循环 → 重建
+    l2 = asyncio.run(_take())      # 新事件循环 → 整表重建
     assert l1 is not l2
-    assert runner._gen_lock is l2
+    assert runner._session_locks is not None
+    assert runner._session_locks["s1"] is l2
 
     async def _same():
-        return (runner._gen_lock_for_loop()
-                is runner._gen_lock_for_loop())
+        return (runner._session_lock("s1")
+                is runner._session_lock("s1"))
 
     assert asyncio.run(_same())    # 同一循环重复获取 → 同一把锁
 
+    # 不同会话 → 不同的锁（M-6 核心：会话之间互不阻塞）
+    async def _diff():
+        return runner._session_lock("a") is not runner._session_lock("b")
 
-def test_stop_locked_resets_gen_lock():
+    assert asyncio.run(_diff())
+
+
+def test_gen_sem_rebuilt_on_new_loop():
     runner = qq_bot.QQBotRunner(services=None)
-    runner._gen_lock = asyncio.Lock()
-    loop = asyncio.new_event_loop()
-    runner._gen_loop = loop
-    loop.close()
+
+    async def _take():
+        return runner._gen_sem_for_loop()
+
+    s1 = asyncio.run(_take())
+    s2 = asyncio.run(_take())      # 新事件循环 → 重建
+    assert s1 is not s2
+    assert runner._gen_sem is s2
+
+
+def test_stop_locked_resets_locks_and_bumps_generation():
+    runner = qq_bot.QQBotRunner(services=None)
+    gen0 = runner._generation
+
+    async def _take():
+        runner._session_lock("s1")
+        runner._gen_sem_for_loop()
+
+    asyncio.run(_take())
+    assert runner._session_locks is not None
     # thread/client 均为 None → 安全早退
     runner._stop_locked(timeout=0.1)
-    assert runner._gen_lock is None
-    assert runner._gen_loop is None
+    assert runner._session_locks is None
+    assert runner._session_locks_loop is None
+    assert runner._gen_sem is None
+    assert runner._gen_sem_loop is None
+    # 代际递增：旧实例在途回复据此放弃发送（v0.17.5 M-6）
+    assert runner._generation == gen0 + 1
 
 
 # ── M1：人格提议不回滚并发编辑 ──

@@ -25,6 +25,7 @@ from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from ..core import asr, vision
 from ..core.providers import _load_raw, _rmw_lock, _save_raw
@@ -39,6 +40,11 @@ _CHUNK_INTERVAL = 0.6
 _REPLY_TIMEOUT = 180
 # 消息去重窗口（平台可能重发同一事件，防止重复回复）
 _SEEN_LIMIT = 256
+# 回复生成全局并发上限（v0.17.5 M-6）：按会话分锁后不同会话可并发生成，
+# 信号量兜底防止齐发请求压垮本地模型 / 网关（QQ 场景并发天然低，3 足够）
+_GEN_CONCURRENCY = 3
+# 会话锁表容量上限：防止长期运行无限增长；淘汰时只动空闲锁
+_SESSION_LOCK_LIMIT = 64
 # 单条消息最多理解的图片数（防止一次多图耗尽 token；超出部分明示告知）
 _MAX_IMAGES_PER_MSG = 3
 
@@ -80,14 +86,14 @@ def render_face_markers(text: str) -> str:
     return _FACE_RE.sub(_sub, text)
 
 
-def _safe_int(value) -> int:
+def _safe_int(value: Any) -> int:
     try:
-        return int(value)  # type: ignore[arg-type]
+        return int(value)
     except (TypeError, ValueError):
         return 0
 
 
-def _att_field(att, name: str, default=""):
+def _att_field(att: Any, name: str, default: Any = "") -> Any:
     """兼容读取附件字段：可能给 dict 或带属性的对象；None 视为缺失（返回 default）。
 
     v0.13：fork 的 InboundAttachment 字段为 Optional（默认 None），须把
@@ -100,7 +106,7 @@ def _att_field(att, name: str, default=""):
     return default if v is None else v
 
 
-def extract_attachments(message) -> list[dict]:
+def extract_attachments(message: Any) -> list[dict]:
     """从消息事件提取附件并归一化为 dict 列表（官方 MessageAttachment）。
 
     字段（bot.q.qq.com 文档）：content_type（image/* / voice / video/mp4 /
@@ -177,7 +183,7 @@ class QQBotSettings:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data) -> QQBotSettings:
+    def from_dict(cls, data: object) -> QQBotSettings:
         data = data if isinstance(data, dict) else {}
         return cls(
             app_id=str(data.get("app_id", "")),
@@ -311,7 +317,8 @@ def _patch_botpy_voice_fields() -> None:
             continue
         _orig = cls.__init__
 
-        def _init(self, data, _orig=_orig):  # noqa: ANN001
+        def _init(self: Any, data: Any,  # noqa: ANN001
+                  _orig: Any = _orig) -> None:
             _orig(self, data)
             d = data if isinstance(data, dict) else {}
             self.asr_refer_text = str(d.get("asr_refer_text") or "")
@@ -321,7 +328,7 @@ def _patch_botpy_voice_fields() -> None:
         cls._memora_patched = True
 
 
-def _make_client(runner: QQBotRunner):
+def _make_client(runner: QQBotRunner) -> Any:
     """构造 botpy Client 子类实例（延迟导入 botpy；依赖缺失抛 ImportError）。"""
     import botpy
 
@@ -335,10 +342,10 @@ def _make_client(runner: QQBotRunner):
                 ext_handlers=False,
             )
 
-        async def on_group_at_message_create(self, message) -> None:
+        async def on_group_at_message_create(self, message: Any) -> None:
             await runner.handle_group_message(message)
 
-        async def on_c2c_message_create(self, message) -> None:
+        async def on_c2c_message_create(self, message: Any) -> None:
             await runner.handle_c2c_message(message)
 
     return MemoraBot()
@@ -366,22 +373,33 @@ class QQBotRunner:
     """QQ 机器人生命周期管理：启动/停止/重启、消息处理与回复聚合。
 
     由 FastAPI lifespan 持有（app.state.qq_runner）；配置保存时调用
-    ``start()`` 幂等重启。回复生成全局串行（一把异步锁），避免同会话
-    上下文交错与模型并发压力。
+    ``start()`` 幂等重启。
+
+    并发模型（v0.17.5 M-6 起）：回复生成**按会话分锁**——同一会话严格
+    串行（上下文不交错、分片发送不穿插），不同会话并行（一个会话的慢
+    回复不再拖累其他会话的消息）；全局信号量（``_GEN_CONCURRENCY``）
+    限制同时在生成的请求数，避免多会话齐发压垮本地模型 / 网关。此前为
+    全局一把锁串行所有回复：任一用户的长回复（上限 180s）会让其他所有
+    用户排队干等。
     """
 
-    def __init__(self, services) -> None:
+    def __init__(self, services: Any) -> None:
         self._svc = services
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._client = None
+        self._client: Any = None  # botpy.Client（无类型存根）；None=未启动
         self._stopping = False
-        self._gen_lock: asyncio.Lock | None = None  # 惰性创建（bot 线程循环内）
-        # 生成锁绑定的事件循环（v0.17.2）：机器人重启（保存配置触发）会换新
-        # 线程新循环，旧锁仍绑在已关闭的循环上——跨循环竞争获取会抛
-        # RuntimeError 且锁在 try 之外，导致消息石沉大海。_respond 检测到循环
-        # 变化即重建锁（见 _respond）。
-        self._gen_loop: asyncio.AbstractEventLoop | None = None
+        # v0.17.5（M-6）：会话级回复锁 + 全局并发生成信号量，均绑定 bot
+        # 事件循环惰性创建（循环变化即重建——机器人重启换新线程新循环，
+        # 旧锁绑在已关闭循环上，跨循环使用会抛 RuntimeError）。
+        self._session_locks: dict[str, asyncio.Lock] | None = None
+        self._session_locks_loop: asyncio.AbstractEventLoop | None = None
+        self._gen_sem: asyncio.Semaphore | None = None
+        self._gen_sem_loop: asyncio.AbstractEventLoop | None = None
+        # 重启代际（v0.17.5 M-6）：每次 start/stop 递增。旧实例线程在
+        # 生成途中被重启时，代际变化 → 生成完成后放弃发送（否则旧实例
+        # 还会用旧凭据身份补发一条迟到的回复）。
+        self._generation = 0
         self._seen: OrderedDict[str, None] = OrderedDict()
         self.last_error = ""
         self.started_at = ""
@@ -400,13 +418,15 @@ class QQBotRunner:
 
     def _audit_push(self, session_id: str, kind: str, openid: str,
                     ok: bool, reason: str = "", error_type: str = "",
-                    via: str = "") -> None:
+                    via: str = "", sent_chunks: int = 0) -> None:
         """QQ 主动推送结果写入审计日志（v0.12.1 诊断增强）。
 
         尽力而为：审计写入失败只记 debug，绝不影响推送返回值与主流程。
         openid 仅记前 8 位（平台标识符，便于核对目标映射）；via 记录
         实际发送通道（wakeup=官方召回通道 / normal=普通推送）；失败时
         另记平台错误描述（reason）与异常类型（error_type）。
+        sent_chunks（v0.17.5 M-6）：部分成功后失败时已发出的分片数——
+        用户侧看到「半截消息」而审计只记失败原因无从对账，必须记录。
         """
         detail: dict = {"kind": kind or "?",
                         "openid": (openid[:8] + "…") if openid else ""}
@@ -416,6 +436,8 @@ class QQBotRunner:
             detail["reason"] = reason
             if error_type:
                 detail["error_type"] = error_type
+            if sent_chunks > 0:
+                detail["sent_chunks"] = sent_chunks
         try:
             self._svc.audit.add(
                 "qq.push.sent" if ok else "qq.push.failed",
@@ -424,7 +446,7 @@ class QQBotRunner:
         except Exception:
             logger.debug("QQ 推送审计写入失败（不影响推送）")
 
-    def _send_chunk(self, client, loop, kind: str, openid: str,
+    def _send_chunk(self, client: Any, loop: Any, kind: str, openid: str,
                     chunk: str, wakeup: bool) -> None:
         """按指定通道发送一个文本分片（失败抛异常，由调用方统一处理）。
 
@@ -448,7 +470,15 @@ class QQBotRunner:
                 openid=openid, content=chunk, is_wakeup=True)
         else:
             coro = client.api.post_c2c_message(openid=openid, content=chunk)
-        asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=15)
+        # v0.17.5（M-6）：失败/超时取消 future——此前协程悬在（可能已关闭
+        # 的）循环里无人认领，解释器退出时报 "coroutine was never
+        # awaited"；取消后若协程尚未开始执行则由循环干净回收。
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            fut.result(timeout=15)
+        except BaseException:
+            fut.cancel()
+            raise
 
     def push_message(self, session_id: str, text: str) -> bool:
         """向 QQ 会话主动推送文本（同步 API；调用方应放线程池）。
@@ -485,6 +515,7 @@ class QQBotRunner:
         chunks = split_chunks(text)
         last_err: Exception | None = None
         last_via = channels[0][0]
+        sent = 0  # 最后一次通道尝试已发出的分片数（失败审计用，v0.17.5）
         for via, wakeup in channels:
             last_via = via
             sent = 0
@@ -507,7 +538,7 @@ class QQBotRunner:
             session_id, kind, openid, False,
             reason=str(last_err)[:200] if last_err else "未知错误",
             error_type=type(last_err).__name__ if last_err else "",
-            via=last_via)
+            via=last_via, sent_chunks=sent)
         return False
 
     # ── 生命周期 ──
@@ -544,10 +575,15 @@ class QQBotRunner:
         thread = self._thread
         self._thread = None
         self._stopping = True
-        # v0.17.2：生成锁随实例废弃——重启后按新循环重建（_respond 亦兜底检测
-        # 循环变化）。_seen 去重表跨重启保留是正确设计（防平台重发），不动。
-        self._gen_lock = None
-        self._gen_loop = None
+        # 重启代际递增（v0.17.5 M-6）：旧实例线程若在生成途中，完成后
+        # 依代际判定放弃发送。会话锁/信号量随实例废弃——重启后按新循环
+        # 重建（_session_lock/_gen_sem_for_loop 亦兜底检测循环变化）。
+        # _seen 去重表跨重启保留是正确设计（防平台重发），不动。
+        self._generation += 1
+        self._session_locks = None
+        self._session_locks_loop = None
+        self._gen_sem = None
+        self._gen_sem_loop = None
         client = self._client
         # client 尚未就绪（线程刚起步）：最多等 2 秒等它出现
         if client is None and thread is not None and thread.is_alive():
@@ -632,7 +668,7 @@ class QQBotRunner:
             self._seen.popitem(last=False)
         return True
 
-    async def handle_group_message(self, message) -> None:
+    async def handle_group_message(self, message: Any) -> None:
         """群聊 @ 消息：文本 + 图片/语音附件 → 群专属会话。"""
         content = render_face_markers(
             (getattr(message, "content", "") or "").strip())
@@ -661,7 +697,7 @@ class QQBotRunner:
             session_id=session_id_for_group(group_openid),
             title=(content or _note_title(notes))[:24])
 
-    async def handle_c2c_message(self, message) -> None:
+    async def handle_c2c_message(self, message: Any) -> None:
         """私聊（C2C）消息：用户 openid → 用户专属会话（支持图片/语音附件）。"""
         content = render_face_markers(
             (getattr(message, "content", "") or "").strip())
@@ -770,7 +806,7 @@ class QQBotRunner:
             return f"[用户发送了一段语音] 平台转写：{platform_text}"
         return fallback
 
-    async def _image_note(self, att: dict, client) -> str:
+    async def _image_note(self, att: dict, client: Any) -> str:
         """单张图片 → 聊天注记。任何失败都降级为友好注记，不阻断消息。"""
         if client is None:
             return "[用户发送了一张图片]（尚未配置聊天模型，无法理解图片）"
@@ -785,40 +821,82 @@ class QQBotRunner:
             return f"[用户发送了一张图片]（{desc}）"
         return f"[用户发送了一张图片] {desc}"
 
-    def _gen_lock_for_loop(self) -> asyncio.Lock:
-        """返回绑定当前事件循环的生成锁；循环变化即重建（v0.17.2）。
+    def _session_lock(self, session_id: str) -> asyncio.Lock:
+        """会话级回复锁（v0.17.5 M-6）：同会话严格串行、异会话并行。
 
-        机器人重启（保存配置触发）会换新线程新循环，若沿用绑在已关闭旧循环
-        上的锁，并发回复时竞争获取会抛 RuntimeError——该锁在 _respond 的
-        try 之外，异常直接冲出，且此时消息已被去重消费（用户侧石沉大海）。
+        锁表绑定 bot 事件循环惰性创建，循环变化（机器人重启换新线程
+        新循环）即整表重建——沿用旧循环上的锁跨循环使用会抛
+        RuntimeError。表容量有上限，淘汰时只动空闲锁（正在使用的锁
+        被两个 _respond 共享着，淘汰会破坏串行语义）。
         """
         loop = asyncio.get_running_loop()
-        if self._gen_lock is None or self._gen_loop is not loop:
-            self._gen_lock = asyncio.Lock()
-            self._gen_loop = loop
-        return self._gen_lock
+        locks = self._session_locks
+        if locks is None or self._session_locks_loop is not loop:
+            locks = {}
+            self._session_locks = locks
+            self._session_locks_loop = loop
+        lock = locks.get(session_id)
+        if lock is None:
+            if len(locks) >= _SESSION_LOCK_LIMIT:
+                for sid in list(locks):
+                    if not locks[sid].locked():
+                        del locks[sid]
+                        break
+            lock = asyncio.Lock()
+            locks[session_id] = lock
+        return lock
 
-    async def _respond(self, message, *, content: str, session_id: str,
+    def _gen_sem_for_loop(self) -> asyncio.Semaphore:
+        """全局并发生成信号量（v0.17.5 M-6）；循环变化即重建（同上）。"""
+        loop = asyncio.get_running_loop()
+        sem = self._gen_sem
+        if sem is None or self._gen_sem_loop is not loop:
+            sem = asyncio.Semaphore(_GEN_CONCURRENCY)
+            self._gen_sem = sem
+            self._gen_sem_loop = loop
+        return sem
+
+    async def _respond(self, message: Any, *, content: str, session_id: str,
                        title: str) -> None:
-        """生成回复并分片发送；生成失败/超时回复兜底文案。"""
-        async with self._gen_lock_for_loop():
-            try:
-                reply = await asyncio.wait_for(
-                    self._generate_reply(session_id, content, title),
-                    timeout=_REPLY_TIMEOUT)
-            except TimeoutError:
-                logger.warning("QQ 机器人回复生成超时（会话 %s）", session_id)
-                reply = "这条回复想太久了，先撤了——再给我一次机会试试？"
-            except Exception:  # noqa: BLE001
-                logger.exception("QQ 机器人回复生成失败")
-                reply = "我这边出了点小状况，稍后再试试好不好？"
-        for chunk in split_chunks(reply):
-            try:
-                await message.reply(content=chunk)
-            except Exception:  # noqa: BLE001
-                logger.exception("QQ 机器人消息发送失败")
-                break
-            await asyncio.sleep(_CHUNK_INTERVAL)
+        """生成回复并分片发送；生成失败/超时回复兜底文案。
+
+        并发模型见类 docstring（v0.17.5 M-6）：会话锁内串行生成 + 发送，
+        全局信号量限制同时在生成的请求数。
+        """
+        # 重启代际守卫：生成期间机器人被重启（保存配置触发，新线程新
+        # 循环）时，旧实例不再补发——否则用户会收到一条用旧身份、迟到
+        # 且可能重复的回复。
+        gen = self._generation
+        async with self._session_lock(session_id):
+            async with self._gen_sem_for_loop():
+                try:
+                    reply = await asyncio.wait_for(
+                        self._generate_reply(session_id, content, title),
+                        timeout=_REPLY_TIMEOUT)
+                except TimeoutError:
+                    logger.warning("QQ 机器人回复生成超时（会话 %s）", session_id)
+                    reply = "这条回复想太久了，先撤了——再给我一次机会试试？"
+                except Exception:  # noqa: BLE001
+                    logger.exception("QQ 机器人回复生成失败")
+                    reply = "我这边出了点小状况，稍后再试试好不好？"
+            if self._generation != gen:
+                logger.info("QQ 机器人已重启，丢弃旧实例生成的回复（会话 %s…）",
+                            session_id[:8])
+                return
+            # 分片发送保持在会话锁内：同一会话的两条消息若并发发送，
+            # 分片会互相穿插（用户读到拼接错乱的半截话）。
+            for chunk in split_chunks(reply):
+                try:
+                    await message.reply(content=chunk)
+                except Exception:  # noqa: BLE001
+                    # 保守权衡（v0.17.5 审查核实项）：发送失败不自动重试、
+                    # 不降级补发短文案——QQ 被动回复有时间窗与长度限制，
+                    # 失败原因未知（频控 / 时间窗过期 / 内容审核），盲目
+                    # 重试易造成重复发送，降级重发则丢失已生成内容。仅记
+                    # 日志并放弃剩余分片（消息已落库，桌面端可见全文）。
+                    logger.exception("QQ 机器人消息发送失败")
+                    break
+                await asyncio.sleep(_CHUNK_INTERVAL)
 
     async def _generate_reply(self, session_id: str, content: str,
                               title: str) -> str:

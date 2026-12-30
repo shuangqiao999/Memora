@@ -25,6 +25,21 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _as_int(value: Any) -> int | None:
+    """备份行的数值字段安全解析；非法（如手改损坏的 "abc"）返回 None。
+
+    v0.17.5（M-2）：此前 bulk_import 对 summary_upto 等裸 int()，单条坏
+    数据抛 ValueError 会回滚整个导入事务——且人格已先行提交，恢复处于
+    半完成态。现由调用方按「坏行跳过 + 计数」处理。
+    """
+    if value is None or value == "":
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class SessionStore:
 
     def __init__(self, db: Database) -> None:
@@ -287,11 +302,18 @@ class SessionStore:
             "SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone()
         return dict(row) if row else None
 
-    def delete_message(self, message_id: str) -> bool:
+    def delete_message(self, message_id: str,
+                       session_id: str | None = None) -> bool:
+        """软删消息。v0.17.5：可选校验会话归属——路由层传入 session_id
+        防止路径错配跨会话误删（此前仅按 message_id 删除，URL 中的
+        session_id 形同虚设）。"""
+        sql = "UPDATE messages SET status = 'deleted' WHERE message_id = ?"
+        params: tuple[Any, ...] = (message_id,)
+        if session_id is not None:
+            sql += " AND session_id = ?"
+            params = (message_id, session_id)
         with self._db.transaction() as conn:
-            cur = conn.execute(
-                "UPDATE messages SET status = 'deleted' WHERE message_id = ?",
-                (message_id,))
+            cur = conn.execute(sql, params)
             return cur.rowcount > 0
 
     def count_messages(self, session_id: str) -> int:
@@ -459,6 +481,15 @@ class SessionStore:
                     skipped += 1
                     continue
                 now = _now()
+                # v0.17.5（M-2）：数值字段非法 → 整行跳过并计数，
+                # 不再让单条坏数据回滚整个导入事务
+                nums = (_as_int(r.get("summary_upto")),
+                        _as_int(r.get("intimacy")),
+                        _as_int(r.get("memory_disabled")),
+                        _as_int(r.get("extract_upto")))
+                if any(v is None for v in nums):
+                    skipped += 1
+                    continue
                 conn.execute(
                     "INSERT INTO sessions (id, title, created_at, updated_at, "
                     "summary_enc, summary_upto, emotion, relation_stage, "
@@ -468,12 +499,12 @@ class SessionStore:
                      str(r.get("created_at") or now),
                      str(r.get("updated_at") or now),
                      crypto.encrypt(str(r.get("summary") or "")),
-                     int(r.get("summary_upto") or 0),
+                     nums[0],
                      str(r.get("emotion") or ""),
                      str(r.get("relation_stage") or "acquaintance"),
-                     int(r.get("intimacy") or 0),
-                     int(r.get("memory_disabled") or 0),
-                     int(r.get("extract_upto") or 0),
+                     nums[1],
+                     nums[2],
+                     nums[3],
                      str(r.get("persona_id") or "local")))
                 imported += 1
         return imported, skipped

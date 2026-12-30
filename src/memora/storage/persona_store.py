@@ -24,6 +24,25 @@ class PersonaStore:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+        # v0.17.5：目录无激活行时的自愈移到启动期执行一次——此前该写入
+        # 藏在 get_active_id 读路径里（读操作可能意外触发写事务）。
+        self._ensure_active_row()
+
+    def _ensure_active_row(self) -> None:
+        """启动自愈：目录无激活行时把最早的人格设为激活（失败不阻断启动）。"""
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM persona_catalog WHERE is_active = 1 "
+                "LIMIT 1").fetchone()
+            if row:
+                return
+            first = self._conn.execute(
+                "SELECT persona_id FROM persona_catalog ORDER BY created_at "
+                "LIMIT 1").fetchone()
+            if first:
+                self.set_active(str(first["persona_id"]))
+        except Exception:
+            pass  # 自愈失败不阻断启动：get_active_id 仍有只读兜底
 
     @property
     def _conn(self) -> sqlite3.Connection:
@@ -129,20 +148,21 @@ class PersonaStore:
         return out
 
     def get_active_id(self) -> str:
-        """当前激活人格 ID；目录异常时兜底 "local"。"""
+        """当前激活人格 ID；目录异常时兜底最早人格或 "local"。
+
+        纯读、无写副作用（v0.17.5）：无激活行的自愈已移至启动期
+        _ensure_active_row——读路径不再可能意外触发写事务。
+        """
         row = self._conn.execute(
             "SELECT persona_id FROM persona_catalog WHERE is_active = 1 "
             "LIMIT 1").fetchone()
         if row:
             return str(row["persona_id"])
-        # 无激活行（理论不发生）：把最早的人格设为激活并返回
+        # 无激活行（启动自愈后理论不发生）：只读兜底，不落盘
         first = self._conn.execute(
             "SELECT persona_id FROM persona_catalog ORDER BY created_at "
             "LIMIT 1").fetchone()
-        if first:
-            self.set_active(str(first["persona_id"]))
-            return str(first["persona_id"])
-        return "local"
+        return str(first["persona_id"]) if first else "local"
 
     def set_active(self, persona_id: str) -> bool:
         """切换激活人格（事务内先清后设；目标不存在返回 False）。"""

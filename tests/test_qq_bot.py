@@ -8,6 +8,7 @@ import asyncio
 import json
 import threading
 
+import pytest
 from fastapi.testclient import TestClient
 
 from memora.api import create_app
@@ -1227,6 +1228,11 @@ class _DoneFuture:
             self._coro.close()
             raise AssertionError("协程不应挂起")
 
+    def cancel(self):
+        # v0.17.5：_send_chunk 失败路径会取消 future；替身协程已跑完，
+        # 无事可做（真实 future 语义：未开始执行的协程被干净回收）
+        pass
+
 
 def test_push_message_offline_returns_false(tmp_path):
     s = _svc(tmp_path, "push1")
@@ -1491,5 +1497,192 @@ def test_push_group_never_uses_wakeup(tmp_path, monkeypatch):
         assert client.c2c_calls == []
         evs = _push_events(s, "qq.push.sent")
         assert evs[0]["detail"]["via"] == "normal"
+    finally:
+        s.close()
+
+
+# ── v0.17.5（M-6）：按会话分锁并发、代际守卫、future 取消、部分发送审计 ──
+
+class _DistinctC2CMessage:
+    """可指定 openid 与消息 id 的私聊消息替身（并发/串行测试用）。"""
+
+    def __init__(self, mid: str, user_openid: str):
+        self.id = mid
+        self.content = "你好"
+        self.attachments = []
+        author_type = type("_A", (), {"user_openid": user_openid})
+        self.author = author_type()
+        self.sent: list = []
+
+    async def reply(self, content=None):
+        self.sent.append(content)
+
+
+async def test_respond_parallel_across_sessions(tmp_path, monkeypatch):
+    """M-6 核心：不同会话的回复并发生成（不再全局串行排队）。"""
+    s = _svc(tmp_path, "par1")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(qq_bot, "_CHUNK_INTERVAL", 0)
+        active = 0
+        max_active = 0
+
+        async def _gen(session_id, content, title):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.05)  # 模拟模型生成耗时：重叠窗口
+            active -= 1
+            return "好"
+
+        monkeypatch.setattr(r, "_generate_reply", _gen)
+        m1 = _DistinctC2CMessage("p1", "USR-A")
+        m2 = _DistinctC2CMessage("p2", "USR-B")  # 不同用户 → 不同会话
+        await asyncio.gather(r.handle_c2c_message(m1),
+                             r.handle_c2c_message(m2))
+        assert max_active == 2, "不同会话应并发生成"
+        assert m1.sent == ["好"] and m2.sent == ["好"]
+    finally:
+        s.close()
+
+
+async def test_respond_serial_within_session(tmp_path, monkeypatch):
+    """M-6：同一会话严格串行（上下文不交错），两条消息都正常回复。"""
+    s = _svc(tmp_path, "par2")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(qq_bot, "_CHUNK_INTERVAL", 0)
+        active = 0
+        max_active = 0
+
+        async def _gen(session_id, content, title):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.05)
+            active -= 1
+            return f"回:{content}"
+
+        monkeypatch.setattr(r, "_generate_reply", _gen)
+        m1 = _DistinctC2CMessage("s1", "USR-SAME")
+        m2 = _DistinctC2CMessage("s2", "USR-SAME")  # 同用户 → 同会话
+        await asyncio.gather(r.handle_c2c_message(m1),
+                             r.handle_c2c_message(m2))
+        assert max_active == 1, "同会话不应并发生成"
+        assert sorted(m1.sent + m2.sent) == ["回:你好", "回:你好"]
+    finally:
+        s.close()
+
+
+async def test_respond_drops_reply_after_restart(tmp_path, monkeypatch):
+    """M-6 代际守卫：生成途中机器人被重启 → 旧实例的回复放弃发送。"""
+    s = _svc(tmp_path, "gen1")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        monkeypatch.setattr(qq_bot, "_CHUNK_INTERVAL", 0)
+
+        async def _gen(session_id, content, title):
+            r._generation += 1  # 模拟生成期间发生重启（start/stop 递增）
+            return "迟到的回复"
+
+        monkeypatch.setattr(r, "_generate_reply", _gen)
+        msg = _DistinctC2CMessage("g1", "USR-G")
+        await r.handle_c2c_message(msg)
+        assert msg.sent == [], "重启后旧实例不应再发消息"
+    finally:
+        s.close()
+
+
+def test_session_lock_table_evicts_idle():
+    """M-6：锁表达容量上限时淘汰空闲锁；使用中的锁绝不淘汰。"""
+    runner = qq_bot.QQBotRunner(services=None)
+
+    async def _run():
+        busy = runner._session_lock("busy")
+        await busy.acquire()  # 占住：淘汰扫描必须跳过它
+        for i in range(qq_bot._SESSION_LOCK_LIMIT):
+            runner._session_lock(f"s{i}")
+        fresh = runner._session_lock("new")  # 触发表顶淘汰
+        assert len(runner._session_locks) <= qq_bot._SESSION_LOCK_LIMIT
+        assert runner._session_locks["busy"] is busy
+        assert busy.locked()
+        assert fresh is not busy
+
+    asyncio.run(_run())
+
+
+def test_send_chunk_cancels_future_on_timeout(tmp_path, monkeypatch):
+    """M-6：发送 future 超时/失败即取消——协程不悬死在（可能已关闭的）循环里。"""
+    s = _svc(tmp_path, "cxl1")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        cancelled: list = []
+
+        class _Fut:
+            def result(self, timeout=None):
+                raise TimeoutError("bot 循环无响应")
+
+            def cancel(self):
+                cancelled.append(True)
+
+        def _fake_rtc(coro, loop):
+            coro.close()  # 替身未驱动协程：显式关闭防 never-awaited 告警
+            return _Fut()
+
+        monkeypatch.setattr(qq_bot.asyncio, "run_coroutine_threadsafe",
+                            _fake_rtc)
+        client = _PushFakeClient()
+        with pytest.raises(TimeoutError):
+            r._send_chunk(client, object(), "user", "OID1", "hi", False)
+        assert cancelled == [True]
+    finally:
+        s.close()
+
+
+def test_push_partial_failure_audits_sent_chunks(tmp_path, monkeypatch):
+    """M-6：多分片推送中途失败 → 审计记录已发出分片数（半截消息可对账）。"""
+    sid = qq_bot.session_id_for_user("USR-PART")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "OPENIDPARTY")
+    s = _svc(tmp_path, "part1")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient()
+        calls = {"n": 0}
+        orig = client.api.post_c2c_message
+
+        async def _fail_second(**kw):
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                raise RuntimeError("平台频控")
+            await orig(**kw)
+
+        client.api.post_c2c_message = _fail_second  # type: ignore[method-assign]
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        # 3000 字 → 2 分片：第 1 片成功、第 2 片失败 → 不切通道重发
+        assert r.push_message(sid, "x" * 3000) is False
+        assert len(client.sent) == 1
+        failed = _push_events(s, "qq.push.failed")
+        assert len(failed) == 1
+        assert failed[0]["detail"]["sent_chunks"] == 1
+        assert "频控" in failed[0]["detail"]["reason"]
+    finally:
+        s.close()
+
+
+def test_push_full_success_audit_has_no_sent_chunks(tmp_path, monkeypatch):
+    """全部发出的成功推送 → 审计不带 sent_chunks 字段（无部分发送语义）。"""
+    sid = qq_bot.session_id_for_user("USR-OK")
+    qq_bot.remember_push_target(tmp_path, sid, "user", "OPENIDOK00")
+    s = _svc(tmp_path, "part2")
+    try:
+        r = qq_bot.QQBotRunner(s)
+        client = _PushFakeClient()
+        r._client = client
+        _patch_rtc(monkeypatch, client)
+        assert r.push_message(sid, "你好") is True
+        sent = _push_events(s, "qq.push.sent")
+        assert len(sent) == 1
+        assert "sent_chunks" not in sent[0]["detail"]
     finally:
         s.close()

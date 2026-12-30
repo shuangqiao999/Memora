@@ -54,6 +54,11 @@ class Services:
         db_path = Path(db_path) if db_path else config.db_path
         self.db = Database(db_path)
 
+        # v0.17.5（M-1）：密钥生命周期审计——secret.key 缺失但库内已有
+        # 密文，说明密钥文件曾丢失/被移动：主动探测并置降级告警。此前
+        # 会静默生成新密钥，旧密文全部不可解而状态仍显示「加密正常」。
+        self._audit_encryption_key()
+
         # 存储层
         self.settings = SettingsStore(self.db)
         self.sessions = SessionStore(self.db)
@@ -152,6 +157,49 @@ class Services:
         except Exception:
             logger.warning("向量回填任务入队失败", exc_info=True)
 
+    # ── 密钥审计（v0.17.5 M-1）──
+
+    def _audit_encryption_key(self) -> None:
+        """密钥生命周期审计：仅在密钥文件缺失时探测库内历史密文。
+
+        密钥文件在场则立即返回（零开销、零行为变化）；缺失时强制生成
+        新密钥并探测库内是否已有 enc:v1: 密文——命中即说明密钥文件曾
+        丢失且旧数据不可恢复，置降级状态经 get_status() 警示用户。
+        审计尽力而为：任何失败都不阻断启动。
+        """
+        try:
+            if (self.data_dir / "secret.key").exists():
+                return
+            crypto.ensure_key()
+            if not crypto.was_key_newly_generated():
+                return
+            if self._db_has_encrypted_data():
+                crypto.mark_orphaned_ciphertext()
+        except Exception:
+            logger.warning("加密密钥审计失败（不影响启动）", exc_info=True)
+
+    def _db_has_encrypted_data(self) -> bool:
+        """探测库内是否存在 enc:v1: 前缀密文（逐表检查，单表失败跳过）。
+
+        覆盖全部字段级加密落库点：消息正文/会话摘要/记忆内容/心情备注。
+        """
+        probes = (
+            ("messages", "content_enc"),
+            ("memories", "content"),
+            ("sessions", "summary_enc"),
+            ("mood_entries", "note_enc"),
+        )
+        for table, col in probes:
+            try:
+                row = self.db.conn.execute(
+                    f"SELECT 1 FROM {table} WHERE {col} LIKE ? LIMIT 1",
+                    ("enc:v1:%",)).fetchone()
+                if row:
+                    return True
+            except Exception:
+                continue  # 表/列不存在（旧库架构差异）：跳过该表
+        return False
+
     # ── 模型适配 ──
 
     def get_llm(self) -> LLMClient | None:
@@ -233,6 +281,9 @@ class Services:
                 user_profile[it["persona_id"]] = block
         return {
             "app": "Memora",
+            # v0.17.5（M-2）：备份格式版本号——导入端据此诊断跨版本兼容
+            # 问题；未来格式变更时旧版导入端可识别并提示升级。
+            "backup_version": 1,
             # 明文导出声明（v0.5.0）：导出文件未加密，随文件携带提醒
             "privacy_notice": ("本文件为明文导出：包含你的聊天记录、记忆内容、"
                                "人格档案、用户画像、亲密度历史、重要日子与"
@@ -300,7 +351,18 @@ class Services:
         if not isinstance(data, dict) or data.get("app") != "Memora":
             raise ValueError("不是有效的 Memora 备份文件"
                              "（缺少 app=Memora 标识）")
+        # v0.17.5（M-2）：写库前整体结构预校验——核心列表字段类型异常
+        # 立即报错，避免导入进行到一半才发现（人格已提交、会话/记忆
+        # 未完成的半完成态）。
+        for _key in ("sessions", "messages", "memories", "personas",
+                     "intimacy_evals", "important_dates", "mood_entries"):
+            _v = data.get(_key)
+            if _v is not None and not isinstance(_v, list):
+                raise ValueError(f"备份文件结构异常：{_key} 应为列表")
         report: dict[str, Any] = {}
+        # 备份来源版本（旧版备份无此字段，视为 1）——随报告暴露便于诊断
+        _src_ver = data.get("backup_version")
+        report["backup_version"] = _src_ver if isinstance(_src_ver, int) else 1
 
         # 设置（白名单 + 类型校验）
         allowed = settings_keys or {}

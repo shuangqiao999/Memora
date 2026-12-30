@@ -235,3 +235,69 @@ async def test_download_image_network_error(monkeypatch):
     monkeypatch.setattr(vision, "httpx", _BoomHttpx())
     ok, _data, err = await vision.download_image("https://example.com/a.png")
     assert ok is False and "网络错误" in err
+
+
+# ── v0.17.5 回归：有界重定向（手动逐跳 + 协议重验 + 跳数上限）──
+
+
+class _RedirectStream(_FakeStream):
+    """重定向响应：携带 Location 头（dict 模拟 httpx.Headers 的 .get）。"""
+
+    def __init__(self, location: str, status: int = 302):
+        super().__init__([], status)
+        self.headers: dict = {"Location": location}
+
+
+class _SequenceHttpx:
+    """按队列依次返回响应的 httpx 替身（测试多跳重定向）。"""
+
+    HTTPError = Exception  # 替身约定
+
+    def __init__(self, responses: list):
+        self._responses = list(responses)
+        self.captured: list = []
+
+    def AsyncClient(self, **_kwargs):  # noqa: N802
+        outer = self
+
+        class _Client:
+            def stream(self, method, url):
+                outer.captured.append((method, url))
+                return outer._responses.pop(0)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        return _Client()
+
+
+async def test_download_image_follows_redirect(monkeypatch):
+    fake = _SequenceHttpx([
+        _RedirectStream("https://cdn.example.com/final.png"),
+        _FakeStream([b"\x89PNG\r\n\x1a\n"]),
+    ])
+    monkeypatch.setattr(vision, "httpx", fake)
+    ok, data, err = await vision.download_image("https://example.com/short")
+    assert ok is True and data == b"\x89PNG\r\n\x1a\n" and err == ""
+    # 第二跳请求的确实是重定向目标
+    assert fake.captured[-1] == ("GET", "https://cdn.example.com/final.png")
+
+
+async def test_download_image_rejects_non_http_redirect(monkeypatch):
+    fake = _SequenceHttpx([_RedirectStream("file:///etc/passwd")])
+    monkeypatch.setattr(vision, "httpx", fake)
+    ok, _data, err = await vision.download_image("https://example.com/a.png")
+    assert ok is False and "http" in err
+
+
+async def test_download_image_redirect_loop_bounded(monkeypatch):
+    # 自指重定向环：必须在跳数上限处终止，绝不无限跟随
+    fake = _SequenceHttpx(
+        [_RedirectStream("https://example.com/a.png")] * 10)
+    monkeypatch.setattr(vision, "httpx", fake)
+    ok, _data, err = await vision.download_image("https://example.com/a.png")
+    assert ok is False and "重定向" in err
+    assert len(fake.captured) <= vision._MAX_REDIRECTS + 1

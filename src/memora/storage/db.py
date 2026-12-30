@@ -291,6 +291,9 @@ class Database:
         # 或短事务提前提交半截导入）。此锁把每个写事务（transaction()）变成
         # 互斥临界区；RLock 允许同线程嵌套重入。
         self._tx_lock = threading.RLock()
+        # v0.17.5（M-4）：事务重入深度（线程本地）——嵌套 transaction() 时
+        # 内层只复用连接、不再进入 `with conn:`，避免提前提交外层半截语句。
+        self._tx_local = threading.local()
         self._closed = False
         self._init()
 
@@ -320,11 +323,26 @@ class Database:
         """串行化写事务（v0.17.2）：整个 with 块先持有事务锁，再进入 sqlite3
         的连接事务上下文。各 store 的写路径应使用本方法而非直接 `with
         self._conn:`，避免多线程在共享连接上交错提交/回滚彼此未提交的事务。
+
+        v0.17.5（M-4）：同线程重入安全——事务内再次进入 transaction() 时
+        仅复用连接、不再进入 `with conn:`。sqlite3 连接上下文退出时会提交/
+        回滚连接上「全部」未提交语句，若无此保护，嵌套内层会提前提交外层
+        半截语句（实例：vector_store.ensure_table 外层 DROP/CREATE 被内层
+        _meta_set 提前提交，后续步骤失败时索引与元信息不一致）。
         """
         if self._closed:
             raise RuntimeError("数据库已关闭")
-        with self._tx_lock, self._get_conn() as conn:
-            yield conn
+        with self._tx_lock:
+            conn = self._get_conn()
+            if getattr(self._tx_local, "depth", 0) > 0:
+                yield conn  # 重入调用：提交/回滚由外层事务负责
+                return
+            self._tx_local.depth = 1
+            try:
+                with conn:
+                    yield conn
+            finally:
+                self._tx_local.depth = 0
 
     def _init(self) -> None:
         with self._get_conn() as conn:
@@ -407,7 +425,11 @@ class Database:
             "(SELECT 1 FROM persona_catalog)", (now, now))
 
     def close(self) -> None:
-        self._closed = True
-        if self._conn:
-            self._conn.close()
-            self._conn = None
+        # v0.17.5：排空语义——等在途写事务结束后再关连接。_tx_lock 覆盖
+        # transaction() 整个临界区，此处取到锁即所有在途事务已结束；此前
+        # close() 立即关连接，并发中的 transaction() 会打到已关闭连接上。
+        with self._tx_lock:
+            self._closed = True
+            if self._conn:
+                self._conn.close()
+                self._conn = None

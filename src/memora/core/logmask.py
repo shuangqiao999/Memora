@@ -17,7 +17,11 @@ import traceback
 # - 身份证号（18 位含校验位）最先；
 # - 银行卡号（16-19 位）次之：16-19 位且以 1[3-9] 开头的号码若先走手机号
 #   模式会只吃掉前 11 位、残留 5-8 位明文（v0.17.2 修复），故整段先吞；
-# - 手机号（11 位）最后兜底（此时 ≥16 位的连续数字已被卡号模式处理）。
+# - 老式身份证（15 位）再次：须先于手机号——15 位连续数字不会被
+#   \d{16,19} 匹配，但若放到手机号之后，手机号模式可能先吃掉其内部
+#   11 位片段、残留明文尾段；
+# - 手机号（11 位）再次（此时 ≥15 位的连续数字已被上面模式处理）；
+# - 固定电话最后（要求区号 0 开头，与手机号/长号码互不抢占）。
 _PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
     # 身份证号（18 位，含末位 X）
     (re.compile(r"\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])"
@@ -25,8 +29,15 @@ _PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
      "[身份证号已脱敏]"),
     # 银行卡号（16-19 位连续数字）——先于手机号，整段吞掉长号码
     (re.compile(r"\d{16,19}"), "[卡号已脱敏]"),
+    # 老式身份证号（15 位：6 位地区码 + 2 位年 + 2 位月 + 2 位日 + 3 位顺序码）
+    # v0.17.5 补充；月份/日期要求合法结构以压低误报（年份仅 2 位，无更多约束）
+    (re.compile(r"\d{8}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}(?!\d)"),
+     "[身份证号已脱敏]"),
     # 手机号（11 位，1[3-9] 开头）
     (re.compile(r"1[3-9]\d{9}"), "[手机号已脱敏]"),
+    # 固定电话（区号 3-4 位 + 号码 7-8 位，可带连字符；前后均不得紧跟
+    # 数字/连字符——防止在更长的数字串内部误匹配子串，v0.17.5 实测教训）
+    (re.compile(r"(?<!\d)0\d{2,3}-?\d{7,8}(?![\d-])"), "[固话已脱敏]"),
     # 邮箱地址
     (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[邮箱已脱敏]"),
 )
@@ -51,8 +62,26 @@ class MaskFilter(logging.Filter):
             if record.args:
                 args = (record.args if isinstance(record.args, tuple)
                         else (record.args,))
-                record.args = tuple(mask(a) if isinstance(a, str) else a
-                                    for a in args)
+                new_args: list[object] = []
+                for a in args:
+                    if isinstance(a, str):
+                        new_args.append(mask(a))
+                    elif isinstance(a, (dict, list, tuple, set)):
+                        # v0.17.5：容器参数（dict/list 等）可能携带 PII
+                        # （如 logger.info("%s", 用户数据字典)）——渲染后
+                        # 脱敏，仅当内容确实改变时替换为打码文本，否则保留
+                        # 原对象（格式化行为零变化）。
+                        rendered = str(a)
+                        masked = mask(rendered)
+                        new_args.append(masked if masked != rendered else a)
+                    else:
+                        # 标量参数（int/float/bool/None/异常对象）不脱敏：
+                        # 其字符串表示可能碰巧命中数字模式（如浮点小数部分
+                        # 16 位连续数字形似卡号），替换会破坏 %d/%.1f 等
+                        # 数值格式化（实测 TypeError: must be real number）。
+                        # 异常对象经 exc_info 路径另有回溯脱敏覆盖。
+                        new_args.append(a)
+                record.args = tuple(new_args)
             # 异常回溯：预渲染并打码（logging.Formatter 优先使用
             # 已缓存的 exc_text，不会重复渲染）
             if record.exc_info and not record.exc_text:

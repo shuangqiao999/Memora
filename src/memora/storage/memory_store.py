@@ -354,13 +354,16 @@ class MemoryStore:
 
         返回被删除的记忆 ID 列表——调用方据此级联清理向量索引与
         图谱关系边（vectors.delete / relations.delete_for）。
+
+        v0.17.5：读 ID 与删除放入同一事务——此前读在事务外，并发插入
+        的新记忆会被删除却不在返回列表里，向量/关系边随之漏清。
         """
-        rows = self._conn.execute(
-            "SELECT id FROM memories WHERE user_id = ?",
-            (persona_id,)).fetchall()
-        ids = [str(r["id"]) for r in rows]
-        if ids:
-            with self._db.transaction() as conn:
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id FROM memories WHERE user_id = ?",
+                (persona_id,)).fetchall()
+            ids = [str(r["id"]) for r in rows]
+            if ids:
                 conn.execute("DELETE FROM memories WHERE user_id = ?",
                              (persona_id,))
         return ids

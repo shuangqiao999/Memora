@@ -250,7 +250,16 @@ class LLMClient:
                         timeout=self._timeout(),
                     )
                 if resp.status_code == 200:
-                    return resp.json()
+                    try:
+                        return resp.json()
+                    except ValueError as e:
+                        # v0.17.5（M-3）：响应体不是合法 JSON 时必须包成
+                        # LLMError——否则裸 ValueError 会穿透只认 LLMError
+                        # 的降级链（chat/chat_json 的 except LLMError），
+                        # 备用模型永远没机会接管。
+                        raise LLMError(
+                            f"模型服务返回非 JSON 响应：{resp.text[:200]}"
+                        ) from e
                 if self._retryable(resp.status_code) and attempt < self.max_retries:
                     raise httpx.HTTPStatusError(
                         f"HTTP {resp.status_code}", request=resp.request, response=resp)
@@ -446,41 +455,47 @@ class LLMClient:
         self, payload: dict[str, Any], holder: dict[str, Any],
     ) -> AsyncIterator[str]:
         url = f"{self.base_url}/chat/completions"
-        async with (
-            _ensure_sem(),
-            httpx.AsyncClient(timeout=self._timeout(streaming=True)) as client,
-            client.stream("POST", url, json=payload,
-                          headers=self._headers()) as resp,
-        ):
-            if resp.status_code != 200:
-                body = (await resp.aread())[:300].decode("utf-8", "replace")
-                raise LLMError(
-                    f"模型服务返回 HTTP {resp.status_code}：{body}",
-                    status=resp.status_code, body=body)
-            async for line in resp.aiter_lines():
-                line = line.strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[len("data:"):].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except Exception:
-                    continue
-                if not isinstance(chunk, dict):
-                    continue
-                # 用量 chunk 通常在流末尾（choices 为空数组）
-                usage = parse_usage(chunk.get("usage"))
-                if usage:
-                    holder["usage"] = usage
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                piece = delta.get("content")
-                if piece:
-                    yield str(piece)
+        try:
+            async with (
+                _ensure_sem(),
+                httpx.AsyncClient(timeout=self._timeout(streaming=True)) as client,
+                client.stream("POST", url, json=payload,
+                              headers=self._headers()) as resp,
+            ):
+                if resp.status_code != 200:
+                    body = (await resp.aread())[:300].decode("utf-8", "replace")
+                    raise LLMError(
+                        f"模型服务返回 HTTP {resp.status_code}：{body}",
+                        status=resp.status_code, body=body)
+                async for line in resp.aiter_lines():
+                    line = line.strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[len("data:"):].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except Exception:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    # 用量 chunk 通常在流末尾（choices 为空数组）
+                    usage = parse_usage(chunk.get("usage"))
+                    if usage:
+                        holder["usage"] = usage
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        yield str(piece)
+        except httpx.HTTPError as e:
+            # v0.17.5（M-3）：连接建立/流式传输中的传输层异常（连接被重置、
+            # 超时、读取中断）必须包成 LLMError——否则裸 httpx 异常穿透只认
+            # LLMError 的降级链。上层仍按「是否已开始输出」决定能否降级。
+            raise LLMError(f"模型服务通信异常：{e}") from e
 
     async def chat_json(
         self,

@@ -96,6 +96,51 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+# ── v0.17.5：EXE 版本资源 ──
+# 无版本信息时文件属性/任务管理器显示空版本，用户反馈问题时报不出
+# 自己跑的是哪个版本。版本号从 pyproject.toml 动态读取（单一事实源，
+# check_version_sync 保证 6 处一致），打包时生成 VS 版本信息文件。
+def _exe_version_text() -> str:
+    import re
+
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"', text, re.M)
+    major, minor, patch = (int(g) for g in m.groups()) if m else (0, 0, 0)
+    nums = (major, minor, patch, 0)
+    dot = ".".join(str(x) for x in nums)
+    return f"""VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={nums},
+    prodvers={nums},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable('080404b0', [
+        StringTable('CompanyName', 'Memora'),
+        StringTable('FileDescription', 'Memora local-first memory companion'),
+        StringTable('FileVersion', '{dot}'),
+        StringTable('InternalName', 'Memora'),
+        StringTable('OriginalFilename', 'Memora.exe'),
+        StringTable('ProductName', 'Memora'),
+        StringTable('ProductVersion', '{dot}'),
+      ])
+    ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
+"""
+
+
+_version_file = ROOT / "dist-package" / "memora-version.txt"
+_version_file.parent.mkdir(parents=True, exist_ok=True)
+_version_file.write_text(_exe_version_text(), encoding="utf-8")
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -106,6 +151,10 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
+    # console=True 保留（v0.17.5 评估结论）：直接双击/便携运行的用户需要
+    # 启动横幅与「关窗即停」的可见反馈；Tauri 壳路径以 CREATE_NO_WINDOW
+    # 拉起、根本不显示控制台，两者不冲突。改 windowed 反而让手动运行的
+    # 启动期崩溃完全不可见（无窗口无日志入口）。
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -113,6 +162,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=str(ROOT / "packaging" / "memora.ico"),
+    version=str(_version_file),
 )
 
 coll = COLLECT(

@@ -100,7 +100,9 @@ class Orchestrator:
             # 的 assistant 消息（old）——否则后置危机审计的 object_id 与
             # extract 任务的 payload 都指向错误对象。
             user_msg = question
-            svc.session_service.delete_message(regenerate_message_id)
+            # v0.17.5：绑定会话归属删除（与路由层同口径）
+            svc.session_service.delete_message(regenerate_message_id,
+                                               session_id=session_id)
             add_user_message = False
             svc.audit.add("message.regenerated", object_type="message",
                           object_id=regenerate_message_id,
@@ -407,8 +409,15 @@ class Orchestrator:
                 })
             if svc.session_service.schedule_summary_if_needed(session_id):
                 pass  # summarize 任务已入队
+            # v0.17.5（M-5）：persona_eval 与 extract/intimacy_eval 对齐双闸——
+            # 无痕会话与不记忆模式也不留人格痕迹（此前只查功能开关，双闸
+            # 形同虚设）；同类型任务排队/执行中则跳过（去重），防连续聊天
+            # 堆积评估任务。
             if svc.settings.get("persona_llm_suggest", True) and \
-                    config.persona_llm_suggest:
+                    config.persona_llm_suggest and \
+                    svc.settings.get("memory_enabled", True) \
+                    and not memory_off \
+                    and not svc.jobs.has_pending("persona_eval"):
                 svc.jobs.enqueue("persona_eval", {"session_id": session_id})
             # 亲密度自动评估：LLM 按最近聊天内容打分（与消息条数无关）；
             # 同类型任务排队/执行中则跳过（去重）；无痕会话与不记忆模式
