@@ -121,14 +121,14 @@ def _exe_version_text() -> str:
   ),
   kids=[
     StringFileInfo([
-      StringTable('080404b0', [
-        StringTable('CompanyName', 'Memora'),
-        StringTable('FileDescription', 'Memora local-first memory companion'),
-        StringTable('FileVersion', '{dot}'),
-        StringTable('InternalName', 'Memora'),
-        StringTable('OriginalFilename', 'Memora.exe'),
-        StringTable('ProductName', 'Memora'),
-        StringTable('ProductVersion', '{dot}'),
+      StringTable('080404B0', [
+        StringStruct('CompanyName', 'Memora'),
+        StringStruct('FileDescription', 'Memora local-first memory companion'),
+        StringStruct('FileVersion', '{dot}'),
+        StringStruct('InternalName', 'Memora'),
+        StringStruct('OriginalFilename', 'Memora.exe'),
+        StringStruct('ProductName', 'Memora'),
+        StringStruct('ProductVersion', '{dot}'),
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
