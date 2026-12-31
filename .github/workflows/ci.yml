@@ -47,19 +47,29 @@ jobs:
       - name: pytest（全离线，700+ 项）
         env:
           PYTHONFAULTHANDLER: "1"
+          PYTHONUNBUFFERED: "1"
         shell: bash
         run: |
           set +e
           # v0.17.7：R-M2 注解模式延伸到 pytest——CI 日志需登录查看，注解可
           # 匿名经 check-runs/annotations API 读取。PYTHONFAULTHANDLER=1 让
-          # 段错误（如 exit 139）打印崩溃线程栈；失败时把输出尾部逐行转为
-          # 注解并附 CI 实际 Python 版本，远程即可定位（2026-12-31 后端 job
-          # 139 而日志 401 不可读的教训）。
-          uv run pytest tests -q 2>&1 | tee /tmp/pytest_full.log
+          # 段错误（如 exit 139）打印崩溃线程栈；PYTHONUNBUFFERED=1 保证
+          # -v 逐行进度即时落盘（段错误时缓冲区会丢最后一行测试名）。
+          # 注解限额实证为每步 10 条 warning / 每 job 50 条：失败时先发
+          # 退出码+Python 版本（1 条），再优先 faulthandler 崩溃块（自
+          # "Fatal Python error" 至日志末尾，滤空行，至多 8 条）；无崩溃
+          # 块则退化日志尾部 6 条非空行（-v 下末行即崩溃时在跑的测试，
+          # 正常失败时为 FAILED 摘要行）。合计 ≤9 条不超限。
+          # 2026-12-31 后端 job 139 而日志 401 不可读的教训。
+          uv run pytest tests -v 2>&1 | tee /tmp/pytest_full.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            echo "::warning file=.github/workflows/ci.yml,line=1::PYTEST_EXIT=$rc $(uv run python -V 2>&1)"
-            tail -n 80 /tmp/pytest_full.log | sed -E 's/^(.{0,300}).*/::warning file=.github\/workflows\/ci.yml,line=1::\1/'
+            echo "::warning file=.github/workflows/ci.yml,line=1::PYTEST_EXIT=$rc PYTHON=$(uv run python -V 2>&1 | tr '\n' ' ')"
+            if grep -q "Fatal Python error" /tmp/pytest_full.log; then
+              sed -n '/Fatal Python error/,$p' /tmp/pytest_full.log | grep -v '^[[:space:]]*$' | head -n 8 | sed -E 's/^(.{0,280}).*/::warning file=.github\/workflows\/ci.yml,line=1::\1/'
+            else
+              grep -v '^[[:space:]]*$' /tmp/pytest_full.log | tail -n 6 | sed -E 's/^(.{0,280}).*/::warning file=.github\/workflows\/ci.yml,line=1::\1/'
+            fi
           fi
           exit "$rc"
 
