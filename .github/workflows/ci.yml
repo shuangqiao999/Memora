@@ -45,7 +45,23 @@ jobs:
           uv run mypy 2>&1 | sed -E 's|^([^:]+):([0-9]+): error: (.*)$|::error file=\1,line=\2::\3|'
 
       - name: pytest（全离线，700+ 项）
-        run: uv run pytest tests -q
+        env:
+          PYTHONFAULTHANDLER: "1"
+        shell: bash
+        run: |
+          set +e
+          # v0.17.7：R-M2 注解模式延伸到 pytest——CI 日志需登录查看，注解可
+          # 匿名经 check-runs/annotations API 读取。PYTHONFAULTHANDLER=1 让
+          # 段错误（如 exit 139）打印崩溃线程栈；失败时把输出尾部逐行转为
+          # 注解并附 CI 实际 Python 版本，远程即可定位（2026-12-31 后端 job
+          # 139 而日志 401 不可读的教训）。
+          uv run pytest tests -q 2>&1 | tee /tmp/pytest_full.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning file=.github/workflows/ci.yml,line=1::PYTEST_EXIT=$rc $(uv run python -V 2>&1)"
+            tail -n 80 /tmp/pytest_full.log | sed -E 's/^(.{0,300}).*/::warning file=.github\/workflows\/ci.yml,line=1::\1/'
+          fi
+          exit "$rc"
 
       - name: 版本号一致性检查（6 处文件）
         run: uv run python scripts/check_version_sync.py
