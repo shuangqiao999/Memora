@@ -22,21 +22,36 @@ import logging
 import time
 
 from ..config import config
+from ..storage.audit_store import AUDIT_RETENTION_DAYS
 from . import backup_service, proactive_service
 
 logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL = 2.0  # 秒
 _PURGE_INTERVAL_S = 24 * 3600  # 已完成任务清理周期：一天一次（v0.8.0）
+_AUDIT_PURGE_INTERVAL_S = 24 * 3600  # 审计保留清理周期：一天一次（v0.17.6 B-L3）
 _PROACTIVE_CHECK_INTERVAL_S = 300  # 主动关心巡检周期：5 分钟（v0.9.0）
 _BACKUP_CHECK_INTERVAL_S = 600  # 定时备份巡检周期：10 分钟（v0.16.0）
 
 
 async def worker_loop(svc, stop_event: asyncio.Event) -> None:
     """主循环：领取任务 → 分发 → 标记完成/失败。"""
+    # v0.17.6（A-L10）：启动即复位上一轮遗留的 running 任务——worker 被取消
+    # （lifespan task.cancel() 在在途 _dispatch 处抛 CancelledError）或进程
+    # 崩溃时 status 滞留 running，此前要等 10 分钟孤儿恢复，恢复延迟过长。
+    # 单进程部署下启动时无任务真正执行，复位安全（任务幂等重跑）。
+    try:
+        # A-L11：同步 SQLite 调用移入线程池（同下方 claim/purge）。
+        n_reset = await asyncio.to_thread(svc.jobs.reset_running_to_pending)
+        if n_reset:
+            logger.info("已复位 %d 个遗留运行中任务为待处理", n_reset)
+    except Exception:
+        logger.exception("遗留任务复位失败（不影响 worker 启动）")
     logger.info("后台任务 worker 已启动")
     # 已完成任务定期清理（v0.8.0）：基准回退一个周期 → 首轮（启动后）立即执行
     last_purge = time.monotonic() - _PURGE_INTERVAL_S
+    # 审计保留清理（v0.17.6 B-L3）：同样首轮即查
+    last_audit_purge = time.monotonic() - _AUDIT_PURGE_INTERVAL_S
     # 主动关心巡检（v0.9.0）：同样首轮即查（开启且到期则立即发第一条）
     last_proactive = time.monotonic() - _PROACTIVE_CHECK_INTERVAL_S
     # 定时自动备份巡检（v0.16.0）：同样首轮即查（开启且到期则启动后立即备份）
@@ -44,29 +59,49 @@ async def worker_loop(svc, stop_event: asyncio.Event) -> None:
     while not stop_event.is_set():
         if time.monotonic() - last_purge >= _PURGE_INTERVAL_S:
             try:
-                n = svc.jobs.purge_finished()
+                # v0.17.6（A-L11）：同步 SQLite 调用移入线程池——大库/慢盘下
+                # purge/claim 若阻塞事件循环会拖累聊天流响应；连接为
+                # check_same_thread=False 且写事务由 _tx_lock 串行化，跨线程安全。
+                n = await asyncio.to_thread(svc.jobs.purge_finished)
                 if n:
                     logger.info("已清理 %d 条已完成任务（done>30天 / dead>90天）", n)
             except Exception:
                 logger.exception("已完成任务清理失败（不影响任务调度）")
             last_purge = time.monotonic()
+        if time.monotonic() - last_audit_purge >= _AUDIT_PURGE_INTERVAL_S:
+            try:
+                # v0.17.6（B-L3）：审计事件保留期清理（365 天滚动窗口），
+                # 防 audit_events 无界膨胀；同样移入线程池。
+                n = await asyncio.to_thread(
+                    svc.audit.purge_older_than, AUDIT_RETENTION_DAYS)
+                if n:
+                    logger.info("已清理 %d 条超保留期（%d 天）的审计事件",
+                                n, AUDIT_RETENTION_DAYS)
+            except Exception:
+                logger.exception("审计保留清理失败（不影响任务调度）")
+            last_audit_purge = time.monotonic()
         if time.monotonic() - last_proactive >= _PROACTIVE_CHECK_INTERVAL_S:
             try:
-                if proactive_service.maybe_enqueue(svc):
+                # A-L11：maybe_enqueue 含同步 DB 读（设置/位点），移入线程池。
+                if await asyncio.to_thread(proactive_service.maybe_enqueue, svc):
                     logger.info("主动关心任务已入队")
             except Exception:
                 logger.exception("主动关心巡检失败（不影响任务调度）")
             last_proactive = time.monotonic()
         if time.monotonic() - last_backup >= _BACKUP_CHECK_INTERVAL_S:
             try:
-                if backup_service.maybe_backup(svc):
+                # A-L11：maybe_backup 可能触发整库备份（重文件 I/O），
+                # 务必移入线程池，绝不在事件循环上执行。
+                if await asyncio.to_thread(backup_service.maybe_backup, svc):
                     logger.info("定时自动备份已完成")
             except Exception:
                 logger.exception("定时备份巡检失败（不影响任务调度）")
             last_backup = time.monotonic()
         job = None
         try:
-            job = svc.jobs.claim_next()
+            # v0.17.6（A-L11）：同 purge——claim_next 同步 SQLite 调用移入
+            # 线程池，避免大库/慢盘下阻塞事件循环。
+            job = await asyncio.to_thread(svc.jobs.claim_next)
         except Exception:
             logger.exception("任务领取失败")
         if job is None:

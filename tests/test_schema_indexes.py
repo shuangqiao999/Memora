@@ -14,6 +14,10 @@ import pytest
 from memora.storage.db import Database
 
 # 索引名 → 所属表（SCHEMA 显式声明的全部索引）
+# v0.17.6：idx_audit_time / idx_intimacy_time 已移除——二者建在
+# INTEGER PRIMARY KEY AUTOINCREMENT（rowid 别名）上，是 rowid B-tree 的
+# 重复索引（见 db.py SCHEMA 注释）；改由 test_redundant_rowid_indexes_
+# removed 正向锚定「确已移除」。
 EXPECTED_INDEXES = {
     "idx_messages_session": "messages",
     "idx_messages_created": "messages",
@@ -21,13 +25,11 @@ EXPECTED_INDEXES = {
     "idx_memories_session": "memories",
     "idx_sessions_updated": "sessions",
     "idx_persona_versions": "persona_versions",
-    "idx_audit_time": "audit_events",
     "idx_audit_type": "audit_events",
     "idx_jobs_status": "jobs",
     "idx_jobs_kind": "jobs",
     "idx_relations_pair": "memory_relations",
     "idx_relations_target": "memory_relations",
-    "idx_intimacy_time": "intimacy_evals",
     "idx_profile_items": "profile_items",
     "idx_profile_versions": "profile_versions",
     "idx_token_created": "token_usages",
@@ -114,4 +116,35 @@ def test_existing_db_gets_new_indexes_on_reinit(tmp_path):
     actual = _indexes(d3)
     for name in dropped:
         assert name in actual, f"重init 后仍缺失：{name}"
+    d3.close()
+
+
+def test_redundant_rowid_indexes_removed(db):
+    """v0.17.6：rowid 别名上的冗余索引不再被新库创建。"""
+    actual = _indexes(db)
+    for name in ("idx_audit_time", "idx_intimacy_time"):
+        assert name not in actual, f"冗余索引仍存在：{name}"
+
+
+def test_legacy_redundant_indexes_dropped_on_migrate(tmp_path):
+    """v0.17.6：存量库（含旧冗余索引）重新初始化时由 _migrate 删除。"""
+    path = tmp_path / "legacy_redundant.db"
+    d1 = Database(path)
+    d1.close()
+    # 模拟存量库：手工重建 v0.17.6 已移除的冗余索引
+    d2 = Database(path)
+    d2.conn.execute("CREATE INDEX idx_audit_time ON audit_events(id DESC)")
+    d2.conn.execute(
+        "CREATE INDEX idx_intimacy_time ON intimacy_evals(id DESC)")
+    d2.conn.commit()
+    names = {r["name"] for r in
+             d2.conn.execute("SELECT name FROM sqlite_master "
+                             "WHERE type = 'index'")}
+    assert "idx_audit_time" in names and "idx_intimacy_time" in names
+    d2.close()
+    # 重新初始化 → _migrate 删除冗余索引
+    d3 = Database(path)
+    actual = _indexes(d3)
+    for name in ("idx_audit_time", "idx_intimacy_time"):
+        assert name not in actual, f"存量库未清理：{name}"
     d3.close()

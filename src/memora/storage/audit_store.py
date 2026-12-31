@@ -3,11 +3,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .db import Database
+
+# v0.17.6（B-L3）：审计事件保留期（天）。audit_events 此前只增不减，长期
+# 运行无界膨胀拖慢查询与备份。保留一年滚动窗口：近期操作可溯（UI 审计页
+# 分页可见），更早的由 worker 定期清理（purge_older_than，见 worker_loop）。
+# 与 jobs 的清理策略（done>30 天 / dead>90 天）同属「运维数据有界化」思路；
+# 审计 detail 只记元数据（对象 id / 角色 / 敏感级等，不含聊天正文），
+# 到期清理只缩减本地数据足迹，不违背隐私承诺。
+AUDIT_RETENTION_DAYS = 365
 
 EVENT_LABELS = {
     "message.created": "消息已创建",
@@ -119,3 +127,17 @@ class AuditStore:
             " WHERE event_type = ? AND created_at >= ?",
             (event_type, cutoff)).fetchone()
         return int(row["c"]) if row else 0
+
+    def purge_older_than(self, days: int = AUDIT_RETENTION_DAYS) -> int:
+        """删除 days 天之前的审计事件，返回删除条数（v0.17.6 B-L3）。
+
+        created_at 为 isoformat(timespec="seconds") 的定宽 ISO 字符串，
+        字典序即时间序，直接字符串比较裁切。由 worker 定期驱动（见
+        worker_loop 的审计保留巡检）；调用方应在线程池执行（同步 SQLite）。
+        """
+        cutoff = (datetime.now() - timedelta(days=days)) \
+            .isoformat(timespec="seconds")
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM audit_events WHERE created_at < ?", (cutoff,))
+            return cur.rowcount

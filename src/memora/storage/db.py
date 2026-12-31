@@ -120,7 +120,12 @@ CREATE TABLE IF NOT EXISTS audit_events (
     trace_id    TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_events(id DESC);
+-- v0.17.6（冗余索引清理）：audit_events.id 是 INTEGER PRIMARY KEY
+-- AUTOINCREMENT（即 rowid 别名），表本身即按 rowid 排序的 B-tree，
+-- `ORDER BY id DESC` 走 rowid 反向扫描已是最优；原 idx_audit_time(id DESC)
+-- 是对 rowid B-tree 的重复索引，只徒增每次 INSERT 的写放大，故移除
+-- （存量库由 _migrate DROP）。idx_audit_type(event_type, id) 服务于
+-- 按类型过滤，保留。
 CREATE INDEX IF NOT EXISTS idx_audit_type ON audit_events(event_type, id);
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -168,7 +173,9 @@ CREATE TABLE IF NOT EXISTS intimacy_evals (
     persona_id  TEXT NOT NULL DEFAULT 'local',
     created_at  TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_intimacy_time ON intimacy_evals(id DESC);
+-- v0.17.6（冗余索引清理）：同 audit_events——intimacy_evals.id 是 rowid
+-- 别名，原 idx_intimacy_time(id DESC) 重复 rowid B-tree，移除（存量库由
+-- _migrate DROP）。按时间倒序取最近评估走 rowid 反向扫描即可。
 
 CREATE TABLE IF NOT EXISTS user_profiles (
     id              TEXT PRIMARY KEY,
@@ -429,6 +436,12 @@ class Database:
             "(persona_id, name, is_active, created_at, updated_at) "
             "SELECT 'local', '默认人格', 1, ?, ? WHERE NOT EXISTS "
             "(SELECT 1 FROM persona_catalog)", (now, now))
+        # v0.17.6（冗余索引清理）：删除 SCHEMA 已移除的 rowid 别名重复索引
+        # （audit_events.id / intimacy_evals.id 均为 INTEGER PRIMARY KEY
+        # AUTOINCREMENT = rowid，专用索引徒增写放大）。幂等（IF EXISTS），
+        # 存量库升级后首次启动即清理；按时间倒序查询改走 rowid 反向扫描。
+        conn.execute("DROP INDEX IF EXISTS idx_audit_time")
+        conn.execute("DROP INDEX IF EXISTS idx_intimacy_time")
 
     def close(self) -> None:
         # v0.17.5：排空语义——等在途写事务结束后再关连接。_tx_lock 覆盖

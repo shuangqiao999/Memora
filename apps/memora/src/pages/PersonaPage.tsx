@@ -23,6 +23,34 @@ const IMPACT_LABEL: Record<string, string> = {
   low: "低影响", medium: "中影响", high: "高影响",
 };
 
+// v0.17.7（F-L4③）：form 显式改型——四个节的形状与 API 的 Persona
+// 不同（*_text 字段是数组的可编辑文本表示；humor_level/directness
+// 被 range input 写为字符串，buildPatch 用 Number() 收敛）。改型后
+// buildPatch 与全部写入点获得类型检查，不再需要 Record<string, any>。
+interface PersonaForm {
+  stable_traits: {
+    ai_name: string;
+    tone: string;
+    humor_level: string | number;
+    directness: string | number;
+    empathy_style: string;
+  };
+  user_preferences: {
+    preferred_name: string;
+    disliked_topics_text: string;
+    preferred_response_length: string;
+    advice_preference: string;
+  };
+  boundaries: {
+    forbidden_text: string;
+    crisis_policy: string;
+  };
+  style_rules: {
+    do_text: string;
+    dont_text: string;
+  };
+}
+
 function splitTopics(text: string): string[] {
   return text
     .split(/[,，、;；\n]/)
@@ -31,10 +59,7 @@ function splitTopics(text: string): string[] {
 }
 
 export default function PersonaPage({ profile, onChange, showToast }: Props) {
-  // v0.17.6（F-L4）代码质量备注：form 用 Record<string, any>——四个节的
-  // 形状各异且读写点散布在各 SectionCard 的 onChange 里，改型需同步改
-  // buildPatch 与全部写入点，影响面大，本批不动
-  const [form, setForm] = useState<Record<string, any> | null>(null);
+  const [form, setForm] = useState<PersonaForm | null>(null);
   const [locks, setLocks] = useState<string[]>([]);
   // v0.17.6（F-L4）：locks 的 ref 镜像——乐观切换与失败回滚都基于最新
   // 状态计算（闭包旧值在快速连点不同节时会互相抹掉对方的变更）
@@ -58,14 +83,25 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
         api.listPersonaVersions(),
       ]);
       setForm({
-        stable_traits: { ...p.persona.stable_traits },
+        // 显式构造表单形状（v0.17.7 F-L4③）：不再展开原 Persona 对象——
+        // buildPatch 本就按 *_text 字段重建各节，多余字段（address_style、
+        // no_memory_topics 等）从未被表单读取，展开只会污染类型。
+        stable_traits: {
+          ai_name: p.persona.stable_traits.ai_name,
+          tone: p.persona.stable_traits.tone,
+          humor_level: p.persona.stable_traits.humor_level,
+          directness: p.persona.stable_traits.directness,
+          empathy_style: p.persona.stable_traits.empathy_style,
+        },
         user_preferences: {
-          ...p.persona.user_preferences,
+          preferred_name: p.persona.user_preferences.preferred_name,
           disliked_topics_text: (p.persona.user_preferences.disliked_topics || []).join("、"),
+          preferred_response_length: p.persona.user_preferences.preferred_response_length,
+          advice_preference: p.persona.user_preferences.advice_preference,
         },
         boundaries: {
-          ...p.persona.boundaries,
           forbidden_text: (p.persona.boundaries.forbidden_topics || []).join("、"),
+          crisis_policy: p.persona.boundaries.crisis_policy,
         },
         style_rules: {
           do_text: (p.persona.style_rules.do || []).join("\n"),
@@ -110,7 +146,10 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
 
   const persona = profile?.persona;
 
-  const buildPatch = (): Record<string, unknown> => {
+  // v0.17.7（F-L4③）：buildPatch 收进 useCallback（依赖 form/persona）——
+  // dirty useMemo 得以列全依赖并删除 react-hooks/exhaustive-deps 抑制；
+  // save 亦复用同一稳定引用。
+  const buildPatch = useCallback((): Record<string, unknown> => {
     if (!form || !persona) return {};
     const patch: Record<string, unknown> = {};
     const st = form.stable_traits;
@@ -155,8 +194,8 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       };
     }
     const sr = form.style_rules;
-    const doList = (sr.do_text || "").split("\n").map((s: string) => s.trim()).filter(Boolean);
-    const dontList = (sr.dont_text || "").split("\n").map((s: string) => s.trim()).filter(Boolean);
+    const doList = (sr.do_text || "").split("\n").map((s) => s.trim()).filter(Boolean);
+    const dontList = (sr.dont_text || "").split("\n").map((s) => s.trim()).filter(Boolean);
     if (
       JSON.stringify(doList) !== JSON.stringify(persona.style_rules.do || []) ||
       JSON.stringify(dontList) !== JSON.stringify(persona.style_rules.dont || [])
@@ -164,7 +203,7 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       patch.style_rules = { do: doList, dont: dontList };
     }
     return patch;
-  };
+  }, [form, persona]);
 
   const dirty = useMemo(() => {
     if (!form || !persona) return false;
@@ -173,11 +212,9 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
     } catch {
       return false;
     }
-    // buildPatch 为每次渲染重建的函数，只读取 form 与 persona（均在依赖
-    // 里）及模块级常量——不列入 buildPatch 也不改变触发时机，故有意省略
-    // （v0.17.6 F-L4 ③ 备注：form 的 Record<string, any> 改型影响面大，本批不动）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form, persona]);
+    // v0.17.7（F-L4③）：依赖已列全（buildPatch 随 form/persona 变化而
+    // 重建），不再需要 react-hooks/exhaustive-deps 抑制。
+  }, [buildPatch, form, persona]);
 
   const save = async () => {
     const patch = buildPatch();
@@ -201,7 +238,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       }
       showToast("ok", "人格文件已更新（已写入版本历史）");
       await load();
-      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {
@@ -246,7 +282,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       await api.approveSuggestion(id);
       showToast("ok", "已采纳该提议");
       await load();
-      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {
@@ -261,7 +296,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       await api.rejectSuggestion(id);
       showToast("ok", "已忽略该提议");
       await load();
-      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {
@@ -275,7 +309,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       await api.rollbackPersona(versionId);
       showToast("ok", `已回滚到 v${ver}`);
       await load();
-      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     }
@@ -297,7 +330,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       setActiveId(r.identity.id);
       await load();
       await refreshIdentities();
-      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {
@@ -314,7 +346,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       showToast("ok", `已切换到「${target?.name || id}」`);
       setActiveId(id);
       await load();
-      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {
@@ -345,7 +376,6 @@ export default function PersonaPage({ profile, onChange, showToast }: Props) {
       setActiveId(r.active_id);
       await load();
       await refreshIdentities();
-      onChange();
     } catch (e) {
       showToast("err", (e as Error).message);
     } finally {

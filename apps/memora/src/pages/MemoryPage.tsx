@@ -30,6 +30,10 @@ const FILTERS = [
   { key: "expired", label: "已过期" },
 ];
 
+// v0.17.7（⑦ 虚拟列表·增量渲染）：首屏渲染窗口（条）。完整定义见组件内
+// listLimit 状态注释。
+const LIST_WINDOW = 100;
+
 // 候选有效期倒计时（天）：≤3 天时前端提示「即将过期」（v0.4.1）
 function daysUntil(expiresAt?: string): number | null {
   if (!expiresAt) return null;
@@ -92,6 +96,12 @@ export default function MemoryPage({
   // 冲突裁决对话框（v0.5.0）：当前裁决的记忆 + 合并文本
   const [conflictFor, setConflictFor] = useState<MemoryItem | null>(null);
   const [mergeText, setMergeText] = useState("");
+  // v0.17.7（⑦ 虚拟列表·增量渲染）：后端 /memories 默认返回 200 条
+  // （上限 1000，前端不主动请求更多）。长列表一次性渲染全部卡片在低配
+  // 机器上首屏开销明显。增量渲染：首屏只渲染前 LIST_WINDOW 条，触底
+  // 「显示更多」扩大窗口（纯前端 slice、不重拉数据）——初始 DOM 规模
+  // 有界，完整访问保留。
+  const [listLimit, setListLimit] = useState(LIST_WINDOW);
 
   // 搜索框防抖：停止输入 300ms 后再发请求
   useEffect(() => {
@@ -410,7 +420,7 @@ export default function MemoryPage({
           />
         ) : (
           <div className="space-y-2.5">
-            {visible.map((m, i) => (
+            {visible.slice(0, listLimit).map((m, i) => (
               <Fragment key={m.id}>
                 {timeline && (i === 0 ||
                   (m.created_at || "").slice(0, 10) !==
@@ -633,6 +643,14 @@ export default function MemoryPage({
               </div>
               </Fragment>
             ))}
+            {visible.length > listLimit && (
+              <button
+                className="btn-ghost w-full text-xs"
+                onClick={() => setListLimit((n) => n + LIST_WINDOW)}
+              >
+                显示更多（已显示 {listLimit} / {visible.length} 条）
+              </button>
+            )}
           </div>
         )}
 

@@ -129,16 +129,42 @@ def _config_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / _CONFIG_FILENAME
 
 
+# v0.17.6（配置读盘缓存）：get_llm 等高频路径经 load_llm_settings /
+# load_embedding_settings 反复读同一配置文件。按 (mtime_ns, size) 缓存解析
+# 结果，文件未变即免重复磁盘读 + JSON 解析。_save_raw 走 os.replace 必然
+# 改变 mtime，缓存自动失效（无需显式 invalidate，QQ 线程写入同样生效）。
+# 命中返回浅副本——杜绝调用方（如 save_llm_settings 的读-改-写 raw.update）
+# 污染缓存；配置变更低频且用户触发，极小竞态窗口内的读到旧值会在下轮
+# stat-miss 时自愈。
+_config_cache: dict[Path, tuple[int, int, dict]] = {}
+_cache_lock = threading.Lock()
+
+
 def _load_raw(data_dir: str | Path) -> dict:
-    """读取配置 JSON 原文（损坏文件视为空，不阻塞启动）。"""
+    """读取配置 JSON 原文（损坏文件视为空，不阻塞启动）。带 mtime 缓存。"""
     path = _config_path(data_dir)
+    try:
+        st = path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        # 文件不存在：不缓存（探测本身已是一次 stat，开销可忽略），返回空配置
+        return {}
+    with _cache_lock:
+        cached = _config_cache.get(path)
+        if cached is not None and cached[0] == key[0] and cached[1] == key[1]:
+            return dict(cached[2])  # 浅副本：防调用方污染缓存
     if path.exists():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            data = data if isinstance(data, dict) else {}
         except Exception:
             logger.warning("模型配置文件损坏，忽略：%s", path)
-    return {}
+            data = {}
+    else:
+        data = {}
+    with _cache_lock:
+        _config_cache[path] = (key[0], key[1], data)
+    return dict(data)
 
 
 def _save_raw(data_dir: str | Path, data: dict) -> None:

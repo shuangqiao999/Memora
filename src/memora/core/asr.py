@@ -21,6 +21,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,12 @@ _MODEL_DIR_ENV = "MEMORA_ASR_MODEL_DIR"
 
 _recognizer: Any = None
 _recognizer_err = ""
+# v0.17.6（B-L17）：加载失败缓存——失败后 _recognizer 仍为 None，此前每次
+# 语音请求都重试完整模型加载（秒级 CPU + logger.exception 日志风暴）。
+# 失败记录时间戳，冷却窗口内直接复用缓存错误、跳过重载；窗口过后再试一次
+# （容纳「文件被短暂占用」等瞬时故障自愈）。
+_recognizer_fail_ts = 0.0
+_RECOG_RETRY_COOLDOWN_S = 300.0
 _offline_mode = False  # True = Paraformer 离线识别；False = Zipformer 流式
 _lock = threading.Lock()
 
@@ -114,14 +121,24 @@ def _get_recognizer() -> tuple[Any, str]:
 
     每次调用都过锁：加载只发生一次，之后仅是无竞争的锁获取，
     开销相对推理可忽略；换来实现简单且类型检查干净。
+
+    v0.17.6（B-L17）：加载失败后进入冷却窗口（_RECOG_RETRY_COOLDOWN_S），
+    窗口内直接复用上次的错误、不再重载模型（防每次语音请求都触发秒级
+    加载 + 日志风暴）；窗口过后再放行一次重试，容纳瞬时故障自愈。
     """
-    global _recognizer, _recognizer_err, _offline_mode
+    global _recognizer, _recognizer_err, _offline_mode, _recognizer_fail_ts
     with _lock:
         if _recognizer is not None:
             return _recognizer, ""
+        # v0.17.6（B-L17）：失败缓存——冷却窗口内不重载，直接复用上次的
+        # 错误（防每次语音请求都重载模型 + 刷 logger.exception 日志）。
+        if _recognizer_err and \
+                time.monotonic() - _recognizer_fail_ts < _RECOG_RETRY_COOLDOWN_S:
+            return None, _recognizer_err
         d = _model_dir()
         if d is None:
             _recognizer_err = "语音模型未安装"
+            _recognizer_fail_ts = time.monotonic()
             return None, _recognizer_err
         threads = _cpu_threads()
         try:
@@ -143,12 +160,16 @@ def _get_recognizer() -> tuple[Any, str]:
                     decoding_method="greedy_search", provider="cpu")
         except ImportError:
             _recognizer_err = "未安装语音识别组件（sherpa-onnx）"
+            _recognizer_fail_ts = time.monotonic()
             return None, _recognizer_err
         except Exception as e:  # noqa: BLE001
             logger.exception("语音识别器加载失败")
             _recognizer_err = f"语音模型加载失败：{str(e)[:120]}"
+            _recognizer_fail_ts = time.monotonic()
             return None, _recognizer_err
         logger.info("本地语音识别器已加载（%s，%d 线程）", d, threads)
+        _recognizer_err = ""
+        _recognizer_fail_ts = 0.0
         return _recognizer, ""
 
 

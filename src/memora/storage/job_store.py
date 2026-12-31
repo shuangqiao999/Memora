@@ -45,7 +45,16 @@ class JobStore:
         return jid
 
     def claim_next(self) -> dict | None:
-        """原子地领取一个待处理任务（含崩溃恢复：running 超时重置）。"""
+        """原子地领取一个待处理任务（含崩溃恢复：running 超时重置）。
+
+        v0.17.6（B-L12）：领取改为 CAS——UPDATE 带 status='pending' 守卫并
+        核对 rowcount。此前 SELECT 与 UPDATE 非原子：多进程下两个 worker
+        可能同时 SELECT 到同一 pending 行、各自 UPDATE，导致同一任务被重复
+        领取（重复抽取/重复推送）。SQLite 单条 UPDATE 以写入时的当前行状态
+        求值 WHERE（非本事务读快照），故守卫能可靠挡住「已被抢先」的行；
+        失败即放弃本轮（下轮 poll 以新事务重试，不 starvation）。线程内
+        已由 Database._tx_lock 串行化，此守卫进一步覆盖多进程场景。
+        """
         now = _now()
         with self._db.transaction() as conn:
             # 恢复长时间处于 running 的孤儿任务（进程崩溃）
@@ -60,15 +69,37 @@ class JobStore:
                 "ORDER BY rowid ASC LIMIT 1").fetchone()
             if not row:
                 return None
-            conn.execute(
-                "UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ?",
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'running', updated_at = ? "
+                "WHERE id = ? AND status = 'pending'",
                 (now, row["id"]))
+            if cur.rowcount == 0:
+                # CAS 失败：该行已被其他进程置为 running。放弃本轮，
+                # 下一轮 poll（新事务、新读快照）自动重试下一条。
+                return None
         d = dict(row)
         try:
             d["payload"] = json.loads(d.pop("payload_json") or "{}")
         except Exception:
             d["payload"] = {}
         return d
+
+    def reset_running_to_pending(self) -> int:
+        """把遗留 running 任务复位为 pending（v0.17.6 A-L10）。
+
+        worker 被取消（lifespan 的 task.cancel() 会在在途 _dispatch 处抛
+        CancelledError——BaseException，不被 worker 的 except Exception 捕获）
+        或进程崩溃时，在途任务 status 滞留 running。此前要等下次启动后
+        claim_next 的「10 分钟孤儿恢复」才复位，恢复延迟最长 10 分钟。
+        worker 启动时调用本方法立即复位：单进程部署下启动即意味着无任务
+        真正在执行，running 全是上一轮遗留，复位后马上重新入队（任务幂等，
+        与崩溃恢复同语义）。返回复位条数。
+        """
+        with self._db.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'pending', updated_at = ? "
+                "WHERE status = 'running'", (_now(),))
+            return cur.rowcount
 
     def mark_done(self, job_id: str) -> None:
         with self._db.transaction() as conn:

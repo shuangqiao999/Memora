@@ -571,6 +571,10 @@ async def chat_stream(req: ChatRequest, request: Request):
     if not (req.message or "").strip() and not req.regenerate \
             and not (req.image or "").strip():
         raise HTTPException(400, "消息不能为空")
+    # v0.17.6（A-L2）：登记在途聊天流——数据清除进行中时拒绝新流，
+    # 避免清除与生成并发读写正在删除的数据。
+    if not svc.begin_chat_stream():
+        raise HTTPException(409, "数据清除进行中，请稍后重试")
 
     async def gen():
         try:
@@ -601,6 +605,10 @@ async def chat_stream(req: ChatRequest, request: Request):
             # 只能等物理流关闭，语义不一致。
             done_payload = json.dumps({"failed": True}, ensure_ascii=False)
             yield f"event: done\ndata: {done_payload}\n\n"
+        finally:
+            # v0.17.6（A-L2）：流结束/异常/客户端断开（GeneratorExit）三路
+            # 都注销在途流计数，与 begin_chat_stream 配对，杜绝计数泄漏。
+            svc.end_chat_stream()
 
     return StreamingResponse(
         gen(), media_type="text/event-stream",
@@ -1168,7 +1176,14 @@ async def delete_all_data(req: DeleteConfirmRequest, request: Request):
     svc = _svc(request)
     if req.confirm.strip() != "删除":
         raise HTTPException(400, "请输入「删除」以确认此不可逆操作")
-    counts = svc.wipe_user_data()
+    # v0.17.6（A-L2）：清除登记——存在在途聊天流时拒绝（409），防止清除与
+    # 生成并发读写正被删除的数据；置清除标志后新流亦被拒（双向互斥）。
+    if not svc.begin_wipe():
+        raise HTTPException(409, "有对话正在进行中，请等当前回复完成后重试")
+    try:
+        counts = svc.wipe_user_data()
+    finally:
+        svc.end_wipe()
     return {"ok": True, "wiped": counts}
 
 

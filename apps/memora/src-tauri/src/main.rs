@@ -1187,7 +1187,17 @@ fn main() {
             // 发生在单实例门禁之前：次实例被插件终止前仍会干扰健康后端
             // （旧版壳误开时会 taskkill 掉现行实例的后端）。移入 setup 后，
             // 次实例在单实例插件初始化阶段即退出，根本不会触碰后端。
-            launch_backend(app.handle());
+            //
+            // v0.17.7（R-L12）：再移入后台线程——launch_backend 含健康探测
+            // （TCP 超时最多数秒）、旧后端清理（taskkill + 800ms 等待）等同步
+            // I/O，此前阻塞 setup 回调，窗口/托盘初始化被无谓拖慢数秒。线程
+            // 化安全性：AppHandle 为 Send+Sync（通知可离线程序程发出）；探测/
+            // 清理/拉起均为独立 I/O；单实例门禁已在插件初始化阶段完成（次实例
+            // 到不了这里）；导航器与守护线程各自轮询健康，不依赖本函数的返回
+            // 时机；退出路径经 BACKEND_CHILD/Job Object 兜底，竞态窗口内后端
+            // 尚未 spawn（无孤儿可留）。
+            let handle = app.handle().clone();
+            std::thread::spawn(move || launch_backend(&handle));
             // 托盘初始化失败只记日志，不中断应用启动
             if let Err(e) = setup_tray(app) {
                 launcher_log(&format!("警告: 托盘初始化失败（不影响主功能）: {}", e));

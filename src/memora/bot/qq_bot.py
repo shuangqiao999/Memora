@@ -45,7 +45,10 @@ _SEEN_LIMIT = 256
 _GEN_CONCURRENCY = 3
 # 会话锁表容量上限：防止长期运行无限增长；淘汰判据见 _session_lock
 # （v0.17.6 Q-M1：不依赖 locked()，还须不在活跃集合——有 waiter 的锁
-# 在「A 释放→B 恢复」窗口内 locked() 为 False，仅凭它会误删）
+# 在「A 释放→B 恢复」窗口内 locked() 为 False，仅凭它会误删）。
+# v0.17.6（Q-L7）明确为软上限：全部锁活跃时允许超出（表规模 = 真实并发
+# 会话数，自然有界），强制淘汰活跃锁会重新引入 Q-M1 竞态；超出时告警
+# 一次（_lock_oversize_logged 防风暴）。
 _SESSION_LOCK_LIMIT = 64
 # 单条消息最多理解的图片数（防止一次多图耗尽 token；超出部分明示告知）
 _MAX_IMAGES_PER_MSG = 3
@@ -463,6 +466,9 @@ class QQBotRunner:
         # 有多条消息同时排队在同一把锁上，任一条退出不得清掉其他等待者
         # 的标记）；随锁表在重启时一同重置。
         self._active_sessions: dict[str, int] = {}
+        # v0.17.6（Q-L7）：锁表超软上限且无锁可淘汰时的一次性告警标志
+        # （表缩回上限以下时复位，允许再次告警）。
+        self._lock_oversize_logged = False
         self.last_error = ""
         self.started_at = ""
 
@@ -1047,15 +1053,29 @@ class QQBotRunner:
             locks = {}
             self._session_locks = locks
             self._session_locks_loop = loop
+            self._lock_oversize_logged = False
         lock = locks.get(session_id)
         if lock is None:
             if len(locks) >= _SESSION_LOCK_LIMIT:
+                evicted = False
                 for sid in list(locks):
                     if sid in self._active_sessions:
                         continue  # 有消息在处理/排队：绝不淘汰（Q-M1）
                     if not locks[sid].locked():
                         del locks[sid]
+                        evicted = True
                         break
+                # v0.17.6（Q-L7）：所有锁都活跃/持锁 → 表规模等于真实并发
+                # 处理的会话数，这是自然上界（随实际用户流量有界，非无界
+                # 增长）；强制淘汰活跃锁会重新引入 Q-M1 孤儿锁竞态。故接受
+                # 软上限超出，仅告警一次（防日志风暴；表缩回上限以下复位）。
+                if not evicted and not self._lock_oversize_logged:
+                    logger.warning(
+                        "会话锁表已达软上限（%d）且全部锁活跃，表规模暂以"
+                        "实际并发会话数为上界", _SESSION_LOCK_LIMIT)
+                    self._lock_oversize_logged = True
+                elif evicted and len(locks) < _SESSION_LOCK_LIMIT:
+                    self._lock_oversize_logged = False
             lock = asyncio.Lock()
             locks[session_id] = lock
         return lock

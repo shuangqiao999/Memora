@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -87,6 +88,28 @@ class Services:
         self.tokens = TokenStore(self.db)  # Token 用量统计（v0.14.0）
         self.important_dates = ImportantDateStore(self.db)  # 重要日子（v0.15.0）
         self.moods = MoodStore(self.db)  # 心情打卡（v0.16.0）
+
+        # v0.17.6（A-L2）：数据清除与在途聊天流互斥——wipe_user_data 清空
+        # 全库，若与聊天流并发执行，流会读写到正被删除的数据（上下文错乱 /
+        # 写入已清空的表 / 报告统计漏算）。计数器 + 标志 + 锁三件套保证：
+        # 有在途流时拒绝清除、清除进行中拒绝新流（两侧均 409 由调用方提示
+        # 重试）。锁只包计数器的检查/置位（微秒级），绝不跨异步操作持有，
+        # 不阻塞事件循环。
+        self._chat_inflight = 0
+        self._wiping = False
+        self._stream_gate = threading.Lock()
+
+        # v0.17.6（httpx 复用·缓修项）：模型客户端指纹缓存（实例级，非模块级
+        # ——record_usage 绑定本容器 TokenStore，跨容器共享会把用量记错账）。
+        # LLMClient / EmbeddingClient 均为无状态对象（不持连接、不持资源，
+        # httpx.AsyncClient 在每次请求内部新建），按配置指纹缓存省去重复构建
+        # 对象树（含降级链子客户端）；配置变更 → 指纹变更 → 自然失效，无状态
+        # 对象直接 GC 无需清理。注意：此为对象级复用，非连接池级复用——常驻
+        # httpx 客户端需事件循环绑定的生命周期管理，且与测试套件的类级
+        # monkeypatch httpx.AsyncClient 范式冲突，风险大于收益，连接复用保留
+        # 为已知局限（CHANGELOG 注明）。
+        self._llm_cache: dict[tuple, LLMClient] = {}
+        self._emb_cache: dict[tuple, EmbeddingClient] = {}
 
         # 激活人格提供器（v0.12.0 多人格隔离）：存储层未显式传
         # persona_id 的读写默认按当前激活人格过滤/归属；显式 None 为
@@ -222,14 +245,31 @@ class Services:
         """按当前持久化配置构建 LLM 客户端；未配置返回 None。
 
         含模型降级链（v0.16.0）：配置了 fallbacks 时主模型失败自动
-        按序切换备用模型。
+        按序切换备用模型。同配置重复调用命中指纹缓存（见 _llm_cache 注释）。
         """
         s = load_llm_settings(self.data_dir)
         base, key, model = resolve(s)
         if not base or not model:
             return None
-        return LLMClient(base, key, model, record_usage=self.tokens.record,
-                         fallbacks=s.fallbacks)
+        # 指纹覆盖全部影响行为的入参；宁多算一次 miss 不可误 hit
+        # （LLMClient 内部对 base/key/fallbacks 另有归一化，此处按原值
+        # 计指纹只会产生多余 miss，不会产生错误共享）。
+        fb_key = tuple(
+            (str(f.get("base_url") or ""), str(f.get("api_key") or ""),
+             str(f.get("model") or ""))
+            for f in (s.fallbacks or []) if isinstance(f, dict))
+        fp = (base, key, model, fb_key)
+        cached = self._llm_cache.get(fp)
+        if cached is not None:
+            return cached
+        client = LLMClient(base, key, model, record_usage=self.tokens.record,
+                           fallbacks=s.fallbacks)
+        if len(self._llm_cache) >= 32:
+            # 指纹空间本应很小（用户手动切换模型才会增长）；超限兜底
+            # 清空，防极端场景下无界累积。
+            self._llm_cache.clear()
+        self._llm_cache[fp] = client
+        return client
 
     def llm_configured(self) -> bool:
         return self.get_llm() is not None
@@ -238,14 +278,23 @@ class Services:
         """按当前配置构建 Embedding 客户端；未配置模型返回 None。
 
         base_url / api_key 留空时自动复用聊天模型端点（BYOK 同一把钥匙）。
+        同配置重复调用命中指纹缓存（见 _emb_cache 注释）。
         """
         emb = load_embedding_settings(self.data_dir)
         chat = load_llm_settings(self.data_dir)
         base, key, model = resolve_embeddings(emb, chat)
         if not base or not model:
             return None
-        return EmbeddingClient(base, key, model, dim=emb.dim,
-                               record_usage=self.tokens.record)
+        fp = (base, key, model, emb.dim)
+        cached = self._emb_cache.get(fp)
+        if cached is not None:
+            return cached
+        client = EmbeddingClient(base, key, model, dim=emb.dim,
+                                 record_usage=self.tokens.record)
+        if len(self._emb_cache) >= 32:
+            self._emb_cache.clear()
+        self._emb_cache[fp] = client
+        return client
 
     def embeddings_configured(self) -> bool:
         return self.get_embeddings() is not None
@@ -463,6 +512,34 @@ class Services:
                            "memories": mem_imp, "persona": n_p})
         logger.info("备份导入完成：%s", report)
         return report
+
+    # ── v0.17.6（A-L2）：清除与在途流互斥闸门 ──
+
+    def begin_chat_stream(self) -> bool:
+        """聊天流开始登记；清除进行中返回 False（调用方应拒绝并提示重试）。"""
+        with self._stream_gate:
+            if self._wiping:
+                return False
+            self._chat_inflight += 1
+            return True
+
+    def end_chat_stream(self) -> None:
+        """聊天流结束注销（与 begin_chat_stream 配对，须在 finally 调用）。"""
+        with self._stream_gate:
+            self._chat_inflight = max(0, self._chat_inflight - 1)
+
+    def begin_wipe(self) -> bool:
+        """数据清除开始登记；存在在途聊天流时返回 False（调用方应拒绝重试）。"""
+        with self._stream_gate:
+            if self._chat_inflight > 0:
+                return False
+            self._wiping = True
+            return True
+
+    def end_wipe(self) -> None:
+        """数据清除结束注销（与 begin_wipe 配对，须在 finally 调用）。"""
+        with self._stream_gate:
+            self._wiping = False
 
     def wipe_user_data(self) -> dict:
         """删除全部聊天数据、记忆、人格文件、用户画像、亲密度历史、
