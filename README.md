@@ -1,6 +1,7 @@
 # Memora — 聊天陪伴式 AI 工具
 
 [![CI](https://github.com/shuangqiao999/Memora/actions/workflows/ci.yml/badge.svg)](https://github.com/shuangqiao999/Memora/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **记得住，但守边界；懂你，但不操控你。**
 
@@ -306,3 +307,7 @@ Memora/
 ## 免责声明
 
 Memora 是聊天陪伴工具，不是医疗服务，不能替代专业心理援助。如遇心理危机，请拨打全国统一心理援助热线 **12356** 或前往就近医院精神科；紧急情况下拨打 **110 / 120**。
+
+## 许可证
+
+本项目以 [MIT 许可证](LICENSE) 开源：你可以自由使用、复制、修改、合并、出版、发行、再授权及售卖软件副本，唯须保留原版权与许可声明。软件按「现状」提供，不作任何明示或暗示的担保——详见 [LICENSE](LICENSE) 全文。

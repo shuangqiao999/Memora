@@ -4,6 +4,10 @@ version = "0.17.8"
 description = "Memora — 聊天陪伴式 AI 工具：长期记忆 + 动态人格 + 用户可控"
 readme = "README.md"
 requires-python = ">=3.11"
+# PEP 639 SPDX 表达式（hatchling ≥1.26 支持，构建隔离自动取新版）；
+# 与 SPDX 表达式互斥，故不再添加 License :: OSI 分类器
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Memora" }]
 keywords = ["companion", "memory", "persona", "chat"]
 classifiers = [
