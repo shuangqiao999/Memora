@@ -1,10 +1,14 @@
 """记忆图谱测试：节点构建、相似度边、LLM 关系边双轨、关系存储 CRUD、API。"""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from fastapi.testclient import TestClient
 
 from memora.api import create_app
+from memora.core.llm_client import LLMError
+from memora.services import graph_service
 from memora.services.container import Services
 from memora.storage.db import Database
 from memora.storage.graph_store import RelationStore
@@ -43,6 +47,46 @@ class FakeLLM:
 
     async def chat_json(self, messages, temperature=0.0, max_tokens=0, scene="unknown"):
         self.calls += 1
+        return {"links": self._links}
+
+
+class TrackingLLM:
+    """图谱关系抽取替身：追踪同时在飞请求的最大并发数（验证并行度与上限）。"""
+
+    def __init__(self, links, delay: float = 0.05):
+        self._links = links
+        self.calls = 0
+        self.inflight = 0
+        self.max_inflight = 0
+        self._delay = delay
+
+    async def chat_json(self, messages, temperature=0.0, max_tokens=0, scene="unknown"):
+        self.calls += 1
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        try:
+            await asyncio.sleep(self._delay)
+            return {"links": self._links}
+        finally:
+            self.inflight -= 1
+
+
+class PartialFailLLM:
+    """图谱关系抽取替身：对指定记忆抛 LLMError、其余成功（验证逐条失败隔离）。"""
+
+    def __init__(self, links, fail_ids, delay: float = 0.01):
+        self._links = links
+        self._fail_ids = fail_ids
+        self.calls = 0
+        self._delay = delay
+
+    async def chat_json(self, messages, temperature=0.0, max_tokens=0, scene="unknown"):
+        self.calls += 1
+        await asyncio.sleep(self._delay)
+        content = str(messages[0].get("content", ""))
+        for fid in self._fail_ids:
+            if f"[{fid}]" in content:
+                raise LLMError("模拟失败")
         return {"links": self._links}
 
 
@@ -218,6 +262,41 @@ async def test_extract_relations_ignores_invalid_targets(svc):
     result = await svc.graph_service.extract_relations(["a"])
     assert result["extracted"] == 0
     assert svc.relations.count() == 0
+
+
+async def test_extract_relations_parallel_within_cap(svc):
+    """v0.17.8 并行化：9 条记忆并发抽取，最大在飞数 == EXTRACT_CONCURRENCY——
+    >1 证明不再逐条串行，==上限证明信号量生效不越界；全部处理且边落库正确。"""
+    _confirmed(svc, "target", "用户喜欢喝咖啡")   # 候选池（不在抽取列表）
+    ids = [f"m{i}" for i in range(9)]
+    for mid in ids:
+        _confirmed(svc, mid, f"新记忆内容{mid}")
+    svc.settings.set("graph_llm_edges", True)
+    fake = TrackingLLM([{"target_id": "target", "relation": "同一话题"}])
+    svc.graph_service._llm = lambda: fake
+
+    result = await svc.graph_service.extract_relations(ids)
+    assert fake.calls == 9
+    assert result["extracted"] == 9
+    assert fake.max_inflight > 1, "应并行执行而非串行"
+    assert fake.max_inflight == graph_service.EXTRACT_CONCURRENCY
+    assert len(svc.relations.list_all()) == 9
+
+
+async def test_extract_relations_isolates_single_failure(svc):
+    """v0.17.8 并行化隔离语义：单条记忆 LLM 失败只记日志，其余照常抽取。"""
+    _confirmed(svc, "target", "用户常去那家咖啡馆")
+    ids = [f"m{i}" for i in range(9)]
+    for mid in ids:
+        _confirmed(svc, mid, f"记忆内容{mid}")
+    svc.settings.set("graph_llm_edges", True)
+    fake = PartialFailLLM([{"target_id": "target", "relation": "x"}], {"m3"})
+    svc.graph_service._llm = lambda: fake
+
+    result = await svc.graph_service.extract_relations(ids)
+    assert fake.calls == 9
+    assert result["extracted"] == 8, "m3 失败不应影响其余 8 条"
+    assert svc.relations.count() == 8
 
 
 def test_delete_memory_cleans_relations(svc):

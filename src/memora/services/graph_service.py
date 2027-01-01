@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 
@@ -30,6 +31,13 @@ _LABEL_LIMIT = 28
 # 调用方须分批入队（/graph/rebuild-relations 已按此分批；memory_service
 # 增量路径封顶 20 条并入 pending 任务）。截断发生时记 warning，不再静默。
 EXTRACT_BATCH_LIMIT = 64
+
+# 关系抽取 LLM 请求并行度（v0.17.8 用户诉求）：「补抽关系」此前逐条串行，
+# 存量大时墙钟时间随条数线性增长；改为 3 路并行。取值与全局 LLM 并发信号量
+# 默认值一致（config.llm_max_concurrent=3，见 llm_client._ensure_sem）——
+# 所有 HTTP 请求最终都过全局信号量，开更大只会堆积等全局信号量的协程、
+# 并无实际提速；调大 MEMORA_LLM_MAX_CONCURRENT 时应同步调大本值。
+EXTRACT_CONCURRENCY = 3
 
 
 class GraphService:
@@ -193,6 +201,8 @@ class GraphService:
         """为新确认的记忆抽取与已有记忆的 LLM 关系边（消耗 token）。
 
         幂等：重复执行只补充缺失边。未开启开关 / 未配置模型时静默跳过。
+        LLM 请求按 EXTRACT_CONCURRENCY 路并行（v0.17.8，此前逐条串行），
+        单条失败只记日志不影响其余（隔离语义与串行版一致）。
         """
         result: dict = {"extracted": 0, "skipped": ""}
         if not self.llm_edges_enabled():
@@ -235,41 +245,58 @@ class GraphService:
 
         cand_lines = "\n".join(
             f"- [{m['id']}] {(m.get('content', '') or '')[:60]}" for m in pool)
-        extracted = 0
-        for mid in ids:
+        pool_ids = {m["id"] for m in pool}
+        # v0.17.8：信号量必须在函数内创建——asyncio.Semaphore 在首次 acquire
+        # 的事件循环上绑定（v0.17.1 教训：模块级共享信号量跨循环使用直接抛
+        # RuntimeError，见 llm_client._global_sem 的分桶说明）；本任务只在
+        # worker 所在循环执行，函数内创建即天然按循环隔离。
+        sem = asyncio.Semaphore(EXTRACT_CONCURRENCY)
+
+        async def _extract_one(mid: str) -> int:
+            """单条记忆的关系抽取：返回新增边数；失败返回 0，不影响其余。"""
             new_m = by_id.get(mid)
             if not new_m:
-                continue
+                return 0
             # v0.17.2（L4）：跳过其它人格的记忆——合并任务可能跨人格
             # （合并源不按人格过滤），而关系边只在同一人格内绘制；候选池
             # 已按锚定人格过滤，此处不再过滤会把其它人格的记忆画边到
             # 锚定人格的候选池上，违反人格隔离不变量。
             if str(new_m.get("user_id") or "local") != anchor_pid:
-                continue
+                return 0
             new_line = f"[{mid}] {(new_m.get('content', '') or '')[:80]}"
-            try:
-                data = await client.chat_json(
-                    [{"role": "user",
-                      "content": prompts.GRAPH_RELATION_PROMPT.format(
-                          candidates=cand_lines, new_memory=new_line)}],
-                    temperature=0.1, max_tokens=512, scene="graph")
-            except LLMError as e:
-                logger.warning("图谱关系抽取失败（%s）：%s", mid, e)
-                continue
-            except Exception:
-                logger.exception("图谱关系抽取异常（%s）", mid)
-                continue
-            pool_ids = {m["id"] for m in pool}
+            async with sem:
+                try:
+                    data = await client.chat_json(
+                        [{"role": "user",
+                          "content": prompts.GRAPH_RELATION_PROMPT.format(
+                              candidates=cand_lines, new_memory=new_line)}],
+                        temperature=0.1, max_tokens=512, scene="graph")
+                except LLMError as e:
+                    logger.warning("图谱关系抽取失败（%s）：%s", mid, e)
+                    return 0
+                except Exception:
+                    logger.exception("图谱关系抽取异常（%s）", mid)
+                    return 0
             items = data.get("links", []) if isinstance(data, dict) else []
             if not isinstance(items, list):
-                continue
+                return 0
+            added = 0
             for it in items[:8]:
                 if not isinstance(it, dict):
                     continue
                 tid = str(it.get("target_id", "")).strip()
                 rel = str(it.get("relation", "")).strip()[:12]
-                if tid in pool_ids and tid != mid and self._relations.upsert(mid, tid, rel):
-                    extracted += 1
+                if tid in pool_ids and tid != mid \
+                        and self._relations.upsert(mid, tid, rel):
+                    added += 1
+            return added
+
+        # v0.17.8：EXTRACT_CONCURRENCY 路并行（此前 for 循环严格串行，
+        # 存量大时补抽耗时线性增长）。upsert 为同步 SQLite 调用，仍在事件
+        # 循环上串行执行，写路径无并发变化；extracted 由各任务返回值累加，
+        # 无共享可变状态、无需加锁。
+        counts = await asyncio.gather(*(_extract_one(mid) for mid in ids))
+        extracted = sum(counts)
         result["extracted"] = extracted
         if extracted:
             logger.info("图谱关系抽取：新增 %d 条关系边", extracted)
